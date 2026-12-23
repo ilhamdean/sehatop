@@ -25,6 +25,8 @@ pub fn cpu_stress(
     let mut before = start;
     let mut load = Load::start(seconds);
     let begin = Instant::now();
+    let early = early_readings(begin, cancel);
+    let mut first = Vec::new();
     for second in 1..=seconds {
         if !wait_until(begin + Duration::from_secs(second), cancel) {
             break;
@@ -40,6 +42,9 @@ pub fn cpu_stress(
         };
         on_sample(&sample);
         samples.push(sample);
+        if second <= BASELINE_SECONDS {
+            first.push(now);
+        }
         before = now;
     }
     drop(load);
@@ -52,7 +57,19 @@ pub fn cpu_stress(
         }
         cooling.push(collect::sensors().temp_c);
     }
-    summarize(&samples, &start, &end, &cooling, cancel.load(Ordering::Relaxed))
+    let result = summarize(&samples, &start, &end, &cooling, cancel.load(Ordering::Relaxed));
+    StressResult { start_mhz: start_speed(&start, &early, &first, result.avg_mhz_late), ..result }
+}
+
+/// Long enough for a steady average, and most laptops need longer to get hot.
+const BASELINE_SECONDS: u64 = 3;
+
+/// Extra readings during the first second. Some laptops are at the limit before it is over, and
+/// these are then the only ones that show the full speed. The first 0.3 seconds are left out,
+/// because the load is still starting.
+fn early_readings(begin: Instant, cancel: &AtomicBool) -> Vec<Sensors> {
+    let times = (3..10).map(|tenth| begin + Duration::from_millis(tenth * 100));
+    times.take_while(|time| wait_until(*time, cancel)).map(|_| collect::sensors()).collect()
 }
 
 /// Something that keeps every thread busy until it goes out of scope.
@@ -143,6 +160,20 @@ const HOT_C: f64 = 90.0;
 /// Losing less speed than this is normal movement between readings, as on the Health page.
 const LOST_SPEED: f64 = 0.10;
 
+/// `start_mhz`: the speed before the first sign of heat, which is 90°C or a rising throttle counter.
+/// `early` comes before `first`; `late` is the speed in the second half.
+fn start_speed(start: &Sensors, early: &[Sensors], first: &[Sensors], late: Option<f64>) -> Option<f64> {
+    let free = |s: &&Sensors| s.temp_c.is_none_or(|t| t < HOT_C) && s.pkg_throttle <= start.pkg_throttle;
+    let calm: Vec<&Sensors> = early.iter().chain(first).take_while(free).collect();
+    let (early, first) = calm.split_at(calm.len().min(early.len()));
+    average(first.iter().map(|s| s.mhz)).or_else(|| {
+        // Hot within a second. The highest early reading counts, because the lower ones come from
+        // the start of the load. A CPU that is slower now than later wasn't loaded yet.
+        highest(early.iter().map(|s| s.mhz)).filter(|speed| late.is_some_and(|l| *speed >= l)).map(round1)
+    })
+}
+
+/// Everything but `start_mhz`.
 fn summarize(
     samples: &[Sample],
     start: &Sensors,
@@ -151,14 +182,12 @@ fn summarize(
     cancelled: bool,
 ) -> StressResult {
     let late = &samples[samples.len() / 2..];
-    // The third reading comes a little after the third second.
-    let early = samples.iter().filter(|s| s.t < 3.5);
     StressResult {
         seconds: samples.last().map_or(0.0, |s| s.t.round()),
         cancelled,
         start_temp_c: start.temp_c,
         max_temp_c: highest(samples.iter().map(|s| s.temp_c)),
-        start_mhz: average(early.map(|s| s.mhz)),
+        start_mhz: None,
         avg_mhz: average(samples.iter().map(|s| s.mhz)),
         avg_mhz_late: average(late.iter().map(|s| s.mhz)),
         avg_w: average(samples.iter().map(|s| s.w)),
@@ -190,7 +219,16 @@ pub fn verdict(result: &StressResult, lang: Lang) -> String {
     };
     let speeds = result.start_mhz.zip(result.avg_mhz_late).filter(|(from, _)| *from > 0.0);
     let heat = heat(max, result.seconds_to_90c, lang);
-    let Some((from, to)) = speeds else { return format!("{heat}.") };
+    let Some((from, to)) = speeds else {
+        // Without a speed to compare with, the counter still tells that heat was the limit.
+        return match result.throttle_events.is_some_and(|n| n > 0.0) {
+            true => lang.t(
+                format!("{heat}. The CPU had to slow down to protect itself."),
+                format!("{heat}. CPU harus melambat untuk melindungi diri."),
+            ),
+            false => format!("{heat}."),
+        };
+    };
     if (from - to) / from < LOST_SPEED {
         return match max >= HOT_C {
             true => {
@@ -237,6 +275,8 @@ fn heat(max: f64, seconds_to_90c: Option<f64>, lang: Lang) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checks::{self, Level};
+    use crate::history::Entry;
 
     fn sensors(temp_c: Option<f64>, pkg_throttle: Option<f64>) -> Sensors {
         Sensors {
@@ -251,12 +291,99 @@ mod tests {
         }
     }
 
+    /// A reading while loaded. `events` is the throttle counter, which AMD doesn't have.
+    fn loaded(temp_c: f64, mhz: f64, events: Option<f64>) -> Sensors {
+        Sensors { mhz: Some(mhz), ..sensors(Some(temp_c), events) }
+    }
+
+    #[test]
+    fn start_speed_is_the_average_of_three_cool_seconds() {
+        let start = sensors(Some(50.0), Some(7.0));
+        let early = [loaded(60.0, 2000.0, Some(7.0)), loaded(62.0, 4300.0, Some(7.0))];
+        let first = [4200.0, 4100.0, 4000.0].map(|mhz| loaded(80.0, mhz, Some(7.0)));
+        assert_eq!(start_speed(&start, &early, &first, Some(3900.0)), Some(4100.0));
+        // Hot in the third second: only the two before it count.
+        let first = [first[0], first[1], loaded(90.0, 3000.0, Some(7.0))];
+        assert_eq!(start_speed(&start, &early, &first, Some(3000.0)), Some(4150.0));
+    }
+
+    #[test]
+    fn a_cpu_that_is_hot_within_a_second_starts_from_its_early_readings() {
+        let start = sensors(Some(55.0), Some(100.0));
+        let early = [
+            loaded(75.0, 3900.0, Some(100.0)),
+            loaded(82.0, 4200.0, Some(100.0)),
+            // Below 90°C, but the counter says that it is held back already.
+            loaded(88.0, 3500.0, Some(160.0)),
+        ];
+        let first = [loaded(95.0, 3400.0, Some(300.0)); 3];
+        assert_eq!(start_speed(&start, &early, &first, Some(3400.0)), Some(4200.0));
+        // A moment below the limit doesn't make the readings after it count again.
+        let first = [loaded(85.0, 3400.0, Some(100.0)); 3];
+        assert_eq!(start_speed(&start, &early, &first, Some(3400.0)), Some(4200.0));
+    }
+
+    #[test]
+    fn without_a_counter_the_temperature_decides_which_readings_count() {
+        let start = sensors(Some(55.0), None);
+        let early = [loaded(84.0, 4300.0, None), loaded(91.0, 3600.0, None)];
+        let first = [loaded(95.0, 3500.0, None); 3];
+        assert_eq!(start_speed(&start, &early, &first, Some(3500.0)), Some(4300.0));
+    }
+
+    #[test]
+    fn no_start_speed_without_a_reading_to_trust() {
+        let start = sensors(Some(85.0), Some(0.0));
+        let hot = [loaded(95.0, 3400.0, Some(50.0)); 3];
+        assert_eq!(start_speed(&start, &hot, &hot, Some(3400.0)), None);
+        // Slower than later: the load had not begun yet.
+        let waiting = [loaded(70.0, 1200.0, Some(0.0))];
+        assert_eq!(start_speed(&start, &waiting, &hot, Some(3400.0)), None);
+        // No speed is reported at all.
+        let blind = [sensors(Some(60.0), None); 3];
+        assert_eq!(start_speed(&blind[0], &blind, &blind, None), None);
+        assert_eq!(start_speed(&start, &[], &[], None), None);
+    }
+
+    /// The Health line about cooling after a test with these readings.
+    fn health_line(early: &[Sensors], first: &[Sensors], result: StressResult) -> (Level, String) {
+        let start = sensors(Some(55.0), first[0].pkg_throttle.map(|_| 100.0));
+        let start_mhz = start_speed(&start, early, first, result.avg_mhz_late);
+        let data = serde_json::to_value(StressResult { start_mhz, ..result }).unwrap();
+        let test =
+            Entry { ts: "2026-12-24T09:00:00+07:00".into(), kind: "stress".into(), data, source: None };
+        let checks = checks::evaluate(&crate::model::sample(), &[test], Lang::En);
+        let line = checks.into_iter().find(|c| c.id == "cooling").unwrap();
+        (line.level, line.sentence)
+    }
+
+    #[test]
+    fn a_laptop_that_is_held_back_from_the_first_second_is_not_called_fine() {
+        let hot = (Level::Attention, "Gets hot under heavy work".to_string());
+        let after = |events| StressResult {
+            max_temp_c: Some(97.0),
+            avg_mhz_late: Some(3400.0),
+            avg_w: Some(46.0),
+            seconds_to_90c: Some(1.0),
+            throttle_events: events,
+            ..StressResult::default()
+        };
+        let first = [loaded(95.0, 3450.0, Some(900.0)); 3];
+        let early = [loaded(80.0, 4200.0, Some(100.0))];
+        assert_eq!(health_line(&early, &first, after(Some(37_000.0))), hot);
+        // Hot before the first early reading: the counter and the power decide.
+        assert_eq!(health_line(&first, &first, after(Some(37_000.0))), hot);
+        // AMD, without a counter.
+        let first = [loaded(95.0, 3450.0, None); 3];
+        assert_eq!(health_line(&[loaded(80.0, 4200.0, None)], &first, after(None)), hot);
+    }
+
     fn sample(t: f64, temp: f64, mhz: f64) -> Sample {
         Sample { t, temp_c: Some(temp), mhz: Some(mhz), w: Some(40.0 + t), fan: Some(3000.0 + t) }
     }
 
     #[test]
-    fn summary_separates_the_start_from_the_second_half() {
+    fn summary_separates_the_second_half() {
         let samples = [
             sample(1.0, 70.0, 4200.0),
             sample(2.0, 80.0, 4100.0),
@@ -270,8 +397,7 @@ mod tests {
         let r = summarize(&samples, &start, &end, &[Some(80.0), Some(70.5)], false);
         assert_eq!((r.seconds, r.cancelled), (6.0, false));
         assert_eq!((r.start_temp_c, r.max_temp_c), (Some(55.0), Some(95.0)));
-        assert_eq!((r.start_mhz, r.avg_mhz_late), (Some(4100.0), Some(3400.0)));
-        assert_eq!(r.avg_mhz, Some(3750.0));
+        assert_eq!((r.avg_mhz, r.avg_mhz_late), (Some(3750.0), Some(3400.0)));
         assert_eq!((r.avg_w, r.max_w, r.max_fan), (Some(43.6), Some(46.1), Some(3006.1)));
         assert_eq!(r.seconds_to_90c, Some(4.1));
         assert_eq!(r.throttle_events, Some(268.0));
@@ -288,7 +414,7 @@ mod tests {
         assert_eq!(r, StressResult { cancelled: true, ..StressResult::default() });
         // One missing reading doesn't spoil the average of the others.
         let r = summarize(&[blind, sample(2.0, 70.0, 4000.0)], &none, &none, &[], false);
-        assert_eq!((r.start_mhz, r.avg_mhz_late, r.max_temp_c), (Some(4000.0), Some(4000.0), Some(70.0)));
+        assert_eq!((r.avg_mhz, r.max_temp_c), (Some(4000.0), Some(70.0)));
     }
 
     #[test]
@@ -334,7 +460,13 @@ mod tests {
                 "Reached 90°C after 5 seconds and went up to 93°C, but kept its speed.",
             ),
             (result(78.0, Some((4000.0, 4050.0)), Some(0.0)), "Reached 78°C and kept its speed."),
-            (result(78.0, None, None), "Reached 78°C."),
+            (
+                result(95.0, None, Some(268.0)),
+                "Reached 90°C after 5 seconds and went up to 95°C. \
+                 The CPU had to slow down to protect itself.",
+            ),
+            (result(95.0, None, None), "Reached 90°C after 5 seconds and went up to 95°C."),
+            (result(78.0, None, Some(0.0)), "Reached 78°C."),
             (result(78.0, Some((0.0, 0.0)), None), "Reached 78°C."),
         ];
         for (result, text) in cases {

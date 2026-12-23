@@ -32,7 +32,9 @@ pub struct StressResult {
     pub cancelled: bool,
     pub start_temp_c: Option<f64>,
     pub max_temp_c: Option<f64>,
-    /// Average speed in the first three seconds, before heat can matter. New in sehatop.
+    /// Speed before heat mattered: the average of the first three seconds, or of the part before
+    /// the first sign of heat. `None` when the CPU was hot from the start, because a speed that
+    /// is already held back would make a hot laptop look fine. New in sehatop.
     pub start_mhz: Option<f64>,
     pub avg_mhz: Option<f64>,
     /// Average speed in the second half.
