@@ -103,10 +103,16 @@ impl<'a> Canvas<'a> {
             let Some(cell) = self.buf.cell_mut((self.area.x + x, self.area.y + y)) else { continue };
             match tint {
                 Some(colour) => cell.set_bg(colour),
-                // One plain bar; accents and dim text would break it into patches.
-                None => cell.set_style(
-                    Style::reset().add_modifier((cell.modifier & Modifier::BOLD) | Modifier::REVERSED),
-                ),
+                None => {
+                    // The two parts of a meter lose their colours here, so give them two shapes.
+                    if cell.symbol() == "━" && cell.modifier.contains(Modifier::DIM) {
+                        cell.set_symbol("─");
+                    }
+                    // One plain bar; accents and dim text would break it into patches.
+                    cell.set_style(
+                        Style::reset().add_modifier((cell.modifier & Modifier::BOLD) | Modifier::REVERSED),
+                    )
+                }
             };
         }
     }
@@ -150,7 +156,7 @@ impl<'a> Canvas<'a> {
 
     pub fn meter(&mut self, x: u16, y: u16, cells: u16, share: f64, style: Style) {
         let filled = halves(cells, share);
-        self.put_times(x, y, "━", cells, self.theme.rest());
+        self.put_times(x, y, self.theme.rest_cell(), cells, self.theme.rest());
         self.put_times(x, y, "━", filled / 2, style);
         if filled % 2 == 1 {
             self.put(x + filled / 2, y, "╸", style);

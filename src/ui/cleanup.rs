@@ -451,8 +451,8 @@ fn draw_bar(c: &mut Canvas, disk: Space, total: u64) {
     let used = part(disk.used.saturating_sub(total)).min(cells);
     let freed = part(total.min(disk.used)).min(cells - used);
     c.put_times(LEFT, 4, "━", used, theme.used());
-    c.put_times(LEFT + used, 4, "━", freed, theme.green());
-    c.put_times(LEFT + used + freed, 4, "━", cells - used - freed, theme.rest());
+    c.put_times(LEFT + used, 4, theme.freed_cell(), freed, theme.green());
+    c.put_times(LEFT + used + freed, 4, theme.rest_cell(), cells - used - freed, theme.rest());
     let end = c.put(LEFT, 5, lang.t("used", "terpakai"), theme.muted());
     if freed > 0 {
         let label = lang.t("freed", "dikosongkan");
@@ -503,6 +503,7 @@ fn list(rows: &[Row], height: u16) -> List {
 mod tests {
     use super::super::app::{App, Event, Page};
     use super::super::fixtures::{app, item, items, key, keys, lines, render, screen};
+    use super::super::theme::Theme;
     use super::*;
     use crate::clean::Job;
     use crate::lang::Lang::{En, Id};
@@ -558,6 +559,17 @@ mod tests {
    ↑↓ select    Space tick    Enter clean    Tab next page    q quit
 "
         );
+    }
+
+    #[test]
+    fn without_colour_the_parts_of_the_bar_have_different_shapes() {
+        let mut a = opened(En, items());
+        a.theme = Theme::COLOURLESS;
+        let bar = page(&mut a)[4].trim().to_string();
+        let parts = ["━", "═", "─"].map(|cell| bar.matches(cell).count());
+        assert_eq!(parts.iter().sum::<usize>(), 94, "{bar}");
+        assert!(parts.iter().all(|n| *n > 0), "{bar}");
+        assert!(bar.starts_with('━') && bar.ends_with('─'), "{bar}");
     }
 
     #[test]

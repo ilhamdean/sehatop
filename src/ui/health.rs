@@ -86,7 +86,7 @@ fn mark(level: Level, urgent: bool, theme: Theme) -> (&'static str, Style) {
 
 pub fn draw(app: &App, c: &mut Canvas) {
     let nothing_to_do = !app.checking()
-        && !app.checks.is_empty()
+        && app.checks.iter().any(|check| check.level == Level::Good)
         && app.checks.iter().all(|check| check.level >= Level::NotChecked);
     let style = if nothing_to_do { c.theme.green() } else { Style::new() };
     c.headline(3, app.headline(), "", style);
@@ -252,9 +252,30 @@ mod tests {
         assert_eq!(buffer[(3, 7)].fg, Color::Yellow);
         assert_eq!(buffer[(3, 3)].fg, Color::Reset);
 
-        let good = checks().into_iter().filter(|c| c.level == Level::Good).collect();
-        let buffer = render(&mut with_checks(app(En), good), 100, 28);
-        assert_eq!(buffer[(3, 3)].fg, Color::Green);
+        let good: Vec<Check> = checks().into_iter().filter(|c| c.level == Level::Good).collect();
+        let mut open: Check = good[0].clone();
+        (open.id, open.level) = ("cooling", Level::NotChecked);
+        let headline = |list| render(&mut with_checks(app(En), list), 100, 28)[(3, 3)].fg;
+        assert_eq!(headline(good.clone()), Color::Green);
+        assert_eq!(headline([vec![open.clone()], good].concat()), Color::Green);
+        assert_eq!(headline(vec![open]), Color::Reset, "nothing has been checked yet");
+    }
+
+    #[test]
+    fn a_meter_can_be_read_without_colours() {
+        for (theme, unselected) in [(Theme::COLOURLESS, "━━╸───────"), (Theme::PLAIN, "━━╸━━━━━━━")]
+        {
+            let mut a = with_checks(app(En), checks());
+            a.theme = theme;
+            let meter = |a: &mut App| {
+                let page = screen_lines(a, 80, 24);
+                let line = page.iter().find(|l| l.contains("✓ SSD")).cloned().unwrap_or_default();
+                line.chars().skip(53).take(10).collect::<String>()
+            };
+            assert_eq!(meter(&mut a), unselected);
+            keys(&mut a, KeyCode::Down, 7);
+            assert_eq!(meter(&mut a), "━━╸───────", "the selected line never has colours here");
+        }
     }
 
     #[test]
