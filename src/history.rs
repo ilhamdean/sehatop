@@ -4,11 +4,19 @@
 //! Lives in `$SEHATOP_HOME` or `~/.local/share/sehatop/history.jsonl`. The first use copies the
 //! file of the older `sehat` tool, so its measurements carry on. Lines are never rewritten.
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Datelike, Days, FixedOffset, Local, NaiveDate, SecondsFormat, TimeDelta};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::bench;
 use crate::lang::Lang;
-use crate::model::Data;
+use crate::model::{Data, Logs, Space};
+use crate::util;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -27,31 +35,230 @@ impl Entry {
     pub fn num(&self, key: &str) -> Option<f64> {
         self.data.get(key)?.as_f64()
     }
+
+    /// `None` when `ts` is not a full timestamp. `load` leaves such entries out.
+    pub(crate) fn time(&self) -> Option<DateTime<FixedOffset>> {
+        DateTime::parse_from_rfc3339(&self.ts).ok()
+    }
+
+    /// The day on the user's clock when it was measured.
+    fn date(&self) -> Option<NaiveDate> {
+        Some(self.time()?.date_naive())
+    }
+}
+
+// ---------------------------------------------------------------- the file
+
+/// Where the history is, and the older tool's file it can start from.
+#[derive(Debug, PartialEq)]
+struct Place {
+    file: PathBuf,
+    older: Option<PathBuf>,
+}
+
+/// `custom` is `$SEHATOP_HOME`. Whoever sets it wants a separate history, so nothing is copied.
+fn place(custom: Option<&OsStr>, home: &Path) -> Place {
+    match custom.filter(|dir| !dir.is_empty()) {
+        Some(dir) => Place { file: Path::new(dir).join("history.jsonl"), older: None },
+        None => {
+            let share = home.join(".local/share");
+            Place {
+                file: share.join("sehatop/history.jsonl"),
+                older: Some(share.join("sehat/history.jsonl")),
+            }
+        }
+    }
+}
+
+fn my_place() -> Place {
+    place(std::env::var_os("SEHATOP_HOME").as_deref(), &util::home())
+}
+
+/// Start with a copy of the older tool's history when there is none yet.
+fn adopt(place: &Place) -> std::io::Result<()> {
+    let Some(older) = place.older.as_ref().filter(|p| p.is_file()) else { return Ok(()) };
+    if place.file.exists() {
+        return Ok(());
+    }
+    if let Some(dir) = place.file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    // Under a temporary name first, so an interrupted copy is never taken for the history.
+    let copy = place.file.with_extension(format!("{}.tmp", std::process::id()));
+    let copied = fs::copy(older, &copy)
+        .and_then(|_| File::open(&copy)?.sync_all())
+        .and_then(|()| fs::rename(&copy, &place.file));
+    if copied.is_err() {
+        let _ = fs::remove_file(&copy);
+    }
+    copied
 }
 
 /// All entries, oldest first. Lines that can't be read are skipped.
 pub fn load() -> Vec<Entry> {
-    todo!("lane B")
+    load_from(&my_place())
 }
 
-pub fn append(_kind: &str, _data: Value) -> std::io::Result<Entry> {
-    todo!("lane B")
+fn load_from(place: &Place) -> Vec<Entry> {
+    let file = match (adopt(place), &place.older) {
+        // The copy failed, for example on a full disk: still show what the older tool knows.
+        (Err(_), Some(older)) => older,
+        _ => &place.file,
+    };
+    parse(&fs::read(file).unwrap_or_default())
+}
+
+fn parse(bytes: &[u8]) -> Vec<Entry> {
+    let mut entries: Vec<(DateTime<FixedOffset>, Entry)> = String::from_utf8_lossy(bytes)
+        .lines()
+        .filter_map(|line| {
+            let entry: Entry = serde_json::from_str(line).ok()?;
+            Some((entry.time()?, entry))
+        })
+        .collect();
+    // Compared as points in time: the text order is wrong after travelling to another time zone.
+    entries.sort_by_key(|(time, _)| *time);
+    entries.into_iter().map(|(_, entry)| entry).collect()
+}
+
+pub fn append(kind: &str, data: Value) -> std::io::Result<Entry> {
+    append_to(&my_place(), kind, data)
+}
+
+fn append_to(place: &Place, kind: &str, data: Value) -> std::io::Result<Entry> {
+    // Must come first: once the new file exists, the older one is never copied.
+    adopt(place)?;
+    if let Some(dir) = place.file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let ts = Local::now().to_rfc3339_opts(SecondsFormat::Secs, false);
+    let entry = Entry { ts, kind: kind.to_string(), data, source: None };
+    let mut file = OpenOptions::new().read(true).append(true).create(true).open(&place.file)?;
+    let mut line = serde_json::to_string(&entry)?;
+    line.push('\n');
+    // After a power cut the last line can be cut off. Leave it alone and start a fresh one.
+    if !ends_with_newline(&mut file)? {
+        line.insert(0, '\n');
+    }
+    // One write, so two copies of the app never mix their lines.
+    file.write_all(line.as_bytes())?;
+    Ok(entry)
+}
+
+/// Also true for an empty file.
+fn ends_with_newline(file: &mut File) -> std::io::Result<bool> {
+    if file.metadata()?.len() == 0 {
+        return Ok(true);
+    }
+    let mut last = [0];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    Ok(last == *b"\n")
 }
 
 /// The last entry of this kind.
-pub fn latest<'a>(_entries: &'a [Entry], _kind: &str) -> Option<&'a Entry> {
-    todo!("lane B")
+pub fn latest<'a>(entries: &'a [Entry], kind: &str) -> Option<&'a Entry> {
+    entries.iter().rfind(|e| e.kind == kind)
 }
 
+// ---------------------------------------------------------------- snapshots
+
 /// The numbers worth keeping from a full reading, under the same keys the older tool used.
-pub fn snapshot(_data: &Data) -> Value {
-    todo!("lane B")
+pub fn snapshot(data: &Data) -> Value {
+    snapshot_on(data, Local::now().date_naive())
+}
+
+fn snapshot_on(data: &Data, today: NaiveDate) -> Value {
+    let (system, cpu, power) = (data.system.as_ref(), data.cpu.as_ref(), data.power.as_ref());
+    let battery = data.battery.as_ref().filter(|b| b.present);
+    let disk = data.disk.as_ref();
+    let root = disk.and_then(|d| d.root);
+    json!({
+        "battery_health_pct": battery.and_then(|b| b.health_pct),
+        "charge_limit": battery.and_then(|b| b.charge_limit),
+        "disk_used_pct": root.map(|r| r.pct),
+        "disk_free": root.map(|r| r.free),
+        // Also marks that `disk_used_pct` is counted like `df`; see `disk_share`.
+        "disk_total": root.map(|r| r.total),
+        "cpu_temp_c": cpu.and_then(|c| c.temp_idle_c.or(c.temp_c)),
+        "load1": system.and_then(|s| s.load).map(|l| l[0]),
+        "profile": power.and_then(|p| p.profile.as_deref()),
+        "graphics": power.and_then(|p| p.graphics.as_deref()),
+        "ram_available": data.memory.as_ref().and_then(|m| m.available),
+        "uptime_s": system.and_then(|s| s.uptime_s),
+        "written_since_boot": disk.and_then(|d| d.written_since_boot),
+        "wifi_recoveries_7d": data.logs.as_ref().filter(|l| l.readable && l.has_wifi)
+            .map(|l| recent_crashes(l, today).iter().map(|(_, n)| n).sum::<u32>()),
+    })
+}
+
+/// WiFi crashes per day for today and the six days before, oldest first.
+pub(crate) fn recent_crashes(logs: &Logs, today: NaiveDate) -> Vec<(NaiveDate, u32)> {
+    logs.wifi_crashes
+        .iter()
+        .filter_map(|(day, n)| Some((day.parse::<NaiveDate>().ok()?, *n)))
+        .filter(|(day, n)| *n > 0 && (0..7).contains(&(today - *day).num_days()))
+        .collect()
 }
 
 /// No snapshot in the last 20 hours, so opening the app should save one.
-pub fn snapshot_due(_entries: &[Entry]) -> bool {
-    todo!("lane B")
+pub fn snapshot_due(entries: &[Entry]) -> bool {
+    snapshot_due_at(entries, Local::now().fixed_offset())
 }
+
+/// 20 and not 24 hours, so opening the app a bit earlier than yesterday still counts as a new
+/// day. The distance is absolute: one entry from a wrong clock far in the future must not stop
+/// snapshots until then.
+fn snapshot_due_at(entries: &[Entry], now: DateTime<FixedOffset>) -> bool {
+    !entries
+        .iter()
+        .filter(|e| e.kind == "snapshot")
+        .filter_map(Entry::time)
+        .any(|time| (now - time).abs() < TimeDelta::hours(20))
+}
+
+// ---------------------------------------------------------------- picking entries
+
+/// Load tests that ran to the end and measured a temperature, with their highest one.
+pub(crate) fn load_tests(entries: &[Entry]) -> Vec<(&Entry, f64)> {
+    entries
+        .iter()
+        .filter(|e| e.kind == "stress")
+        .filter(|e| e.data.get("cancelled").and_then(Value::as_bool) != Some(true))
+        .filter_map(|e| Some((e, e.num("max_temp_c")?)))
+        .collect()
+}
+
+/// Checks of the SSD that is in the laptop now. What an SSD that was replaced once reported says
+/// nothing about this one.
+pub(crate) fn ssd_checks<'a>(entries: &'a [Entry], data: &Data) -> Vec<&'a Entry> {
+    let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let mine = data.disk.as_ref().and_then(|d| d.model.as_deref()).map(words);
+    entries
+        .iter()
+        .filter(|e| e.kind == "smart")
+        .filter(|e| match (&mine, e.data.get("model").and_then(Value::as_str)) {
+            (Some(mine), Some(model)) => *mine == words(model),
+            _ => true,
+        })
+        .collect()
+}
+
+/// Share of the disk in use, counted like `df`. The older tool divided by the whole disk, with
+/// the blocks that are reserved for the system, so its numbers are a few points too low.
+/// `disk_total` is missing there.
+fn disk_share(entry: &Entry, now: Option<&Space>) -> Option<f64> {
+    let pct = entry.num("disk_used_pct")?;
+    let usable = now.map_or(0, |s| s.used.saturating_add(s.free));
+    match now {
+        Some(space) if entry.num("disk_total").is_none() && usable > 0 => {
+            Some((pct * space.total as f64 / usable as f64).min(100.0))
+        }
+        _ => Some(pct),
+    }
+}
+
+// ---------------------------------------------------------------- the History page
 
 /// One line of the History page with its chart.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,16 +282,662 @@ pub struct Trend {
     pub high: (f64, String),
 }
 
-pub fn trends(_entries: &[Entry], _data: &Data, _lang: Lang) -> Vec<Trend> {
-    todo!("lane B")
+/// A measured value and its day.
+type Point = (NaiveDate, f64);
+
+/// Days or tests in one chart: what fits beside its labels in 80 columns.
+const BARS: usize = 14;
+/// Compare with about a month ago. Longer hides what changed lately, shorter hides slow changes.
+const COMPARE_DAYS: i64 = 30;
+
+/// What a trend is about, in the order of the page, which is also the order of importance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Topic {
+    Disk,
+    Battery,
+    Wear,
+    Heat,
+}
+
+impl Topic {
+    const ALL: [Topic; 4] = [Topic::Disk, Topic::Battery, Topic::Wear, Topic::Heat];
+
+    fn name(self, lang: Lang) -> &'static str {
+        match self {
+            Topic::Disk => lang.t("Disk used", "Disk terpakai"),
+            Topic::Battery => lang.t("Battery capacity", "Kapasitas baterai"),
+            Topic::Wear => lang.t("SSD wear", "Keausan SSD"),
+            Topic::Heat => lang.t("Temperature under load", "Suhu saat kerja berat"),
+        }
+    }
+
+    /// A battery changes so slowly that a tenth counts; for the others it is noise.
+    fn number(self, value: f64, lang: Lang) -> String {
+        let tenths = (value * 10.0).round();
+        match self {
+            Topic::Battery if tenths % 10.0 != 0.0 => lang.num(tenths / 10.0, 1),
+            _ => lang.num(value.round(), 0),
+        }
+    }
+
+    fn show(self, value: f64, lang: Lang) -> String {
+        let unit = if self == Topic::Heat { "°C" } else { "%" };
+        format!("{}{unit}", self.number(value, lang))
+    }
+
+    fn change(self, delta: f64, lang: Lang) -> String {
+        // Less than half a point would be shown as 0.
+        if delta.abs() < 0.5 {
+            return lang.t("no change", "tetap").to_string();
+        }
+        let size = self.number(delta.abs(), lang);
+        let unit = match self {
+            Topic::Heat => "°C",
+            _ if size == "1" => lang.t(" point", " poin"),
+            _ => lang.t(" points", " poin"),
+        };
+        format!("{} {size}{unit}", self.direction(delta > 0.0, lang))
+    }
+
+    fn direction(self, up: bool, lang: Lang) -> &'static str {
+        if up { lang.t("up", "naik") } else { lang.t("down", "turun") }
+    }
+
+    /// Whether more of it is bad news.
+    fn up_is_worse(self) -> bool {
+        self != Topic::Battery
+    }
+
+    fn is_worse(self, delta: f64) -> bool {
+        match self {
+            // Downloads and builds move the disk a few points within a normal day.
+            Topic::Disk => delta >= 5.0,
+            // The battery's own estimate wobbles by about a point.
+            Topic::Battery => delta <= -2.0,
+            // Wear counts in whole points and only ever goes up; one or two is normal use.
+            Topic::Wear => delta >= 5.0,
+            // A warmer room alone moves the result by a few degrees.
+            Topic::Heat => delta >= 5.0,
+        }
+    }
+
+    fn nothing_new(self, lang: Lang) -> &'static str {
+        match self {
+            Topic::Heat => lang.t("not tested since", "belum dites lagi"),
+            _ => lang.t("not checked since", "belum dicek lagi"),
+        }
+    }
+
+    fn range(self) -> ((f64, String), (f64, String)) {
+        match self {
+            // Hardly any laptop stays below 40°C under load, and CPUs stop themselves around 100°C.
+            Topic::Heat => ((40.0, "40°".into()), (100.0, "100°".into())),
+            _ => ((0.0, "0%".into()), (100.0, "100%".into())),
+        }
+    }
+
+    fn trend(self, before: Option<Point>, now: Option<f64>, chart: Chart, lang: Lang) -> Trend {
+        let delta = before.zip(now).map(|((_, old), new)| new - old);
+        let change = match (delta, now) {
+            (Some(delta), _) => self.change(delta, lang),
+            (None, None) => self.nothing_new(lang).to_string(),
+            (None, Some(_)) => lang.t("first reading", "baru dicatat").to_string(),
+        };
+        let (low, high) = self.range();
+        Trend {
+            name: self.name(lang).to_string(),
+            before: before.map(|(day, value)| (self.show(value, lang), short_day(day, lang))),
+            now: now.map(|value| self.show(value, lang)),
+            change,
+            hot: delta.is_some_and(|d| self.is_worse(d)),
+            chart_title: format!("{}, {}", self.name(lang), span(chart.from, chart.to, lang)),
+            bars: chart.bars,
+            low,
+            high,
+        }
+    }
+}
+
+struct Chart {
+    from: NaiveDate,
+    to: NaiveDate,
+    bars: Vec<(String, Option<f64>)>,
+}
+
+fn short_day(day: NaiveDate, lang: Lang) -> String {
+    lang.day(&day.to_string())
+}
+
+/// "10 to 23 Dec", "28 Nov to 11 Dec", "9 Dec".
+fn span(from: NaiveDate, to: NaiveDate, lang: Lang) -> String {
+    let end = short_day(to, lang);
+    if from == to {
+        return end;
+    }
+    let same_month = (from.year(), from.month()) == (to.year(), to.month());
+    let start = if same_month { from.day().to_string() } else { short_day(from, lang) };
+    format!("{start} {} {end}", lang.t("to", "sampai"))
+}
+
+pub fn trends(entries: &[Entry], data: &Data, lang: Lang) -> Vec<Trend> {
+    trends_on(entries, data, lang, Local::now().date_naive())
+}
+
+fn trends_on(entries: &[Entry], data: &Data, lang: Lang, today: NaiveDate) -> Vec<Trend> {
+    let root = data.disk.as_ref().and_then(|d| d.root);
+    let health = data.battery.as_ref().filter(|b| b.present).and_then(|b| b.health_pct);
+    let snapshots = |value: &dyn Fn(&Entry) -> Option<f64>| -> Vec<Point> {
+        let all = entries.iter().filter(|e| e.kind == "snapshot");
+        all.filter_map(|e| Some((e.date()?, value(e)?))).collect()
+    };
+    let disk = snapshots(&|e| disk_share(e, root.as_ref()));
+    let battery = snapshots(&|e| e.num("battery_health_pct"));
+    let wear: Vec<Point> = ssd_checks(entries, data)
+        .iter()
+        .filter_map(|e| Some((e.date()?, e.num("percentage_used")?)))
+        .collect();
+    let heat: Vec<Point> =
+        load_tests(entries).iter().filter_map(|(e, max)| Some((e.date()?, *max))).collect();
+    [
+        per_day(Topic::Disk, &disk, root.map(|r| r.pct), today, lang),
+        per_day(Topic::Battery, &battery, health, today, lang),
+        per_test(Topic::Wear, &wear, lang),
+        per_test(Topic::Heat, &heat, lang),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// `points` are oldest first; `now` is the current reading.
+fn per_day(topic: Topic, points: &[Point], now: Option<f64>, today: NaiveDate, lang: Lang) -> Option<Trend> {
+    let last_of = |day: NaiveDate| points.iter().rfind(|(d, _)| *d == day).map(|(_, value)| *value);
+    let now = now.or_else(|| last_of(today));
+    let past: Vec<Point> = points.iter().copied().filter(|(day, _)| *day < today).collect();
+    let recent = past.iter().find(|(day, _)| (today - *day).num_days() <= COMPARE_DAYS);
+    let before = recent.or(past.last()).copied();
+    if before.is_none() && now.is_none() {
+        return None;
+    }
+    let days: Vec<NaiveDate> =
+        (0..BARS as u64).rev().filter_map(|back| today.checked_sub_days(Days::new(back))).collect();
+    let bars = days.iter().map(|&day| {
+        let value = if day == today { now } else { last_of(day) };
+        (day.day().to_string(), value)
+    });
+    let chart = Chart { from: *days.first()?, to: today, bars: bars.collect() };
+    Some(topic.trend(before, now, chart, lang))
+}
+
+/// A single test is the thing to compare the next one with, so it stands under "before".
+fn per_test(topic: Topic, points: &[Point], lang: Lang) -> Option<Trend> {
+    let (before, now) = match points {
+        [] => return None,
+        [only] => (*only, None),
+        [.., before, now] => (*before, Some(now.1)),
+    };
+    let shown = &points[points.len().saturating_sub(BARS)..];
+    let chart = Chart {
+        from: shown.first()?.0,
+        to: shown.last()?.0,
+        bars: shown.iter().map(|(day, value)| (day.day().to_string(), Some(*value))).collect(),
+    };
+    Some(topic.trend(Some(before), now, chart, lang))
 }
 
 /// The most important change in one sentence: "Disk use is up since 12 Dec".
-pub fn headline(_trends: &[Trend], _lang: Lang) -> String {
-    todo!("lane B")
+pub fn headline(trends: &[Trend], lang: Lang) -> String {
+    let topic = |t: &Trend| Topic::ALL.into_iter().find(|topic| topic.name(lang) == t.name);
+    let compared: Vec<(&Trend, &str)> = trends
+        .iter()
+        .filter(|t| t.now.is_some())
+        .filter_map(|t| Some((t, t.before.as_ref()?.1.as_str())))
+        .collect();
+    let worst = compared.iter().filter(|(t, _)| t.hot).find_map(|(t, day)| Some((topic(t)?, *day)));
+    if let Some((topic, day)) = worst {
+        return match topic {
+            Topic::Disk => {
+                lang.t(format!("Disk use is up since {day}"), format!("Disk makin penuh sejak {day}"))
+            }
+            Topic::Battery => lang.t(
+                format!("Battery capacity is down since {day}"),
+                format!("Kapasitas baterai turun sejak {day}"),
+            ),
+            Topic::Wear => {
+                lang.t(format!("The SSD is more worn than on {day}"), format!("SSD makin aus sejak {day}"))
+            }
+            Topic::Heat => lang.t(
+                format!("It gets hotter under load than on {day}"),
+                format!("Lebih panas saat kerja berat daripada {day}"),
+            ),
+        };
+    }
+    let Some((_, day)) = compared.first() else {
+        return lang.t("Nothing to compare yet", "Belum ada yang bisa dibandingkan").to_string();
+    };
+    // After a big clean-up "nothing has changed" would be wrong, though nothing got worse.
+    let better = |(t, _): &(&Trend, &str)| {
+        topic(t).is_some_and(|topic| t.change.starts_with(topic.direction(!topic.up_is_worse(), lang)))
+    };
+    if compared.iter().any(better) {
+        return lang.t(
+            format!("Nothing has become much worse since {day}"),
+            format!("Tidak ada yang jauh memburuk sejak {day}"),
+        );
+    }
+    lang.t(format!("Nothing has changed much since {day}"), format!("Belum banyak yang berubah sejak {day}"))
 }
 
 /// What happened when, newest first: ("9 Dec", "Load test reached 95°C").
-pub fn notes(_entries: &[Entry], _lang: Lang) -> Vec<(String, String)> {
-    todo!("lane B")
+pub fn notes(entries: &[Entry], lang: Lang) -> Vec<(String, String)> {
+    entries.iter().rev().filter_map(|e| Some((lang.day(&e.ts), note(e, lang)?))).collect()
+}
+
+/// `None` for a kind that a newer version may have written.
+fn note(entry: &Entry, lang: Lang) -> Option<String> {
+    Some(match entry.kind.as_str() {
+        "snapshot" => lang.t("Health saved", "Kondisi disimpan").to_string(),
+        "stress" => stress_note(entry, lang),
+        "disk" => disk_note(entry, lang),
+        "smart" => match entry.num("percentage_used").map(|v| lang.num(v, 0)) {
+            Some(used) => lang.t(format!("SSD check: {used}% worn"), format!("Cek SSD: aus {used}%")),
+            None => lang.t("SSD check", "Cek SSD").to_string(),
+        },
+        _ => return None,
+    })
+}
+
+fn stress_note(entry: &Entry, lang: Lang) -> String {
+    let max = entry.num("max_temp_c").map(|v| lang.num(v, 0));
+    let stopped = entry.data.get("cancelled").and_then(Value::as_bool) == Some(true);
+    match (max, stopped) {
+        (_, true) => lang.t("Load test stopped early", "Tes beban dihentikan").to_string(),
+        (Some(max), _) => lang.t(format!("Load test reached {max}°C"), format!("Tes beban mencapai {max}°C")),
+        (None, _) => lang.t("Load test done", "Tes beban selesai").to_string(),
+    }
+}
+
+/// The two tests with large files, which are what people know from the box.
+fn disk_note(entry: &Entry, lang: Lang) -> String {
+    let speed = |test: usize| {
+        let (key, ..) = bench::DISK_TESTS[test];
+        let mb_s = entry.data.get("tests")?.get(key)?.get("mb_s")?.as_f64()?;
+        Some(format!("{} MB/s", lang.num(mb_s, 0)))
+    };
+    let parts: Vec<String> = [
+        speed(0).map(|v| lang.t(format!("reads {v}"), format!("baca {v}"))),
+        speed(3).map(|v| lang.t(format!("writes {v}"), format!("tulis {v}"))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let name = lang.t("Disk speed test", "Tes kecepatan disk");
+    if parts.is_empty() { name.to_string() } else { format!("{name}: {}", parts.join(", ")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::lang::Lang::{En, Id};
+    use crate::model::sample;
+
+    fn entry(ts: &str, kind: &str, data: Value) -> Entry {
+        let ts = if ts.len() == 10 { format!("{ts}T09:30:00+08:00") } else { ts.to_string() };
+        Entry { ts, kind: kind.to_string(), data, source: None }
+    }
+
+    fn today() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 24).unwrap()
+    }
+
+    fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    const OLD_LINE: &str = r#"{"ts": "2026-11-02T08:00:00+07:00", "kind": "smart", "data": {"percentage_used": 12}, "source": "by hand"}"#;
+
+    // ------------------------------------------------------------ the file
+
+    #[test]
+    fn the_file_follows_the_environment() {
+        let home = Path::new("/home/user");
+        let normal = Place {
+            file: "/home/user/.local/share/sehatop/history.jsonl".into(),
+            older: Some("/home/user/.local/share/sehat/history.jsonl".into()),
+        };
+        assert_eq!(place(None, home), normal);
+        assert_eq!(place(Some(OsStr::new("")), home), normal);
+        let custom = place(Some(OsStr::new("/data")), home);
+        assert_eq!(custom, Place { file: "/data/history.jsonl".into(), older: None });
+    }
+
+    #[test]
+    fn the_older_history_is_copied_once_and_left_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let place = place(None, home.path());
+        let older = place.older.clone().unwrap();
+        assert_eq!(load_from(&place), []);
+        assert!(!place.file.exists(), "reading an empty history must not create one");
+
+        write(&older, &format!("{OLD_LINE}\n"));
+        let entries = load_from(&place);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source.as_deref(), Some("by hand"));
+        append_to(&place, "stress", json!({"max_temp_c": 80})).unwrap();
+        write(&older, "");
+        assert_eq!(load_from(&place).len(), 2, "copied only the first time");
+        assert_eq!(fs::read_to_string(&older).unwrap(), "");
+        let files = fs::read_dir(place.file.parent().unwrap()).unwrap().count();
+        assert_eq!(files, 1, "no temporary file is left");
+    }
+
+    #[test]
+    fn the_first_append_takes_the_older_history_along() {
+        let home = tempfile::tempdir().unwrap();
+        let place = place(None, home.path());
+        write(place.older.as_ref().unwrap(), OLD_LINE);
+        append_to(&place, "snapshot", json!({})).unwrap();
+        let kinds: Vec<String> = load_from(&place).into_iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, ["smart", "snapshot"]);
+    }
+
+    #[test]
+    fn a_failed_copy_still_shows_the_older_history() {
+        let home = tempfile::tempdir().unwrap();
+        let place = place(None, home.path());
+        write(place.older.as_ref().unwrap(), OLD_LINE);
+        // A file where the folder should be, so nothing can be written there.
+        write(&home.path().join(".local/share/sehatop"), "");
+        assert_eq!(load_from(&place).len(), 1);
+        assert!(append_to(&place, "snapshot", json!({})).is_err());
+    }
+
+    #[test]
+    fn append_starts_a_new_line_after_a_broken_one() {
+        let home = tempfile::tempdir().unwrap();
+        let place = place(Some(home.path().join("new/folder").as_os_str()), home.path());
+        let first = append_to(&place, "stress", json!({"max_temp_c": 80})).unwrap();
+        let mut text = fs::read_to_string(&place.file).unwrap();
+        text.push_str(r#"{"ts": "2026-12-0"#);
+        fs::write(&place.file, &text).unwrap();
+        let second = append_to(&place, "smart", json!({"percentage_used": 3})).unwrap();
+        let after = fs::read_to_string(&place.file).unwrap();
+        assert!(after.starts_with(&text) && after.ends_with('\n'), "{after}");
+        assert_eq!(load_from(&place), [first, second]);
+    }
+
+    #[test]
+    fn timestamps_have_an_offset_and_whole_seconds() {
+        let home = tempfile::tempdir().unwrap();
+        let place = place(Some(home.path().as_os_str()), home.path());
+        let ts = append_to(&place, "snapshot", json!({})).unwrap().ts;
+        assert_eq!(ts.len(), "2026-12-09T09:30:00+08:00".len(), "{ts}");
+        assert!(DateTime::parse_from_rfc3339(&ts).is_ok());
+    }
+
+    #[test]
+    fn entries_are_sorted_by_the_moment_and_broken_lines_skipped() {
+        let text = [
+            r#"{"ts": "2026-12-08T05:00:00+00:00", "kind": "second", "data": {}}"#,
+            r#"{"ts": "2026-12-08T10:00:00+08:00", "kind": "first", "data": {"n": 4}}"#,
+            r#"{"kind": "no time", "data": {}}"#,
+            r#"{"ts": "yesterday", "kind": "bad time", "data": {}}"#,
+            r#"{"ts": "2026-12-08T10:00:00+08:00", "data": {}}"#,
+            "{broken",
+            "",
+            "[1, 2]",
+            r#"{"ts": "2026-12-09T10:00:00+08:00", "kind": "third"}"#,
+        ];
+        let entries = parse(text.join("\n").as_bytes());
+        let kinds: Vec<&str> = entries.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["first", "second", "third"]);
+        assert_eq!((entries[0].num("n"), entries[2].num("n")), (Some(4.0), None));
+        // A cut-off character must not take the other lines with it.
+        let mut bytes = text[0].as_bytes().to_vec();
+        bytes.extend(b"\n{\"ts\": \"\xc3\n");
+        assert_eq!(parse(&bytes).len(), 1);
+    }
+
+    #[test]
+    fn latest_is_the_last_of_its_kind() {
+        let entries = [
+            entry("2026-12-01", "smart", json!({"n": 1})),
+            entry("2026-12-02", "smart", json!({"n": 2})),
+            entry("2026-12-03", "stress", json!({"n": 3})),
+        ];
+        assert_eq!(latest(&entries, "smart").unwrap().num("n"), Some(2.0));
+        assert_eq!(latest(&entries, "disk"), None);
+    }
+
+    // ------------------------------------------------------------ snapshots
+
+    #[test]
+    fn snapshot_keeps_the_keys_of_the_older_tool() {
+        let mut data = sample();
+        data.logs.as_mut().unwrap().wifi_crashes =
+            BTreeMap::from([("2026-12-17".into(), 9), ("2026-12-18".into(), 2), ("2026-12-24".into(), 1)]);
+        let expected = json!({
+            "battery_health_pct": 55.7, "charge_limit": 60.0,
+            "disk_used_pct": 76.3, "disk_free": 109_000_000_000u64, "disk_total": 493_408_342_016u64,
+            "cpu_temp_c": 55.0, "load1": 0.3, "profile": "Performance", "graphics": "hybrid",
+            "ram_available": 7_400_000_000u64, "uptime_s": 36_000.0,
+            "written_since_boot": 300_000_000_000u64, "wifi_recoveries_7d": 3,
+        });
+        assert_eq!(snapshot_on(&data, today()), expected);
+    }
+
+    #[test]
+    fn snapshot_of_missing_readings_is_empty_not_zero() {
+        let Value::Object(empty) = snapshot_on(&Data::default(), today()) else { panic!("not an object") };
+        assert_eq!(empty.len(), 13);
+        assert!(empty.values().all(Value::is_null), "{empty:?}");
+        let mut data = sample();
+        data.cpu.as_mut().unwrap().temp_idle_c = None;
+        data.logs.as_mut().unwrap().readable = false;
+        let snapshot = snapshot_on(&data, today());
+        assert_eq!(snapshot["cpu_temp_c"], json!(63.0));
+        assert_eq!(snapshot["wifi_recoveries_7d"], Value::Null);
+    }
+
+    #[test]
+    fn a_snapshot_is_due_after_20_hours() {
+        let now = DateTime::parse_from_rfc3339("2026-12-24T10:00:00+08:00").unwrap();
+        let due = |ts: &str, kind: &str| snapshot_due_at(&[entry(ts, kind, json!({}))], now);
+        assert!(snapshot_due_at(&[], now));
+        assert!(due("2026-12-23T14:00:00+08:00", "snapshot"));
+        assert!(!due("2026-12-23T14:00:01+08:00", "snapshot"));
+        assert!(!due("2026-12-24T01:00:00+00:00", "snapshot"));
+        assert!(due("2026-12-24T09:00:00+08:00", "stress"));
+        // Saved while the clock was wrong.
+        assert!(due("2031-01-01T00:00:00+08:00", "snapshot"));
+    }
+
+    // ------------------------------------------------------------ trends
+
+    fn snapshot_entry(day: &str, disk: f64, battery: f64) -> Entry {
+        let data = json!({"disk_used_pct": disk, "disk_total": 1, "battery_health_pct": battery});
+        entry(day, "snapshot", data)
+    }
+
+    fn trend(entries: &[Entry], topic: Topic) -> Trend {
+        let all = trends_on(entries, &sample(), En, today());
+        all.into_iter().find(|t| t.name == topic.name(En)).unwrap()
+    }
+
+    fn pair(value: &str, day: &str) -> Option<(String, String)> {
+        Some((value.to_string(), day.to_string()))
+    }
+
+    #[test]
+    fn compares_with_the_oldest_snapshot_of_the_last_30_days() {
+        let entries = [
+            snapshot_entry("2026-11-23", 20.0, 60.0),
+            snapshot_entry("2026-11-24", 60.3, 55.8),
+            snapshot_entry("2026-12-20", 70.0, 55.7),
+            snapshot_entry("2026-12-24", 76.0, 55.7),
+        ];
+        let disk = trend(&entries, Topic::Disk);
+        assert_eq!((disk.before, disk.now.as_deref()), (pair("60%", "24 Nov"), Some("76%")));
+        assert_eq!((disk.change.as_str(), disk.hot), ("up 16 points", true));
+        let battery = trend(&entries, Topic::Battery);
+        assert_eq!((battery.before, battery.now.as_deref()), (pair("55.8%", "24 Nov"), Some("55.7%")));
+        assert_eq!((battery.change.as_str(), battery.hot), ("no change", false));
+        // Without one in that time, the newest older one.
+        let disk = trend(&entries[..1], Topic::Disk);
+        assert_eq!(disk.before, pair("20%", "23 Nov"));
+    }
+
+    #[test]
+    fn todays_snapshot_is_not_a_comparison() {
+        let disk = trend(&[snapshot_entry("2026-12-24", 10.0, 50.0)], Topic::Disk);
+        assert_eq!((disk.before, disk.change.as_str(), disk.hot), (None, "first reading", false));
+    }
+
+    #[test]
+    fn old_disk_numbers_are_converted_to_the_way_df_counts() {
+        // 493.4 GB in all, but only 351 + 109 = 460 GB for the user.
+        let old = [entry("2026-12-12", "snapshot", json!({"disk_used_pct": 60}))];
+        assert_eq!(trend(&old, Topic::Disk).before, pair("64%", "12 Dec"));
+        let full = [entry("2026-12-12", "snapshot", json!({"disk_used_pct": 95}))];
+        assert_eq!(trend(&full, Topic::Disk).before, pair("100%", "12 Dec"));
+        let new = [entry("2026-12-12", "snapshot", json!({"disk_used_pct": 60, "disk_total": 5}))];
+        assert_eq!(trend(&new, Topic::Disk).before, pair("60%", "12 Dec"));
+    }
+
+    #[test]
+    fn a_change_for_the_worse_is_hot() {
+        let hot = |topic: Topic, delta| topic.is_worse(delta);
+        assert!(hot(Topic::Disk, 5.0) && !hot(Topic::Disk, 4.9) && !hot(Topic::Disk, -20.0));
+        assert!(hot(Topic::Battery, -2.0) && !hot(Topic::Battery, -1.9) && !hot(Topic::Battery, 20.0));
+        assert!(hot(Topic::Wear, 5.0) && !hot(Topic::Wear, 4.0));
+        assert!(hot(Topic::Heat, 5.0) && !hot(Topic::Heat, 4.9));
+    }
+
+    #[test]
+    fn changes_in_words() {
+        assert_eq!(Topic::Disk.change(0.49, En), "no change");
+        assert_eq!(Topic::Disk.change(0.5, En), "up 1 point");
+        assert_eq!(Topic::Battery.change(-2.0, En), "down 2 points");
+        assert_eq!(Topic::Battery.change(-6.3, Id), "turun 6,3 poin");
+        assert_eq!(Topic::Heat.change(7.0, En), "up 7°C");
+        assert_eq!(Topic::Heat.change(0.0, Id), "tetap");
+    }
+
+    #[test]
+    fn one_bar_per_day_with_gaps() {
+        let entries = [
+            entry("2026-12-12T08:00:00+08:00", "snapshot", json!({"disk_used_pct": 50, "disk_total": 1})),
+            entry("2026-12-12T20:00:00+08:00", "snapshot", json!({"disk_used_pct": 52, "disk_total": 1})),
+            snapshot_entry("2026-12-24", 1.0, 1.0),
+        ];
+        let disk = trend(&entries, Topic::Disk);
+        assert_eq!(disk.chart_title, "Disk used, 11 to 24 Dec");
+        assert_eq!(disk.bars.len(), 14);
+        assert_eq!(disk.bars[0], ("11".to_string(), None));
+        assert_eq!(disk.bars[1], ("12".to_string(), Some(52.0)));
+        assert_eq!(disk.bars[13], ("24".to_string(), Some(76.3)), "today is the current reading");
+        assert_eq!((disk.low, disk.high), ((0.0, "0%".to_string()), (100.0, "100%".to_string())));
+    }
+
+    #[test]
+    fn a_single_test_waits_for_the_next_one() {
+        let one = [
+            entry("2026-12-08", "smart", json!({"percentage_used": 23})),
+            entry("2026-12-09", "stress", json!({"max_temp_c": 95})),
+        ];
+        let wear = trend(&one, Topic::Wear);
+        assert_eq!((wear.before, wear.now), (pair("23%", "8 Dec"), None));
+        assert_eq!(
+            (wear.change.as_str(), wear.chart_title.as_str()),
+            ("not checked since", "SSD wear, 8 Dec")
+        );
+        let heat = trend(&one, Topic::Heat);
+        assert_eq!((heat.before, heat.change.as_str()), (pair("95°C", "9 Dec"), "not tested since"));
+        assert_eq!((heat.low.0, heat.high.0), (40.0, 100.0));
+    }
+
+    #[test]
+    fn tests_are_compared_with_the_one_before() {
+        let mut entries: Vec<Entry> = (1..=20)
+            .map(|day| entry(&format!("2026-12-{day:02}"), "stress", json!({"max_temp_c": 70 + day})))
+            .collect();
+        entries.push(entry("2026-12-21", "stress", json!({"max_temp_c": 99, "cancelled": true})));
+        let heat = trend(&entries, Topic::Heat);
+        assert_eq!((heat.before, heat.now.as_deref()), (pair("89°C", "19 Dec"), Some("90°C")));
+        assert_eq!((heat.bars.len(), heat.bars[0].0.as_str()), (14, "7"));
+        assert_eq!(heat.chart_title, "Temperature under load, 7 to 20 Dec");
+    }
+
+    #[test]
+    fn what_nobody_knows_is_left_out() {
+        assert_eq!(trends_on(&[], &Data::default(), En, today()), []);
+        // The checks belong to an SSD that is not in the laptop any more.
+        let other = [entry("2026-12-08", "smart", json!({"model": "OTHER", "percentage_used": 90}))];
+        let names: Vec<String> =
+            trends_on(&other, &sample(), Id, today()).into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["Disk terpakai", "Kapasitas baterai"]);
+    }
+
+    #[test]
+    fn chart_titles_over_a_month() {
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert_eq!(span(day(2026, 11, 28), day(2026, 12, 11), En), "28 Nov to 11 Dec");
+        assert_eq!(span(day(2026, 12, 10), day(2026, 12, 23), Id), "10 sampai 23 Des");
+        assert_eq!(span(day(2025, 12, 10), day(2026, 12, 23), En), "10 Dec to 23 Dec");
+    }
+
+    // ------------------------------------------------------------ sentences
+
+    #[test]
+    fn headlines() {
+        let of = |entries: &[Entry], lang| headline(&trends_on(entries, &sample(), lang, today()), lang);
+        // The sample has 76.3% of the disk in use and a battery of 55.7%.
+        let fuller = [snapshot_entry("2026-12-12", 60.0, 62.0)];
+        assert_eq!(of(&fuller, En), "Disk use is up since 12 Dec");
+        assert_eq!(of(&fuller, Id), "Disk makin penuh sejak 12 Des");
+        let weaker = [snapshot_entry("2026-12-08", 76.0, 62.0)];
+        assert_eq!(of(&weaker, En), "Battery capacity is down since 8 Dec");
+        let same = [snapshot_entry("2026-12-08", 74.0, 55.7)];
+        assert_eq!(of(&same, En), "Nothing has changed much since 8 Dec");
+        // Half the disk was cleaned: a lot has changed, only not for the worse.
+        let cleaned = [snapshot_entry("2026-12-08", 99.0, 55.7)];
+        assert_eq!(of(&cleaned, En), "Nothing has become much worse since 8 Dec");
+        assert_eq!(of(&[], En), "Nothing to compare yet");
+        assert_eq!(headline(&[], Id), "Belum ada yang bisa dibandingkan");
+        let one_test = [entry("2026-12-08", "stress", json!({"max_temp_c": 95}))];
+        assert_eq!(of(&one_test, En), "Nothing to compare yet");
+    }
+
+    #[test]
+    fn notes_in_plain_words() {
+        let entries = [
+            entry(
+                "2026-12-08",
+                "disk",
+                json!({"tests": {"Baca berurutan 1M Q8": {"mb_s": 2136}, "Tulis berurutan 1M Q8": {"mb_s": 1200.4}}}),
+            ),
+            entry("2026-12-09", "disk", json!({"tests": {"Baca berurutan 1M Q8": null}})),
+            entry("2026-12-10", "smart", json!({"percentage_used": 23})),
+            entry("2026-12-11", "stress", json!({"max_temp_c": 95.0})),
+            entry("2026-12-12", "from the future", json!({})),
+            entry("2026-12-13", "snapshot", json!({})),
+        ];
+        let text = |lang| -> Vec<String> {
+            notes(&entries, lang).into_iter().map(|(day, note)| format!("{day}: {note}")).collect()
+        };
+        assert_eq!(
+            text(En),
+            [
+                "13 Dec: Health saved",
+                "11 Dec: Load test reached 95°C",
+                "10 Dec: SSD check: 23% worn",
+                "9 Dec: Disk speed test",
+                "8 Dec: Disk speed test: reads 2,136 MB/s, writes 1,200 MB/s",
+            ]
+        );
+        assert_eq!(text(Id)[4], "8 Des: Tes kecepatan disk: baca 2.136 MB/s, tulis 1.200 MB/s");
+    }
 }
