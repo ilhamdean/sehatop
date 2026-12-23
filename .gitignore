@@ -7,4 +7,3 @@ dist/
 
 # Rust
 /target/
-*.snap.new

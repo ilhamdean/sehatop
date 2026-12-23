@@ -22,7 +22,6 @@ signal-hook = "0.3"
 terminal-colorsaurus = "1.0"
 
 [dev-dependencies]
-insta = "1.49"
 tempfile = "3"
 
 [profile.dev]

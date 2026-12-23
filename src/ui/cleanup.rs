@@ -8,7 +8,7 @@ use super::canvas::{Canvas, Hint, LEFT, message_row, right_edge};
 use super::dialog::{Confirm, Dialog};
 use super::scroll::{max_extra, offset, step};
 use super::text::{fit, width};
-use crate::clean::{CleanEvent, Item, ScanEvent, Work};
+use crate::clean::{CleanEvent, Item, ORDER, ScanEvent, Work};
 use crate::lang::Lang;
 use crate::model::Space;
 
@@ -70,6 +70,11 @@ enum Row<'a> {
     Line(&'a Line),
 }
 
+/// Place of a line on the page. An unknown key goes last.
+fn rank(key: &str) -> usize {
+    ORDER.iter().position(|k| *k == key).unwrap_or(ORDER.len())
+}
+
 impl CleanUp {
     /// `true` when the caller has to start the search: the page was opened for the first time.
     pub fn start_scan(&mut self) -> bool {
@@ -112,7 +117,9 @@ impl CleanUp {
             }
             None => {
                 let ticked = item.ticked;
-                self.lines.push(Line { item, ticked, touched: false, state: State::Here });
+                // Lines arrive in the order they are found; the page always shows the same order.
+                let at = self.lines.partition_point(|l| rank(l.item.key) <= rank(item.key));
+                self.lines.insert(at, Line { item, ticked, touched: false, state: State::Here });
             }
         }
         self.selected.follow(&self.keys());
