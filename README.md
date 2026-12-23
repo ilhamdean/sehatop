@@ -7,7 +7,7 @@ English · [Bahasa Indonesia](README.id.md)
 <p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/demo-dark.gif">
-    <img src="docs/demo-light.gif" width="100%" alt="sehatop lists two problems, opens the cooling problem, frees 37 GB on the Clean up page, then shows disk use over two weeks on the History page">
+    <img src="docs/demo-light.gif" width="100%" alt="sehatop lists two problems, opens the cooling problem, frees 28.6 GB on the Clean up page, then shows disk use over two weeks on the History page">
   </picture>
 </p>
 

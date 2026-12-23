@@ -7,7 +7,7 @@ Mengecek kesehatan laptop Linux dari terminal.
 <p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/demo-dark.gif">
-    <img src="docs/demo-light.gif" width="100%" alt="sehatop menampilkan dua masalah, membuka masalah pendinginan, mengosongkan 37 GB di halaman Bersihkan, lalu menampilkan pemakaian disk dua minggu di halaman Riwayat">
+    <img src="docs/demo-light.gif" width="100%" alt="sehatop menampilkan dua masalah, membuka masalah pendinginan, mengosongkan 28,6 GB di halaman Bersihkan, lalu menampilkan pemakaian disk dua minggu di halaman Riwayat">
   </picture>
 </p>
 
