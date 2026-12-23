@@ -161,10 +161,11 @@ pub fn hints(app: &App) -> Vec<Hint> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::app::Effect;
-    use super::super::fixtures::{app, checks, key, keys, lines, render, screen, with_checks};
+    use super::super::app::{Effect, Event};
+    use super::super::fixtures::{app, checks, item, key, keys, lines, render, screen, with_checks};
     use super::*;
     use crate::checks::{Action, ActionKind};
+    use crate::clean::ScanEvent;
     use crate::lang::Lang::{En, Id};
     use ratatui::crossterm::event::KeyCode;
 
@@ -348,5 +349,37 @@ mod tests {
             vec![Action { label: "Clean up".into(), hint: String::new(), kind: ActionKind::OpenCleanUp }];
         a.set_checks(list, String::new());
         assert_eq!(key(&mut a, KeyCode::Enter), [Effect::Scan]);
+    }
+
+    #[test]
+    fn new_readings_keep_the_selected_action_and_its_question() {
+        let mut a = opened(En);
+        keys(&mut a, KeyCode::Down, 3);
+        key(&mut a, KeyCode::Enter);
+        // Another action goes, and the selection stays on "Test again".
+        let mut list = checks();
+        list[0].detail.actions.remove(0);
+        a.set_checks(list.clone(), String::new());
+        assert!(a.dialog.is_some());
+        assert_eq!(a.open.as_ref().map(|o| o.action), Some(2));
+        // Now it is gone itself, or its page. Enter must not start it any more.
+        list[0].detail.actions.pop();
+        for list in [list.clone(), list[1..].to_vec()] {
+            let mut a = opened(En);
+            key(&mut a, KeyCode::Char('4'));
+            assert!(a.dialog.is_some());
+            a.set_checks(list, String::new());
+            assert!(a.dialog.is_none());
+        }
+    }
+
+    #[test]
+    fn the_question_on_clean_up_stays_when_a_page_on_health_goes() {
+        let mut a = opened(En);
+        key(&mut a, KeyCode::Tab);
+        a.on_event(Event::Scan(ScanEvent::Item(item("rust", Some(9), true))));
+        key(&mut a, KeyCode::Enter);
+        a.set_checks(checks()[1..].to_vec(), String::new());
+        assert!(a.open.is_none() && a.dialog.is_some());
     }
 }

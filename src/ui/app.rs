@@ -19,7 +19,7 @@ use super::test_run::{STRESS_SECONDS, TestRun};
 use super::text::{fit, width};
 use super::theme::Theme;
 use crate::bench::{DISK_TEST_WRITES_GB, Sample, Speed, StressResult};
-use crate::checks::{ActionKind, Check};
+use crate::checks::{Action, ActionKind, Check};
 use crate::clean::{CleanEvent, Item, ScanEvent};
 use crate::history::{Entry, Trend};
 use crate::lang::Lang;
@@ -230,16 +230,32 @@ impl App {
     }
 
     pub fn set_checks(&mut self, checks: Vec<Check>, headline: String) {
+        let action = self.selected_action().map(|a| a.label.clone());
         self.checks = checks;
         self.headline = headline;
         self.selected.follow(&self.check_ids());
-        if let Some(open) = &mut self.open {
-            match self.checks.iter().find(|c| c.id == open.id) {
-                Some(check) => open.action = open.action.min(check.detail.actions.len().saturating_sub(1)),
-                None => self.open = None,
-            }
-        }
+        self.follow_action(action.as_deref());
         self.dirty = true;
+    }
+
+    fn selected_action(&self) -> Option<&Action> {
+        self.open_check()?.detail.actions.get(self.open.as_ref()?.action)
+    }
+
+    /// Stay on this action while others come and go around it. If it is gone, or its whole page,
+    /// a question about it makes no sense any more.
+    fn follow_action(&mut self, label: Option<&str>) {
+        let actions = self.open_check().map(|check| &check.detail.actions);
+        let at = actions.and_then(|all| all.iter().position(|a| Some(a.label.as_str()) == label));
+        let count = actions.map(Vec::len);
+        match (&mut self.open, count) {
+            (Some(open), Some(count)) => open.action = at.unwrap_or(open.action.min(count.saturating_sub(1))),
+            _ => self.open = None,
+        }
+        // Clean up asks its own question.
+        if at.is_none() && self.page == Page::Health {
+            self.dialog = None;
+        }
     }
 
     pub fn set_history(&mut self, trends: Vec<Trend>, headline: String, notes: Vec<(String, String)>) {
