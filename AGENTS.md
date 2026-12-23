@@ -6,8 +6,8 @@ Checks the health of a Linux laptop from the terminal. Rust, Ratatui, one binary
 - `src/model.rs`: everything that was read, as plain data. What a laptop may lack is an `Option`. Field names are the JSON names of `sehatop json`.
 - `src/collect/`: read-only collectors, one thread each. Parsers are pure functions; sysfs roots can be injected.
 - `src/checks/`: turns readings into the lines of the Health page. Every rule and every sentence about health lives here, none in the UI.
-- `src/clean.rs`: finds and deletes things that take up space. The only code that deletes files.
-- `src/bench.rs`: CPU load test and `fio` disk test.
+- `src/clean/`: finds and deletes things that take up space. The only code that deletes files.
+- `src/bench/`: CPU load test and `fio` disk test.
 - `src/history.rs`: append-only `history.jsonl`, trends and notes.
 - `src/ui/`: app state, drawing, and a small runtime that owns the terminal. `src/report.rs`: the same lines as plain text.
 - `src/lang.rs`: `lang.t("English", "Indonesia")` keeps both texts side by side.

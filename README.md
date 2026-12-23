@@ -28,7 +28,7 @@ The download is one file for x86_64. To build it yourself:
 cargo install --git https://github.com/ilhamdean/sehatop
 ```
 
-SSD wear needs `smartmontools`, and the disk speed test needs `fio`. Everything else works without extra packages.
+SSD wear needs `smartmontools` and an NVMe disk. The disk speed test needs `fio`. Everything else works without extra packages.
 
 ## What counts as a problem
 
@@ -36,7 +36,7 @@ SSD wear needs `smartmontools`, and the disk speed test needs `fio`. Everything 
 |---|---|
 | Cooling | the CPU slows down from heat during a 30-second load test, which you start yourself |
 | Battery | it holds less than 60% of what it held when new |
-| Memory | less than 10% is free, more than 90% of the swap is in use, or Linux had to kill a program to free memory |
+| Memory | less than 10% is free, more than 90% of the swap is in use, programs have to wait for memory, or Linux had to kill one |
 | Disk | it is 80% full |
 | SSD | it is 70% worn, or reports errors |
 | WiFi | the adapter crashed 10 times or more in 7 days |
@@ -56,9 +56,10 @@ If your laptop doesn't have the hardware or the sensor for a check, that check i
 ```sh
 sehatop             # open the app
 sehatop report      # print the result and exit
-sehatop json        # the same as JSON
+sehatop json        # print all readings as JSON
 sehatop stress      # 30-second CPU load test
 sehatop disk        # disk speed test, writes about 3.5 GB
+sehatop snapshot    # save today's readings to the history
 sehatop --lang id   # Bahasa Indonesia
 ```
 

@@ -28,7 +28,7 @@ Unduhannya satu file untuk x86_64. Kalau mau build sendiri:
 cargo install --git https://github.com/ilhamdean/sehatop
 ```
 
-Keausan SSD butuh `smartmontools`, dan tes kecepatan disk butuh `fio`. Selain itu tidak perlu paket tambahan.
+Keausan SSD butuh `smartmontools` dan disk NVMe. Tes kecepatan disk butuh `fio`. Selain itu tidak perlu paket tambahan.
 
 Tampilannya berbahasa Inggris. Untuk bahasa Indonesia, jalankan `sehatop --lang id`.
 
@@ -38,7 +38,7 @@ Tampilannya berbahasa Inggris. Untuk bahasa Indonesia, jalankan `sehatop --lang 
 |---|---|
 | Pendinginan | CPU melambat karena panas saat tes beban 30 detik, yang kamu mulai sendiri |
 | Baterai | kapasitasnya di bawah 60% dari saat baru |
-| Memori | sisa di bawah 10%, lebih dari 90% swap terpakai, atau Linux terpaksa mematikan program karena memori habis |
+| Memori | sisa di bawah 10%, lebih dari 90% swap terpakai, program harus menunggu memori, atau Linux terpaksa mematikan program |
 | Disk | terisi 80% |
 | SSD | keausannya 70%, atau melaporkan error |
 | WiFi | adapternya crash 10 kali atau lebih dalam 7 hari |
@@ -58,9 +58,10 @@ Kalau laptopmu tidak punya perangkat atau sensor untuk satu pemeriksaan, pemerik
 ```sh
 sehatop             # buka aplikasinya
 sehatop report      # tampilkan hasil lalu selesai
-sehatop json        # hasil yang sama sebagai JSON
+sehatop json        # tampilkan semua data sebagai JSON
 sehatop stress      # tes beban CPU 30 detik
 sehatop disk        # tes kecepatan disk, menulis sekitar 3,5 GB
+sehatop snapshot    # simpan data hari ini ke riwayat
 sehatop --lang id   # Bahasa Indonesia
 ```
 

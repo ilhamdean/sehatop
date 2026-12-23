@@ -100,36 +100,45 @@ fn stopped(lang: Lang) -> std::io::Error {
 
 fn stress(seconds: u64, lang: Lang) -> std::io::Result<()> {
     let cancel = stop_flag()?;
+    let mut out = std::io::stdout();
     let head = lang.t(["second", "temp", "MHz", "watts", "fan"], ["detik", "suhu", "MHz", "watt", "kipas"]);
-    println!("{:>6} {:>7} {:>7} {:>7} {:>7}", head[0], head[1], head[2], head[3], head[4]);
+    writeln!(out, "{:>6} {:>7} {:>7} {:>7} {:>7}", head[0], head[1], head[2], head[3], head[4])?;
     let show = |v: Option<f64>, digits| v.map_or("-".to_string(), |v| lang.num(v, digits));
     let result = bench::cpu_stress(seconds, 10, &cancel, |s| {
         let temp = s.temp_c.map_or("-".to_string(), |v| format!("{}°C", lang.num(v, 0)));
-        println!("{:>6.0} {temp:>7} {:>7} {:>7} {:>7}", s.t, show(s.mhz, 0), show(s.w, 1), show(s.fan, 0));
+        let row =
+            format!("{:>6.0} {temp:>7} {:>7} {:>7} {:>7}", s.t, show(s.mhz, 0), show(s.w, 1), show(s.fan, 0));
+        // The reader went away (`sehatop stress | head`): stop the load too.
+        if writeln!(out, "{row}").is_err() {
+            cancel.store(true, Ordering::Relaxed);
+        }
     });
     if cancel.load(Ordering::Relaxed) {
         return Err(stopped(lang));
     }
     history::append("stress", serde_json::to_value(&result)?)?;
-    println!("\n{}", bench::verdict(&result, lang));
-    Ok(())
+    writeln!(out, "\n{}", bench::verdict(&result, lang))
 }
 
 fn disk(lang: Lang) -> std::io::Result<()> {
     let cancel = stop_flag()?;
+    let mut out = std::io::stdout();
     let gb = lang.num(bench::DISK_TEST_WRITES_GB, 1);
-    println!(
+    writeln!(
+        out,
         "{}",
         lang.t(
             format!("Writing about {gb} GB, takes about a minute"),
             format!("Menulis sekitar {gb} GB, sekitar satu menit"),
         )
-    );
+    )?;
     let data = bench::disk_speed(&cancel, lang, |i, speed| {
         let (_, en, id) = bench::DISK_TESTS[i];
         let value =
             speed.map_or(lang.t("failed", "gagal").to_string(), |s| format!("{} MB/s", lang.num(s.mb_s, 0)));
-        println!("  {:<34} {value:>12}", lang.t(en, id));
+        if writeln!(out, "  {:<34} {value:>12}", lang.t(en, id)).is_err() {
+            cancel.store(true, Ordering::Relaxed);
+        }
     })
     .map_err(std::io::Error::other)?;
     if cancel.load(Ordering::Relaxed) {
