@@ -579,17 +579,17 @@ mod tests {
 
     #[test]
     fn a_late_size_ticks_its_line_unless_the_user_did_something_else() {
-        let mut a = opened(En, vec![item("go", None, true), item("rust", Some(10), true)]);
+        let mut a = opened(En, vec![item("rust", None, true), item("go", Some(10), true)]);
         assert!(page(&mut a)[8].starts_with("   [ ]"), "an unknown size can't be ticked yet");
         key(&mut a, KeyCode::Char(' '));
         assert_eq!(page(&mut a)[26], "   Still measuring this one");
-        a.on_event(Event::Scan(ScanEvent::Item(item("go", Some(5_000_000_000), true))));
+        a.on_event(Event::Scan(ScanEvent::Item(item("rust", Some(5_000_000_000), true))));
         assert!(page(&mut a)[8].starts_with("   [x]"));
         assert!(page(&mut a)[3].starts_with("   5.0 GB will be freed"));
 
         // Unticked by the user: a corrected size must not tick it again.
         key(&mut a, KeyCode::Char(' '));
-        a.on_event(Event::Scan(ScanEvent::Item(item("go", Some(6_000_000_000), true))));
+        a.on_event(Event::Scan(ScanEvent::Item(item("rust", Some(6_000_000_000), true))));
         assert!(page(&mut a)[8].starts_with("   [ ]"));
         assert!(page(&mut a)[8].ends_with("6.0 GB"));
     }
@@ -598,12 +598,13 @@ mod tests {
     fn empty_lines_are_hidden_and_the_selection_stays_on_its_line() {
         let mut a =
             opened(En, vec![item("go", None, true), item("rust", None, true), item("npm", Some(7), false)]);
+        // They arrive in any order; the page shows rust, go, npm.
         key(&mut a, KeyCode::Down);
-        a.on_event(Event::Scan(ScanEvent::Item(item("go", Some(0), true))));
-        assert!(!page(&mut a).iter().any(|l| l.contains("go ")));
-        a.on_event(Event::Scan(ScanEvent::Item(item("rust", Some(3_000_000_000), false))));
+        a.on_event(Event::Scan(ScanEvent::Item(item("rust", Some(0), true))));
+        assert!(!page(&mut a).iter().any(|l| l.contains("rust ")));
+        a.on_event(Event::Scan(ScanEvent::Item(item("go", Some(3_000_000_000), false))));
         key(&mut a, KeyCode::Char(' '));
-        assert!(page(&mut a)[3].starts_with("   3.0 GB will be freed"), "rust is still selected");
+        assert!(page(&mut a)[3].starts_with("   3.0 GB will be freed"), "go is still selected");
     }
 
     #[test]
@@ -654,11 +655,11 @@ mod tests {
         let next = a.on_event(Event::Clean(CleanEvent::AllDone));
         assert_eq!(
             next,
-            [Effect::CleanInTerminal(vec![("logs", "sudo journalctl --vacuum-size=200M".into())])]
+            [Effect::CleanInTerminal(vec![("journal", "sudo journalctl --vacuum-size=200M".into())])]
         );
         assert!(!key(&mut a, KeyCode::Char('q')).contains(&Effect::Quit));
 
-        assert_eq!(a.on_event(Event::CleanedInTerminal(vec![("logs", true)])), [Effect::Read]);
+        assert_eq!(a.on_event(Event::CleanedInTerminal(vec![("journal", true)])), [Effect::Read]);
         let shown = page(&mut a);
         // 14.1 + 3.8 + 5.4; the line that failed doesn't count.
         assert!(shown[3].starts_with("   23.3 GB freed"), "{shown:#?}");
@@ -684,7 +685,7 @@ mod tests {
             a.on_event(Event::Clean(CleanEvent::Finished(key, Ok(()))));
         }
         a.on_event(Event::Clean(CleanEvent::AllDone));
-        a.on_event(Event::CleanedInTerminal(vec![("logs", false)]));
+        a.on_event(Event::CleanedInTerminal(vec![("journal", false)]));
         let mut disk = a.data.disk.clone().unwrap();
         disk.root = Some(Space { total: 493, used: 322_400_000_000, free: 137_600_000_000, pct: 70.0 });
         a.on_event(Event::Reading(Reading::Disk(disk)));
@@ -722,6 +723,7 @@ mod tests {
             all.extend(items().into_iter().filter(|i| i.job.is_none()));
             let mut a = opened(lang, all);
             for (w, h) in [(60, 16), (80, 24), (100, 28)] {
+                a.resize(w, h);
                 keys(&mut a, KeyCode::End, 1);
                 let shown = lines(&render(&mut a, w, h));
                 let last = &shown[usize::from(h) - 3];

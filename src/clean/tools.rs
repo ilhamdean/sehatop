@@ -29,7 +29,8 @@ fn docker_size(text: &str) -> Option<u64> {
         "TB" => 1e12,
         _ => return None,
     };
-    Some((number * factor) as u64)
+    // Rounded, because 8.431 * 1e9 is a hair below the whole number.
+    Some((number * factor).round() as u64)
 }
 
 /// `journalctl --disk-usage`: "Archived and active journals take up 975.6M in the file system."
@@ -44,7 +45,7 @@ pub(super) fn journal_size(output: &str) -> Option<u64> {
         "T" => 4,
         _ => return None,
     };
-    Some((number * 1024_f64.powi(power)) as u64)
+    Some((number * 1024_f64.powi(power)).round() as u64)
 }
 
 fn split_unit(text: &str) -> Option<(f64, &str)> {

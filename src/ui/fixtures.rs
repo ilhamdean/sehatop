@@ -185,7 +185,7 @@ pub fn items() -> Vec<Item> {
             false,
         ),
         clean(
-            "logs",
+            "journal",
             "System logs",
             "Old logs are gone for good",
             gb(54),
@@ -195,7 +195,7 @@ pub fn items() -> Vec<Item> {
         clean("go", "Go build cache", "Rebuilt automatically", gb(38), "go clean -cache", true),
         look("flatpak", "Flatpak apps", "Remove unused ones in your app store", gb(156)),
         look("steam", "Steam", "Remove games in Steam", None),
-        look("volumes", "Docker volumes", "May hold databases from old projects", gb(73)),
+        look("docker-volumes", "Docker volumes", "May hold databases from old projects", gb(73)),
     ]
 }
 
