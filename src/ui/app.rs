@@ -694,10 +694,11 @@ impl App {
         effects
     }
 
-    /// New readings are in. The first complete set goes into the history, once.
+    /// New readings are in. The first set goes into the history, once. What could not be read is
+    /// left out of it: waiting for the kernel log would mean that some laptops never save anything.
     fn refreshed(&mut self) -> Vec<Effect> {
         let mut effects = vec![Effect::Refresh];
-        if self.data.complete() && self.idle_temperature_in && !self.snapshot_asked {
+        if !self.checking() && self.idle_temperature_in && !self.snapshot_asked {
             self.snapshot_asked = true;
             effects.push(Effect::Snapshot);
         }
@@ -866,8 +867,20 @@ mod tests {
         a.on_event(Event::Reading(Reading::Updates(Updates::default())));
         a.set_checks(checks(), "2 things need attention".into());
         assert_eq!(a.headline(), "Checking…");
-        assert_eq!(a.on_event(Event::ReadingsDone), [Effect::Refresh], "half a reading is not saved");
+        a.on_event(Event::ReadingsDone);
         assert_eq!(a.headline(), "2 things need attention");
+    }
+
+    #[test]
+    fn todays_numbers_are_saved_without_what_could_not_be_read() {
+        let mut a = App::new(En, Theme::PLAIN, Vec::new());
+        a.start();
+        for reading in readings().into_iter().filter(|r| !matches!(r, Reading::Logs(_))) {
+            a.on_event(Event::Reading(reading));
+        }
+        let cpu = Reading::Cpu(model::sample().cpu.unwrap());
+        assert_eq!(a.on_event(Event::Reading(cpu)), [Effect::Refresh], "the log may still come");
+        assert_eq!(a.on_event(Event::ReadingsDone), [Effect::Refresh, Effect::Snapshot]);
     }
 
     #[test]
