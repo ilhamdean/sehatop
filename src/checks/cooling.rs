@@ -174,12 +174,12 @@ fn explain(test: &Entry, max: &str, verdict: Verdict, input: &Input) -> String {
         ),
         Verdict::SpeedUnknown if no_start_to_trust(test) => lang.t(
             format!(
-                "The CPU reached {max} in the last test. Whether the heat makes it slower can't be \
-                 measured on this laptop."
+                "The CPU reached {max} in the last test. It was already hot at the start, so the test \
+                 can't tell if the heat makes it slower. Let it cool down first, then test again."
             ),
             format!(
-                "CPU mencapai {max} di tes terakhir. Di laptop ini tidak bisa diukur apakah panas itu \
-                 membuatnya lebih lambat."
+                "CPU mencapai {max} di tes terakhir. CPU sudah panas sejak awal, jadi belum \
+                 ketahuan apakah panas membuatnya lebih lambat. Tunggu dingin dulu, lalu tes ulang."
             ),
         ),
         Verdict::SpeedUnknown => lang.t(
@@ -372,10 +372,14 @@ mod tests {
                 assert_eq!(line, (Level::Attention, "Gets hot under heavy work"), "{max}°C, {watts} W");
             }
         }
-        // No counter, as on AMD: nobody knows, and another test would not tell either.
+        // No counter, as on AMD, and too hot at the start to know the full speed: a cool start tells.
         let check = test(95.0, None, 46.0);
         assert_eq!((check.level, check.sentence.as_str()), (Level::Good, "Hot, unclear if it gets slower"));
-        assert!(!check.detail.text.contains("test again"), "{}", check.detail.text);
+        assert!(
+            check.detail.text.contains("Let it cool down first, then test again."),
+            "{}",
+            check.detail.text
+        );
         assert_eq!(test(95.0, Some(0.0), 46.0).sentence, "Warm, but not slowed by heat");
         // The counter rose at once, so it is the braking that keeps it below 90°C.
         assert_eq!(test(85.0, Some(900.0), 25.0).sentence, "Slows down to stay cool");

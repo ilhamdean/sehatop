@@ -118,6 +118,7 @@ pub struct Battery {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Disk {
+    /// The file system of `/`, or of the home folder where `/` is a read-only image.
     pub root: Option<Space>,
     /// Whole disk behind `/`, e.g. "nvme0n1". `None` on LVM/LUKS layouts that can't be followed.
     pub block: Option<String>,
@@ -162,7 +163,7 @@ pub struct Logs {
     pub nvme_errors: u32,
     pub fs_errors: u32,
     pub segfault_by_proc: BTreeMap<String, u32>,
-    /// `false` when the laptop has no WiFi adapter.
+    /// `false` without a WiFi adapter, and when its driver writes no crash message we know.
     pub has_wifi: bool,
     /// Adapter firmware crashes per day ("2026-12-09").
     pub wifi_crashes: BTreeMap<String, u32>,
