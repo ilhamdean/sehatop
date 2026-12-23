@@ -140,12 +140,16 @@ fn parse_asusd(ron: &str) -> Option<Asusd> {
             is_word.then(|| value.to_string())
         })
     };
+    // asusd keeps a setting in the file while its switch is off. Reporting it would lead to advice
+    // about something that has no effect. Older versions have no switches and always apply it.
+    let get_if = |switch: &str, key: &str| get(key).filter(|_| get(switch).as_deref() != Some("false"));
+    let linked = "platform_profile_linked_epp";
     let asusd = Asusd {
-        on_ac: get("platform_profile_on_ac"),
-        on_battery: get("platform_profile_on_battery"),
-        epp_quiet: get("profile_quiet_epp"),
-        epp_balanced: get("profile_balanced_epp"),
-        epp_performance: get("profile_performance_epp"),
+        on_ac: get_if("change_platform_profile_on_ac", "platform_profile_on_ac"),
+        on_battery: get_if("change_platform_profile_on_battery", "platform_profile_on_battery"),
+        epp_quiet: get_if(linked, "profile_quiet_epp"),
+        epp_balanced: get_if(linked, "profile_balanced_epp"),
+        epp_performance: get_if(linked, "profile_performance_epp"),
     };
     (asusd != Asusd::default()).then_some(asusd)
 }
@@ -391,5 +395,16 @@ mod tests {
         assert_eq!(asusd.epp_balanced.as_deref(), Some("BalancePerformance"));
         assert_eq!(asusd.epp_quiet, None);
         assert_eq!(parse_asusd("garbage"), None);
+    }
+
+    #[test]
+    fn asusd_settings_that_are_switched_off_are_left_out() {
+        let ron = "(\n    platform_profile_linked_epp: false,\n    platform_profile_on_battery: Quiet,\n    \
+                   change_platform_profile_on_battery: true,\n    platform_profile_on_ac: Performance,\n    \
+                   change_platform_profile_on_ac: false,\n    profile_balanced_epp: Performance,\n)";
+        let asusd = parse_asusd(ron).unwrap();
+        assert_eq!(asusd.on_ac, None);
+        assert_eq!(asusd.on_battery.as_deref(), Some("Quiet"));
+        assert_eq!(asusd.epp_balanced, None);
     }
 }
