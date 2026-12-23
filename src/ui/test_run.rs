@@ -7,10 +7,9 @@ use ratatui::style::Style;
 
 use super::canvas::{Canvas, Hint, NAME};
 use super::chart::{self, CHART_ROWS};
-use super::detail::{NOTE, columns, title};
+use super::detail::{NOTE, columns};
 use super::text::{fit, wrap};
 use crate::bench::{DISK_TESTS, Sample, Speed};
-use crate::checks::{Check, Level};
 use crate::lang::Lang;
 
 /// Long enough for a laptop to reach the temperature it stays at, short enough to wait for.
@@ -20,9 +19,6 @@ const TOP: u16 = 5;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TestRun {
-    title: String,
-    level: Level,
-    urgent: bool,
     kind: Kind,
     /// Limit line of the live temperature chart; without it there is no chart.
     pub limit: Option<f64>,
@@ -39,24 +35,12 @@ enum Kind {
 }
 
 impl TestRun {
-    pub fn stress(check: &Check) -> TestRun {
-        TestRun::new(check, Kind::Stress(None), check.detail.temperature_limit)
+    pub fn stress(limit: Option<f64>) -> TestRun {
+        TestRun { kind: Kind::Stress(None), limit, stopping: false, outcome: None }
     }
 
-    pub fn disk(check: &Check) -> TestRun {
-        TestRun::new(check, Kind::Disk([None; DISK_TESTS.len()]), None)
-    }
-
-    fn new(check: &Check, kind: Kind, limit: Option<f64>) -> TestRun {
-        TestRun {
-            title: check.detail.title.clone(),
-            level: check.level,
-            urgent: check.urgent,
-            kind,
-            limit,
-            stopping: false,
-            outcome: None,
-        }
+    pub fn disk() -> TestRun {
+        TestRun { kind: Kind::Disk([None; DISK_TESTS.len()]), ..TestRun::stress(None) }
     }
 
     pub fn running(&self) -> bool {
@@ -86,7 +70,12 @@ impl TestRun {
     }
 
     pub fn draw(&self, c: &mut Canvas, temperatures: &VecDeque<Option<f64>>) {
-        title(c, &self.title, self.level, self.urgent);
+        // Not the finding that led here: the test may well prove it wrong.
+        let title = match self.kind {
+            Kind::Stress(_) => c.lang.t("Load test", "Tes beban"),
+            Kind::Disk(_) => c.lang.t("Disk speed test", "Tes kecepatan disk"),
+        };
+        c.headline(3, title, "", Style::new());
         let mut y = TOP;
         if let Some(outcome) = &self.outcome {
             for line in wrap(outcome, c.right_edge().saturating_sub(NAME).into()) {
@@ -118,7 +107,7 @@ impl TestRun {
         let done = sample.map_or(0, |s| s.t.max(0.0).round() as u64);
         let left = STRESS_SECONDS.saturating_sub(done);
         let running = if left > 0 {
-            lang.t("Load test is running", "Tes beban sedang berjalan")
+            lang.t("Running", "Sedang berjalan")
         } else {
             lang.t("Cooling down for a few seconds", "Mendinginkan sebentar")
         };
@@ -146,12 +135,12 @@ impl TestRun {
     fn draw_disk(&self, c: &mut Canvas, y: u16, results: &[Option<Option<Speed>>]) -> u16 {
         let lang = c.lang;
         if self.running() {
-            self.heading(c, y, lang.t("Disk speed test is running", "Tes kecepatan disk sedang berjalan"));
+            self.heading(c, y, lang.t("Running", "Sedang berjalan"));
         } else if results.iter().all(Option::is_none) {
             // It never started; the reason is all there is to say.
             return y;
         } else if y < c.message_row() {
-            c.title(y, lang.t("Disk speed", "Kecepatan disk"));
+            c.title(y, lang.t("Results", "Hasil"));
         }
         let now = results.iter().position(Option::is_none).filter(|_| self.running());
         let mut y = y + 1;
@@ -179,9 +168,11 @@ mod tests {
     use super::super::app::{App, Effect, Event};
     use super::super::fixtures::{app, checks, key, lines, open, render, with_checks};
     use crate::bench::{Sample, Speed, StressResult};
+    use crate::history::Entry;
     use crate::lang::Lang::{En, Id};
     use crate::model::Sensors;
     use ratatui::crossterm::event::KeyCode;
+    use serde_json::Value;
 
     /// Open the first check, choose an action by its number, and confirm the dialog.
     fn started(number: char) -> App {
@@ -203,8 +194,8 @@ mod tests {
         let mut a = started('4');
         a.on_event(sample(7.0, 88.0));
         let page = lines(&render(&mut a, 100, 28));
-        assert_eq!(page[3], "   ▲ Cooling: gets hot under heavy work");
-        assert_eq!(page[5], "   Load test is running");
+        assert_eq!(page[3], "   Load test");
+        assert_eq!(page[5], "   Running");
         assert_eq!(page[6], "     Time left                  23 seconds");
         assert_eq!(page[7], "     Temperature                88°C");
         assert_eq!(page[8], "     CPU speed                  3,400 MHz");
@@ -270,10 +261,39 @@ mod tests {
             "{effects:?}"
         );
         let page = lines(&render(&mut a, 80, 24));
+        assert_eq!(page[3], "   Load test", "the old finding doesn't stand above the new result");
         assert_eq!(page[5], format!("     {verdict}"));
         assert_eq!(page[23], "   Esc back");
+        assert!(!page.join("").contains("aved"), "it isn't saved yet: {page:#?}");
+        let entry = Entry {
+            ts: "2026-12-24T09:30:00+08:00".into(),
+            kind: "stress".into(),
+            data: Value::Null,
+            source: None,
+        };
+        assert_eq!(a.on_event(Event::Saved(Ok(entry))), [Effect::Refresh]);
+        assert_eq!(lines(&render(&mut a, 80, 24))[22], "   Saved to the history");
         key(&mut a, KeyCode::Esc);
         assert!(a.test.is_none() && a.open.is_some());
+    }
+
+    #[test]
+    fn a_disk_test_that_could_not_be_saved_does_not_say_that_it_was() {
+        for lang in [En, Id] {
+            let mut a = with_checks(app(lang), checks());
+            open(&mut a, "ssd");
+            key(&mut a, KeyCode::Char('1'));
+            key(&mut a, KeyCode::Enter);
+            a.on_event(Event::DiskResult(0, Some(Speed { mb_s: 1834.4, iops: 1749.0, lat_us: None })));
+            let effects = a.on_event(Event::DiskDone(Some(Value::Null)));
+            assert_eq!(effects, [Effect::Save { kind: "disk", data: Value::Null }]);
+            a.on_event(Event::Saved(Err("disk full".into())));
+            let page = lines(&render(&mut a, 80, 24));
+            assert_eq!(page[3], lang.t("   Disk speed test", "   Tes kecepatan disk"));
+            assert_eq!(page[5], lang.t("     The test is finished.", "     Tesnya sudah selesai."));
+            assert_eq!(page[7], lang.t("   Results", "   Hasil"));
+            assert!(page[22].starts_with(lang.t("   Could not save", "   Riwayat tidak bisa disimpan")));
+        }
     }
 
     #[test]
@@ -293,7 +313,7 @@ mod tests {
             assert!(page[8].ends_with(lang.t("testing…", "mengetes…")));
             assert!(page[9].ends_with("  -"));
             // It can't run: the reason stays readable in full.
-            a.on_event(Event::DiskDone(Some(Err("fio is missing. ".repeat(8)))));
+            a.on_event(Event::TestFailed("fio is missing. ".repeat(8)));
             assert!(lines(&render(&mut a, 60, 16)).join("").matches("missing").count() == 8);
         }
     }

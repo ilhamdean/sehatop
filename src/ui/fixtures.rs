@@ -179,7 +179,7 @@ pub fn items() -> Vec<Item> {
         clean(
             "docker-images",
             "Docker images",
-            "Downloaded again when needed",
+            "Gone until downloaded or built again",
             gb(84),
             "docker image prune -a -f",
             false,

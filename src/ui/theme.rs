@@ -55,6 +55,17 @@ impl Theme {
         self.grey(REST)
     }
 
+    /// One cell of the empty part of a bar. Without colour only its shape tells it from the filled
+    /// part, because many terminals show dim text like any other.
+    pub fn rest_cell(self) -> &'static str {
+        if self.accents { "━" } else { "─" }
+    }
+
+    /// One cell of what a cleaning would free.
+    pub fn freed_cell(self) -> &'static str {
+        if self.accents { "━" } else { "═" }
+    }
+
     /// The used part of the disk bar. Without mixed greys it must still differ from `rest`.
     pub fn used(self) -> Style {
         if self.base.is_some() { self.muted() } else { Style::new() }

@@ -5,7 +5,7 @@ use ratatui::style::{Modifier, Style};
 
 use super::canvas::{Canvas, Hint, NAME, message_row};
 use super::chart::{self, CHART_ROWS};
-use super::scroll::{offset, step};
+use super::scroll::List;
 use super::sheet::{NOTE, Sheet};
 use crate::history::Trend;
 use crate::lang::Lang;
@@ -61,7 +61,8 @@ impl HistoryPage {
                 self.all_notes = Some(Sheet::notes(notes_title(lang).into(), &self.notes));
             }
         } else {
-            (self.selected, _) = step(code, (self.selected, 0), self.trends.len(), |_| 0);
+            let list = self.table(usize::from(message_row(height).saturating_sub(TOP + 1)));
+            (self.selected, _) = list.step(code, (self.selected, 0));
         }
     }
 
@@ -117,6 +118,10 @@ impl HistoryPage {
         }
     }
 
+    fn table(&self, height: usize) -> List {
+        List::new(self.trends.len(), height, (0..self.trends.len()).collect())
+    }
+
     /// Returns the row after the last line.
     fn draw_table(&self, c: &mut Canvas, y: u16, end: u16) -> u16 {
         let (lang, theme, right) = (c.lang, c.theme, c.right_edge());
@@ -127,7 +132,7 @@ impl HistoryPage {
         c.put_fit(at.change, y, lang.t("Change", "Perubahan"), right, muted);
         let mut y = y + 1;
         let height = usize::from(end.saturating_sub(y));
-        let first = offset(self.trends.len(), height, self.selected, 0);
+        let first = self.table(height).first((self.selected, 0));
         for (i, trend) in self.trends.iter().enumerate().skip(first).take(height) {
             let selected = i == self.selected;
             let plain = Style::new();

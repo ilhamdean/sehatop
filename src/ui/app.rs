@@ -14,13 +14,12 @@ use super::detail::{self, Open};
 use super::dialog::{self, Answer, Confirm, Dialog};
 use super::health;
 use super::history::HistoryPage;
-use super::scroll::step;
 use super::sheet::Sheet;
 use super::test_run::{STRESS_SECONDS, TestRun};
 use super::text::{fit, width};
 use super::theme::Theme;
 use crate::bench::{DISK_TEST_WRITES_GB, Sample, Speed, StressResult};
-use crate::checks::{ActionKind, Check};
+use crate::checks::{Action, ActionKind, Check};
 use crate::clean::{CleanEvent, Item, ScanEvent};
 use crate::history::{Entry, Trend};
 use crate::lang::Lang;
@@ -90,18 +89,20 @@ pub enum Event {
     Saved(Result<Entry, String>),
     Scan(ScanEvent),
     Clean(CleanEvent),
-    CleanedInTerminal(Vec<(&'static str, bool)>),
-    /// `Err` holds a sentence for the user.
+    /// `Err` holds a sentence for the user, also below.
+    CleanedInTerminal(Vec<(&'static str, Result<(), String>)>),
     Applied(Result<(), String>),
-    /// A command in the real terminal ended; `false` when it failed.
-    TerminalDone(bool),
+    /// A command in the real terminal ended.
+    TerminalDone(Result<(), String>),
     SmartRead(Result<Smart, String>),
     StressSample(Sample),
     /// The result and its verdict; `None` when the user stopped it.
     StressDone(Option<(StressResult, String)>),
     DiskResult(usize, Option<Speed>),
     /// `None` when the user stopped it.
-    DiskDone(Option<Result<Value, String>>),
+    DiskDone(Option<Value>),
+    /// The running test ended without a result; the sentence tells the user why.
+    TestFailed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +169,9 @@ pub struct App {
     reading: bool,
     /// Something changed while the collectors were running, so they have to run once more.
     read_again: bool,
+    /// A test, the search on Clean up or the cleaning kept the CPU busy during these readings, so
+    /// the idle temperature among them says nothing.
+    spoiled: bool,
     /// The user asked for new readings and is waiting for them.
     refreshing: bool,
     all_readings_in: bool,
@@ -199,6 +203,7 @@ impl App {
             applying: false,
             reading: false,
             read_again: false,
+            spoiled: false,
             refreshing: false,
             all_readings_in: false,
             idle_temperature_in: false,
@@ -225,16 +230,32 @@ impl App {
     }
 
     pub fn set_checks(&mut self, checks: Vec<Check>, headline: String) {
+        let action = self.selected_action().map(|a| a.label.clone());
         self.checks = checks;
         self.headline = headline;
         self.selected.follow(&self.check_ids());
-        if let Some(open) = &mut self.open {
-            match self.checks.iter().find(|c| c.id == open.id) {
-                Some(check) => open.action = open.action.min(check.detail.actions.len().saturating_sub(1)),
-                None => self.open = None,
-            }
-        }
+        self.follow_action(action.as_deref());
         self.dirty = true;
+    }
+
+    fn selected_action(&self) -> Option<&Action> {
+        self.open_check()?.detail.actions.get(self.open.as_ref()?.action)
+    }
+
+    /// Stay on this action while others come and go around it. If it is gone, or its whole page,
+    /// a question about it makes no sense any more.
+    fn follow_action(&mut self, label: Option<&str>) {
+        let actions = self.open_check().map(|check| &check.detail.actions);
+        let at = actions.and_then(|all| all.iter().position(|a| Some(a.label.as_str()) == label));
+        let count = actions.map(Vec::len);
+        match (&mut self.open, count) {
+            (Some(open), Some(count)) => open.action = at.unwrap_or(open.action.min(count.saturating_sub(1))),
+            _ => self.open = None,
+        }
+        // Clean up asks its own question.
+        if at.is_none() && self.page == Page::Health {
+            self.dialog = None;
+        }
     }
 
     pub fn set_history(&mut self, trends: Vec<Trend>, headline: String, notes: Vec<(String, String)>) {
@@ -266,9 +287,14 @@ impl App {
         self.test.as_ref().is_some_and(TestRun::running)
     }
 
+    /// Our own work that heats the CPU.
+    fn working(&self) -> bool {
+        self.testing() || self.cleanup.working()
+    }
+
     /// Something is going on, so the runtime should look for news more often.
     pub fn busy(&self) -> bool {
-        self.reading || self.applying || self.testing() || self.cleanup.busy()
+        self.reading || self.applying || self.working()
     }
 
     /// Is the live chart, or anything else that follows the sensors, on the screen?
@@ -332,7 +358,8 @@ impl App {
     }
 
     fn quit(&mut self) -> Vec<Effect> {
-        if self.cleanup.cleaning() {
+        // What still waits for a password simply doesn't run then.
+        if self.cleanup.cleaning() && !self.cleanup.waiting() {
             self.say(
                 Tone::Plain,
                 self.lang.t("Still cleaning, please wait", "Masih membersihkan, tunggu sebentar"),
@@ -349,13 +376,18 @@ impl App {
 
     fn go(&mut self, page: Page) -> Vec<Effect> {
         self.page = page;
-        if page == Page::CleanUp && self.cleanup.start_scan() { vec![Effect::Scan] } else { Vec::new() }
+        if page != Page::CleanUp || !self.cleanup.start_scan() {
+            return Vec::new();
+        }
+        self.work_begins();
+        vec![Effect::Scan]
     }
 
     fn reload(&mut self) -> Vec<Effect> {
         self.refreshing = true;
         let mut effects = self.read();
         if self.page == Page::CleanUp && self.cleanup.restart_scan() {
+            self.work_begins();
             effects.push(Effect::Scan);
         }
         effects
@@ -363,18 +395,30 @@ impl App {
 
     /// Start the collectors, or let them run once more when they are already running.
     fn read(&mut self) -> Vec<Effect> {
-        if self.reading {
+        // A test needs the laptop for itself, so the collectors wait until it is over.
+        if self.reading || self.testing() {
             self.read_again = true;
             return Vec::new();
         }
-        self.reading = true;
+        (self.reading, self.read_again, self.spoiled) = (true, false, self.working());
         vec![Effect::Read]
+    }
+
+    fn work_begins(&mut self) {
+        self.spoiled |= self.reading;
+    }
+
+    /// Read what is still missing: something changed meanwhile, or the idle temperature didn't
+    /// count. A new one can only be measured after our own work.
+    fn catch_up(&mut self) -> Vec<Effect> {
+        let idle_missing = self.spoiled && !self.working();
+        if !self.reading && (self.read_again || idle_missing) { self.read() } else { Vec::new() }
     }
 
     fn health_key(&mut self, code: KeyCode) -> Vec<Effect> {
         let ids = self.check_ids();
         let now = self.selected.index(&ids);
-        let (next, _) = step(code, (now, 0), ids.len(), |_| 0);
+        let next = health::step(self, code, now);
         if next != now || code == KeyCode::Enter {
             self.selected.set(&ids, next);
         }
@@ -395,20 +439,20 @@ impl App {
             return Vec::new();
         }
         let now = (open.action, open.extra);
-        match code {
-            KeyCode::Esc => self.open = None,
-            KeyCode::Enter => return self.run_action(now.0),
-            KeyCode::Char(c @ '1'..='9') => return self.run_action(c as usize - '1' as usize),
-            // Past the last action the measurements scroll into view.
-            code => {
-                let next = self.open_check().map(|check| {
-                    let actions = check.detail.actions.len();
-                    step(code, now, actions, |action| detail::max_extra(self, check, action))
-                });
-                if let (Some(open), Some(next)) = (&mut self.open, next) {
-                    (open.action, open.extra) = next;
-                }
+        let Some(list) = self.open_check().map(|check| detail::list(self, check)) else { return Vec::new() };
+        let next = match code {
+            KeyCode::Esc => {
+                self.open = None;
+                return Vec::new();
             }
+            KeyCode::Char(c @ '1'..='9') => return self.run_action(c as usize - '1' as usize),
+            KeyCode::Enter if list.shows(now) => return self.run_action(now.0),
+            // Nothing runs before the user could see what it is.
+            KeyCode::Enter => list.reveal(now.0),
+            code => list.step(code, now),
+        };
+        if let Some(open) = &mut self.open {
+            (open.action, open.extra) = next;
         }
         Vec::new()
     }
@@ -418,7 +462,7 @@ impl App {
         let Some(action) = self.open_check().and_then(|c| c.detail.actions.get(index)).cloned() else {
             return Vec::new();
         };
-        if let Some(open) = &mut self.open {
+        if let Some(open) = self.open.as_mut().filter(|open| open.action != index) {
             (open.action, open.extra) = (index, 0);
         }
         let run = lang.t("Run", "Jalankan");
@@ -444,10 +488,18 @@ impl App {
             ActionKind::ReadSmart { device } => {
                 let note = lang.t(
                     "Reads what the SSD recorded about itself. It asks for your password.",
-                    "Membaca catatan kondisi dari SSD-nya sendiri. Nanti diminta password.",
+                    "Membaca catatan kondisi dari SSD-nya sendiri. Nanti diminta kata sandi.",
                 );
                 let command = format!("sudo smartctl -j -a {device}");
                 Dialog::new(action.label, note.into(), run, Confirm::ReadSmart(device)).command(command)
+            }
+            ActionKind::StressTest | ActionKind::DiskTest if self.cleanup.working() => {
+                let text = lang.t(
+                    "Wait until Clean up is done, then start the test",
+                    "Tunggu halaman Bersihkan selesai, baru mulai tesnya",
+                );
+                self.say(Tone::Plain, text);
+                return Vec::new();
             }
             ActionKind::StressTest => {
                 let title = lang.t("Start the load test?", "Mulai tes beban?");
@@ -472,7 +524,7 @@ impl App {
 
     fn cleanup_key(&mut self, code: KeyCode) -> Vec<Effect> {
         if self.cleanup.cleaning() {
-            return Vec::new();
+            return if code == KeyCode::Enter { self.cleanup.ask_password() } else { Vec::new() };
         }
         let lang = self.lang;
         match code {
@@ -481,7 +533,7 @@ impl App {
                     self.say(Tone::Plain, lang.t("Still measuring this one", "Yang ini masih dihitung"));
                 }
             }
-            KeyCode::Enter if !self.cleanup.has_cleanable() => {}
+            KeyCode::Enter if !self.cleanup.has_selectable() => {}
             KeyCode::Enter if self.cleanup.chosen().is_empty() => {
                 self.say(Tone::Plain, lang.t("Tick something with Space first", "Centang dulu dengan Spasi"));
             }
@@ -507,17 +559,23 @@ impl App {
 
     fn confirmed(&mut self, confirm: Confirm) -> Vec<Effect> {
         match confirm {
-            Confirm::Clean(keys) => self.cleanup.start(&keys, self.lang),
+            Confirm::Clean(keys) => {
+                self.work_begins();
+                self.cleanup.start(&keys)
+            }
             Confirm::Terminal(command) => vec![Effect::Terminal(command)],
             Confirm::ReadSmart(device) => vec![Effect::ReadSmart(device)],
-            Confirm::StressTest => self.start_test(TestRun::stress, Effect::StressTest),
-            Confirm::DiskTest => self.start_test(TestRun::disk, Effect::DiskTest),
+            Confirm::StressTest => {
+                let limit = self.open_check().and_then(|check| check.detail.temperature_limit);
+                self.start_test(TestRun::stress(limit), Effect::StressTest)
+            }
+            Confirm::DiskTest => self.start_test(TestRun::disk(), Effect::DiskTest),
         }
     }
 
-    fn start_test(&mut self, make: fn(&Check) -> TestRun, effect: Effect) -> Vec<Effect> {
-        let Some(test) = self.open_check().map(make) else { return Vec::new() };
+    fn start_test(&mut self, test: TestRun, effect: Effect) -> Vec<Effect> {
         self.test = Some(test);
+        self.work_begins();
         vec![effect]
     }
 
@@ -553,6 +611,10 @@ impl App {
                 Vec::new()
             }
             Event::Saved(Ok(entry)) => {
+                // Today's numbers are saved without anybody asking, so nobody waits to hear it.
+                if matches!(entry.kind.as_str(), "stress" | "disk") {
+                    self.say(Tone::Good, lang.t("Saved to the history", "Tersimpan di riwayat"));
+                }
                 self.entries.push(entry);
                 vec![Effect::Refresh]
             }
@@ -568,24 +630,21 @@ impl App {
             }
             Event::Scan(event) => {
                 self.cleanup.on_scan(event);
-                Vec::new()
+                self.catch_up()
             }
             Event::Clean(event) => {
-                let effects = self.cleanup.on_clean(event, lang);
-                self.after_cleaning(effects)
+                self.cleanup.on_clean(event, lang);
+                self.after_cleaning()
             }
             Event::CleanedInTerminal(results) => {
-                self.cleanup.on_terminal(&results, lang);
-                self.after_cleaning(Vec::new())
+                self.cleanup.on_terminal(results, lang);
+                self.after_cleaning()
             }
             Event::Applied(result) => {
                 self.applying = false;
                 self.finished(result)
             }
-            Event::TerminalDone(true) => self.finished(Ok(())),
-            Event::TerminalDone(false) => {
-                self.finished(Err(lang.t("The command did not finish", "Perintahnya tidak selesai").into()))
-            }
+            Event::TerminalDone(result) => self.finished(result),
             Event::SmartRead(Ok(smart)) => {
                 self.say(Tone::Good, lang.t("Done", "Selesai"));
                 save("smart", &smart)
@@ -612,26 +671,20 @@ impl App {
                     Tone::Plain,
                     lang.t("Stopped, nothing was saved", "Dihentikan, tidak ada yang disimpan"),
                 );
-                Vec::new()
+                self.catch_up()
             }
             Event::StressDone(Some((result, verdict))) => {
-                self.finish_test(verdict);
-                save("stress", &result)
+                let mut effects = save("stress", &result);
+                effects.extend(self.finish_test(verdict));
+                effects
             }
-            Event::DiskDone(Some(Ok(data))) => {
-                self.finish_test(
-                    lang.t(
-                        "The test is finished and saved to the history.",
-                        "Tes selesai dan disimpan di riwayat.",
-                    )
-                    .into(),
-                );
-                vec![Effect::Save { kind: "disk", data }]
+            Event::DiskDone(Some(data)) => {
+                let text = lang.t("The test is finished.", "Tesnya sudah selesai.");
+                let mut effects = vec![Effect::Save { kind: "disk", data }];
+                effects.extend(self.finish_test(text.into()));
+                effects
             }
-            Event::DiskDone(Some(Err(why))) => {
-                self.finish_test(why);
-                Vec::new()
-            }
+            Event::TestFailed(why) => self.finish_test(why),
         }
     }
 
@@ -639,6 +692,9 @@ impl App {
         let old_idle = self.data.cpu.as_ref().and_then(|c| c.temp_idle_c);
         self.data.apply(reading);
         if let Some(cpu) = &mut self.data.cpu {
+            if self.spoiled {
+                cpu.temp_idle_c = None;
+            }
             self.idle_temperature_in |= cpu.temp_idle_c.is_some();
             // While the CPU is read again its idle temperature comes later; keep the old one
             // until then, so no line disappears for a few seconds.
@@ -649,20 +705,19 @@ impl App {
     fn readings_done(&mut self) -> Vec<Effect> {
         self.reading = false;
         self.all_readings_in = true;
-        self.idle_temperature_in = true;
+        // No idle temperature by now means that this laptop has no sensor, unless it didn't count.
+        self.idle_temperature_in |= !self.spoiled;
+        self.refreshing &= self.read_again;
         let mut effects = self.refreshed();
-        if std::mem::take(&mut self.read_again) {
-            effects.extend(self.read());
-        } else {
-            self.refreshing = false;
-        }
+        effects.extend(self.catch_up());
         effects
     }
 
-    /// New readings are in. The first complete set goes into the history, once.
+    /// New readings are in. The first set goes into the history, once. What could not be read is
+    /// left out of it: waiting for the kernel log would mean that some laptops never save anything.
     fn refreshed(&mut self) -> Vec<Effect> {
         let mut effects = vec![Effect::Refresh];
-        if self.data.complete() && self.idle_temperature_in && !self.snapshot_asked {
+        if !self.checking() && self.idle_temperature_in && !self.snapshot_asked {
             self.snapshot_asked = true;
             effects.push(Effect::Snapshot);
         }
@@ -677,17 +732,22 @@ impl App {
         self.read()
     }
 
-    fn after_cleaning(&mut self, mut effects: Vec<Effect>) -> Vec<Effect> {
+    fn after_cleaning(&mut self) -> Vec<Effect> {
         if self.cleanup.take_finished() {
-            effects.extend(self.read());
+            self.read()
+        } else if self.page == Page::CleanUp {
+            self.cleanup.ask_password()
+        } else {
+            // A password prompt must not take the screen away from another page or a test.
+            self.catch_up()
         }
-        effects
     }
 
-    fn finish_test(&mut self, outcome: String) {
+    fn finish_test(&mut self, outcome: String) -> Vec<Effect> {
         if let Some(test) = &mut self.test {
             test.outcome = Some(outcome);
         }
+        self.catch_up()
     }
 
     fn say(&mut self, tone: Tone, text: impl Into<String>) {
@@ -699,6 +759,19 @@ impl App {
         let plain = |text: &str| Some((Tone::Plain, text.to_string()));
         if self.message.is_some() {
             self.message.clone()
+        } else if self.cleanup.waiting() {
+            plain(match self.page {
+                Page::CleanUp => self.lang.t(
+                    "The last step needs your password, press Enter",
+                    "Langkah terakhir butuh kata sandimu, tekan Enter",
+                ),
+                _ => self.lang.t(
+                    "Cleaning needs your password, open Clean up",
+                    "Pembersihan butuh kata sandimu, buka Bersihkan",
+                ),
+            })
+        } else if self.page == Page::CleanUp && self.cleanup.asks_password() {
+            plain(self.lang.t("It asks for your password at the end", "Di akhir nanti diminta kata sandi"))
         } else if self.applying {
             plain(self.lang.t("Working…", "Sedang dikerjakan…"))
         } else if self.refreshing {
@@ -717,7 +790,7 @@ impl App {
             }
             Page::Health if self.open.is_some() => detail::hints(self),
             Page::Health => health::hints(self),
-            Page::CleanUp => self.cleanup.hints(self.lang),
+            Page::CleanUp => self.cleanup.hints(self.lang, self.height),
             Page::History => self.history.hints(self.lang, self.width, self.height),
         }
     }
@@ -830,8 +903,20 @@ mod tests {
         a.on_event(Event::Reading(Reading::Updates(Updates::default())));
         a.set_checks(checks(), "2 things need attention".into());
         assert_eq!(a.headline(), "Checking…");
-        assert_eq!(a.on_event(Event::ReadingsDone), [Effect::Refresh], "half a reading is not saved");
+        a.on_event(Event::ReadingsDone);
         assert_eq!(a.headline(), "2 things need attention");
+    }
+
+    #[test]
+    fn todays_numbers_are_saved_without_what_could_not_be_read() {
+        let mut a = App::new(En, Theme::PLAIN, Vec::new());
+        a.start();
+        for reading in readings().into_iter().filter(|r| !matches!(r, Reading::Logs(_))) {
+            a.on_event(Event::Reading(reading));
+        }
+        let cpu = Reading::Cpu(model::sample().cpu.unwrap());
+        assert_eq!(a.on_event(Event::Reading(cpu)), [Effect::Refresh], "the log may still come");
+        assert_eq!(a.on_event(Event::ReadingsDone), [Effect::Refresh, Effect::Snapshot]);
     }
 
     #[test]
@@ -852,6 +937,104 @@ mod tests {
         key(&mut a, KeyCode::Home);
         assert_eq!(a.message(), None);
         assert!(!a.busy());
+    }
+
+    /// A CPU reading, first without and then with its idle temperature.
+    fn cpu(idle: Option<f64>) -> Event {
+        Event::Reading(Reading::Cpu(Cpu { temp_idle_c: idle, ..model::sample().cpu.unwrap() }))
+    }
+
+    fn idle(a: &App) -> Option<f64> {
+        a.data.cpu.as_ref().and_then(|c| c.temp_idle_c)
+    }
+
+    /// The app has just been opened, and the collectors are running.
+    fn started() -> App {
+        let mut a = with_checks(App::new(En, Theme::PLAIN, Vec::new()), checks());
+        a.resize(100, 28);
+        a.start();
+        a
+    }
+
+    /// Every reading arrives, except the second one of the CPU.
+    fn all_but_idle(a: &mut App) {
+        for reading in readings() {
+            assert_eq!(a.on_event(Event::Reading(reading)), [Effect::Refresh]);
+        }
+    }
+
+    #[test]
+    fn a_test_during_the_readings_does_not_spoil_the_idle_temperature() {
+        let end_of_test: [(Event, bool); 2] =
+            [(Event::StressDone(None), false), (Event::StressDone(Some(Default::default())), true)];
+        for (over, saved) in end_of_test {
+            let mut a = started();
+            key(&mut a, KeyCode::Enter);
+            key(&mut a, KeyCode::Char('4'));
+            assert_eq!(key(&mut a, KeyCode::Enter), [Effect::StressTest]);
+            all_but_idle(&mut a);
+            assert_eq!(a.on_event(cpu(Some(82.0))), [Effect::Refresh], "no snapshot of a hot laptop");
+            assert_eq!(idle(&a), None);
+            // The next round waits for the end of the test, also when something else asks for it.
+            assert_eq!(a.on_event(Event::ReadingsDone), [Effect::Refresh]);
+            assert!(a.on_event(Event::Applied(Ok(()))).is_empty());
+            let effects = a.on_event(over);
+            assert_eq!(effects.last(), Some(&Effect::Read));
+            assert_eq!(effects.len(), 1 + usize::from(saved), "{effects:?}");
+
+            assert_eq!(a.on_event(cpu(None)), [Effect::Refresh]);
+            assert_eq!(a.on_event(cpu(Some(55.0))), [Effect::Refresh, Effect::Snapshot]);
+            assert_eq!(idle(&a), Some(55.0));
+            assert_eq!(a.on_event(Event::ReadingsDone), [Effect::Refresh], "once is enough");
+        }
+    }
+
+    #[test]
+    fn a_test_that_ends_before_the_readings_spoils_them_too() {
+        let mut a = with_checks(app(En), checks());
+        key(&mut a, KeyCode::Char('r'));
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Char('4'));
+        key(&mut a, KeyCode::Enter);
+        assert!(a.on_event(Event::StressDone(None)).is_empty(), "the collectors are still running");
+        a.on_event(cpu(Some(82.0)));
+        assert_eq!(idle(&a), Some(55.0), "the old one stays");
+        assert_eq!(a.on_event(Event::ReadingsDone), [Effect::Refresh, Effect::Read]);
+        a.on_event(cpu(Some(57.0)));
+        assert_eq!(idle(&a), Some(57.0));
+    }
+
+    #[test]
+    fn the_search_on_clean_up_does_not_spoil_the_idle_temperature() {
+        let mut a = started();
+        assert_eq!(key(&mut a, KeyCode::Tab), [Effect::Scan]);
+        all_but_idle(&mut a);
+        assert_eq!(a.on_event(cpu(Some(82.0))), [Effect::Refresh]);
+        assert_eq!(a.on_event(Event::ReadingsDone), [Effect::Refresh]);
+        assert!(a.on_event(Event::Scan(ScanEvent::Item(items().remove(0)))).is_empty());
+        assert_eq!(a.on_event(Event::Scan(ScanEvent::Done)), [Effect::Read]);
+        assert_eq!(a.on_event(cpu(Some(55.0))), [Effect::Refresh, Effect::Snapshot]);
+        assert_eq!(a.on_event(Event::ReadingsDone), [Effect::Refresh]);
+    }
+
+    #[test]
+    fn a_test_does_not_start_while_clean_up_is_busy() {
+        for lang in [En, Id] {
+            let mut a = with_checks(app(lang), checks());
+            key(&mut a, KeyCode::Tab);
+            key(&mut a, KeyCode::BackTab);
+            for (check, number) in [("cooling", '4'), ("ssd", '1')] {
+                a.open = None;
+                open(&mut a, check);
+                assert!(key(&mut a, KeyCode::Char(number)).is_empty() && a.dialog.is_none());
+                let message = lang.t("   Wait until Clean up is done", "   Tunggu halaman Bersihkan selesai");
+                let page = lines(&render(&mut a, 60, 16));
+                assert!(page[14].starts_with(message) && !page[14].contains('…'), "{page:#?}");
+            }
+            a.on_event(Event::Scan(ScanEvent::Done));
+            key(&mut a, KeyCode::Char('1'));
+            assert!(a.dialog.is_some());
+        }
     }
 
     #[test]
@@ -892,7 +1075,7 @@ mod tests {
         let page = lines(&render(&mut a, 80, 24));
         assert_eq!(page[22], "   asusctl did not answer");
         a.on_event(Event::ReadingsDone);
-        assert_eq!(a.on_event(Event::TerminalDone(true)), [Effect::Read]);
+        assert_eq!(a.on_event(Event::TerminalDone(Ok(()))), [Effect::Read]);
         assert_eq!(a.message(), Some((Tone::Good, "Done".into())));
 
         assert!(a.on_event(Event::Saved(Err("Permission denied".into()))).is_empty());
@@ -914,6 +1097,10 @@ mod tests {
             key(&mut a, KeyCode::Char('2'));
             let page = lines(&render(&mut a, 80, 24)).join("\n");
             assert!(page.contains("sudo smartctl -j -a /dev/nvme0"), "{page}");
+            assert!(
+                page.contains(lang.t("It asks for your password.", "Nanti diminta kata sandi.")),
+                "{page}"
+            );
             assert_eq!(key(&mut a, KeyCode::Enter), [Effect::ReadSmart("/dev/nvme0".into())]);
         }
     }
