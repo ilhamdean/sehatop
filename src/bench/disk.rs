@@ -1,18 +1,17 @@
 //! The disk speed test: six short `fio` runs on one temporary file.
 
 use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::{DISK_TESTS, Group, Speed, round1, wait_until};
+use super::{DISK_TESTS, Speed, round1, wait_until};
 use crate::lang::Lang;
-use crate::util;
+use crate::util::{self, Group};
 
 const TEST_FILE: &str = "sehatop-disk-test.bin";
 /// The test itself writes less than half of this. The rest keeps the system working meanwhile.
@@ -22,6 +21,12 @@ const PAUSE: Duration = Duration::from_secs(2);
 /// A test runs for 6 seconds. The first one also writes the file, which takes a minute at the
 /// 20 MB/s of a slow memory card. After this long the disk is stuck.
 const LONGEST_TEST: Duration = Duration::from_secs(180);
+
+/// How fio sends several requests at once, best first. libaio keeps the results comparable with the
+/// older tool, but some distributions have it in a package of its own. io_uring does the same job.
+/// The engines that are always there (sync, psync) send one request after another, which would show
+/// a much slower disk.
+const ENGINES: [&str; 2] = ["libaio", "io_uring"];
 
 struct Test {
     mode: &'static str,
@@ -60,22 +65,48 @@ pub fn disk_speed(
     let folder = util::home().join(".cache/sehatop");
     let _file = TestFile::create(&folder, lang)?;
     enough_room(&folder, lang)?;
+    let engine = engine(&util::run(&["fio", "--enghelp"], Duration::from_secs(10)).stdout);
     let mut results = serde_json::Map::new();
     for (i, test) in TESTS.iter().enumerate() {
         if i > 0 && !wait_until(Instant::now() + PAUSE, cancel) {
             break;
         }
-        let output = run_fio(test, &folder, cancel);
+        let output = run_fio(test, engine, &folder, cancel);
         // Stopped halfway, so there is no result, which is not the same as a failed test.
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let speed = output.as_deref().and_then(parse_fio);
+        let speed = output.as_deref().ok().and_then(parse_fio);
+        // What stops the first test stops all of them, such as a missing engine or a file system
+        // without direct access. fio knows the reason.
+        if i == 0 && speed.is_none() {
+            return Err(cannot_run(&output.err().unwrap_or_default(), lang));
+        }
         on_result(i, speed);
         let value = speed.and_then(|s| serde_json::to_value(s).ok());
         results.insert(DISK_TESTS[i].0.to_string(), value.unwrap_or(Value::Null));
     }
     Ok(serde_json::json!({ "tests": results, "cancelled": cancel.load(Ordering::Relaxed) }))
+}
+
+/// The first of `ENGINES` in the output of `fio --enghelp`. If it has neither, fio says so itself.
+fn engine(list: &str) -> &'static str {
+    let listed = |name: &&str| list.lines().any(|line| line.trim() == *name);
+    ENGINES.into_iter().find(listed).unwrap_or(ENGINES[0])
+}
+
+/// `words` is what fio wrote. Its first line has the reason, the others follow from it.
+fn cannot_run(words: &str, lang: Lang) -> String {
+    let reason = words.lines().map(str::trim).find(|line| !line.is_empty());
+    match reason.map(|line| line.strip_prefix("fio: ").unwrap_or(line)) {
+        Some(reason) => lang.t(
+            format!("fio could not run the disk test: {reason}"),
+            format!("fio tidak bisa menjalankan tes disk: {reason}"),
+        ),
+        None => {
+            lang.t("fio could not run the disk test.", "fio tidak bisa menjalankan tes disk.").to_string()
+        }
+    }
 }
 
 fn enough_room(folder: &Path, lang: Lang) -> Result<(), String> {
@@ -131,14 +162,14 @@ impl Drop for TestFile {
     }
 }
 
-fn arguments(test: &Test) -> Vec<String> {
+fn arguments(test: &Test, engine: &str) -> Vec<String> {
     let mut args = vec![
         "--name=sehatop".to_string(),
         // Only the name: in a longer path fio would take a colon as the start of another file.
         format!("--filename={TEST_FILE}"),
         "--size=1G".to_string(),
         "--direct=1".to_string(),
-        "--ioengine=libaio".to_string(),
+        format!("--ioengine={engine}"),
         format!("--rw={}", test.mode),
         format!("--bs={}", test.block),
         format!("--iodepth={}", test.depth),
@@ -156,35 +187,36 @@ fn arguments(test: &Test) -> Vec<String> {
     args
 }
 
-/// Its output, or `None` when it failed or was cancelled.
-fn run_fio(test: &Test, folder: &Path, cancel: &AtomicBool) -> Option<String> {
-    let child = Command::new("fio")
-        .args(arguments(test))
-        .current_dir(folder)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn();
-    let mut fio = Group(child.ok()?);
-    let mut pipe = fio.0.stdout.take()?;
-    // Read in a thread, or fio would wait for us as soon as the pipe is full.
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = pipe.read_to_string(&mut text);
-        let _ = tx.send(text);
-    });
+/// Its output. When it failed, what it wrote about that; nothing when it was stopped.
+fn run_fio(test: &Test, engine: &str, folder: &Path, cancel: &AtomicBool) -> Result<String, String> {
+    let mut command = Command::new("fio");
+    command.args(arguments(test, engine)).current_dir(folder).env("LC_ALL", "C");
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut fio = Group::spawn(&mut command).map_err(|e| e.to_string())?;
+    let (output, errors) = (fio.stdout().map(read_all), fio.stderr().map(read_all));
     let deadline = Instant::now() + LONGEST_TEST;
-    while fio.running() {
+    while !fio.ended() {
         if Instant::now() > deadline || !wait_until(Instant::now() + Duration::from_millis(100), cancel) {
-            return None;
+            return Err(String::new());
         }
     }
-    let ok = fio.0.wait().is_ok_and(|status| status.success());
+    let ok = fio.finish().is_some_and(|status| status.success());
     // It has ended, so the rest of its output arrives at once.
-    rx.recv_timeout(Duration::from_secs(5)).ok().filter(|_| ok)
+    let text = |from: Option<Receiver<String>>| {
+        from.and_then(|rx| rx.recv_timeout(Duration::from_secs(5)).ok()).unwrap_or_default()
+    };
+    if ok { Ok(text(output)) } else { Err(text(errors)) }
+}
+
+/// Read in a thread, or fio would wait for us as soon as the pipe is full.
+fn read_all(mut pipe: impl Read + Send + 'static) -> Receiver<String> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        let _ = tx.send(String::from_utf8_lossy(&bytes).into_owned());
+    });
+    rx
 }
 
 /// The result of the direction that did something. fio may print notes before the JSON.
@@ -246,6 +278,28 @@ mod tests {
         for text in ["", "fio: engine not found", "{", "{}", r#"{"jobs":[]}"#, r#"{"jobs":7}"#, cut, idle] {
             assert_eq!(parse_fio(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn libaio_is_used_where_fio_has_it() {
+        let list = |names: &str| format!("Available IO engines:\n\t{}\n", names.replace(' ', "\n\t"));
+        assert_eq!(engine(&list("io_uring io_uring_cmd libaio sync")), "libaio");
+        assert_eq!(engine(&list("io_uring_cmd io_uring sync psync")), "io_uring");
+        // io_uring_cmd is something else. fio then says itself what is missing.
+        assert_eq!(engine(&list("io_uring_cmd sync")), "libaio");
+        assert_eq!(engine(""), "libaio");
+        assert!(arguments(&TESTS[0], "io_uring").contains(&"--ioengine=io_uring".to_string()));
+    }
+
+    #[test]
+    fn the_reason_comes_from_fio() {
+        let words = "\nfio: engine libaio not loadable\nfio: failed to load engine\n";
+        assert_eq!(
+            cannot_run(words, Lang::En),
+            "fio could not run the disk test: engine libaio not loadable"
+        );
+        assert_eq!(cannot_run("Killed", Lang::Id), "fio tidak bisa menjalankan tes disk: Killed");
+        assert_eq!(cannot_run(" \n", Lang::En), "fio could not run the disk test.");
     }
 
     #[test]
