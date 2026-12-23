@@ -299,7 +299,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::testing::{entry, now};
+    use super::testing::{entry, find, measured, now};
     use super::*;
     use crate::lang::Lang::{En, Id};
     use crate::model::{Asusd, Cpu, Disk, Logs, ProfileTool, Trim, Updates, sample};
@@ -395,6 +395,31 @@ mod tests {
     }
 
     /// Laptops in all kinds of trouble, so that every sentence is on screen once.
+    /// The collector leaves the log out when it could not be read in time, and calls an adapter
+    /// that crashes without a known message "no WiFi". Then the lines are missing, and nothing else
+    /// may claim to know what is in there.
+    #[test]
+    fn what_was_not_read_is_left_out() {
+        for (lang, closed) in [(En, "Programs closed"), (Id, "Program yang ditutup")] {
+            let ids = |data: &Data| -> Vec<&str> {
+                evaluate_at(data, &[], lang, now()).iter().map(|c| c.id).collect()
+            };
+            let all = ids(&sample());
+            let without = |gone: &[&str]| -> Vec<&str> {
+                all.iter().filter(|id| !gone.contains(id)).copied().collect()
+            };
+            let memory = |data: &Data| find(data, &[], lang, "memory").unwrap();
+            let mut data = sample();
+            data.logs.as_mut().unwrap().has_wifi = false;
+            assert_eq!(ids(&data), without(&["wifi"]));
+            assert!(measured(&memory(&data), closed).is_some());
+            data.logs = None;
+            assert_eq!(ids(&data), without(&["wifi", "system", "boot-partition"]));
+            assert_eq!(measured(&memory(&data), closed), None);
+            assert_eq!(memory(&data).sentence, memory(&sample()).sentence);
+        }
+    }
+
     fn situations() -> Vec<Situation> {
         let mut all: Vec<Situation> = vec![(sample(), vec![]), (sample(), vec![old_stress()])];
         for (max, start, late, events) in [
