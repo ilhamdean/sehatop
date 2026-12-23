@@ -1,0 +1,997 @@
+//! What the app shows and how it reacts. No terminal, thread, clock or file in here: keys and
+//! events go in, `Effect`s come out, and the runtime carries them out.
+
+use std::collections::VecDeque;
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::style::Style;
+use serde_json::Value;
+
+use super::canvas::{Canvas, Hint, MIN_SIZE};
+use super::cleanup::CleanUp;
+use super::detail::{self, Open};
+use super::dialog::{self, Answer, Confirm, Dialog};
+use super::health;
+use super::history::HistoryPage;
+use super::scroll::step;
+use super::sheet::Sheet;
+use super::test_run::{STRESS_SECONDS, TestRun};
+use super::text::{fit, width};
+use super::theme::Theme;
+use crate::bench::{DISK_TEST_WRITES_GB, Sample, Speed, StressResult};
+use crate::checks::{ActionKind, Check};
+use crate::clean::{CleanEvent, Item, ScanEvent};
+use crate::history::{Entry, Trend};
+use crate::lang::Lang;
+use crate::model::{Data, Reading, Sensors, Smart};
+
+/// The chart shows two minutes, one reading per second.
+pub const CHART_SECONDS: usize = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Health,
+    CleanUp,
+    History,
+}
+
+impl Page {
+    pub const ALL: [Page; 3] = [Page::Health, Page::CleanUp, Page::History];
+
+    pub fn name(self, lang: Lang) -> &'static str {
+        match self {
+            Page::Health => lang.t("Health", "Kondisi"),
+            Page::CleanUp => lang.t("Clean up", "Bersihkan"),
+            Page::History => lang.t("History", "Riwayat"),
+        }
+    }
+}
+
+/// Something the runtime has to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    Quit,
+    /// Start every collector.
+    Read,
+    /// Work out the checks and trends again from `data` and `entries`, then call `set_checks`
+    /// and `set_history`.
+    Refresh,
+    /// Save today's numbers, unless that happened recently.
+    Snapshot,
+    /// Append to the history and report back with `Event::Saved`.
+    Save {
+        kind: &'static str,
+        data: Value,
+    },
+    /// Look for things to clean, and forget an earlier search.
+    Scan,
+    /// Clean these in the background.
+    Clean(Vec<Item>),
+    /// Run these in the real terminal: key and command.
+    CleanInTerminal(Vec<(&'static str, String)>),
+    /// Run these in the background, one after another, until one fails.
+    Apply(Vec<Vec<String>>),
+    /// Run this in the real terminal.
+    Terminal(String),
+    ReadSmart(String),
+    StressTest,
+    DiskTest,
+    StopTest,
+}
+
+/// Something that happened outside.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Reading(Reading),
+    /// Every collector is finished, also those that failed.
+    ReadingsDone,
+    Sensors(Sensors),
+    Saved(Result<Entry, String>),
+    Scan(ScanEvent),
+    Clean(CleanEvent),
+    CleanedInTerminal(Vec<(&'static str, bool)>),
+    /// `Err` holds a sentence for the user.
+    Applied(Result<(), String>),
+    /// A command in the real terminal ended; `false` when it failed.
+    TerminalDone(bool),
+    SmartRead(Result<Smart, String>),
+    StressSample(Sample),
+    /// The result and its verdict; `None` when the user stopped it.
+    StressDone(Option<(StressResult, String)>),
+    DiskResult(usize, Option<Speed>),
+    /// `None` when the user stopped it.
+    DiskDone(Option<Result<Value, String>>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Plain,
+    Good,
+    Bad,
+}
+
+/// Keeps the selection on the same line while lines come and go around it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Selection {
+    /// `None` until the user moves: then the first line is selected, whichever that is.
+    id: Option<&'static str>,
+    index: usize,
+}
+
+impl Selection {
+    pub fn index(&self, ids: &[&'static str]) -> usize {
+        let found = self.id.and_then(|id| ids.iter().position(|i| *i == id));
+        found.unwrap_or(self.index.min(ids.len().saturating_sub(1)))
+    }
+
+    pub fn set(&mut self, ids: &[&'static str], index: usize) {
+        self.index = index.min(ids.len().saturating_sub(1));
+        self.id = ids.get(self.index).copied();
+    }
+
+    /// The list changed. If the selected line is gone, its neighbour takes over.
+    pub fn follow(&mut self, ids: &[&'static str]) {
+        if self.id.is_some() {
+            self.set(ids, self.index(ids));
+        }
+    }
+}
+
+pub struct App {
+    pub lang: Lang,
+    pub theme: Theme,
+    pub width: u16,
+    pub height: u16,
+    pub page: Page,
+    /// Something visible changed since the last frame.
+    pub dirty: bool,
+
+    pub data: Data,
+    pub entries: Vec<Entry>,
+    /// CPU temperature, one reading per second, newest last.
+    pub temperatures: VecDeque<Option<f64>>,
+
+    pub checks: Vec<Check>,
+    headline: String,
+    pub selected: Selection,
+    /// The page behind a line of the Health page.
+    pub open: Option<Open>,
+    /// A test that is running, or whose result is still on the screen.
+    pub test: Option<TestRun>,
+    pub cleanup: CleanUp,
+    pub history: HistoryPage,
+
+    pub dialog: Option<Dialog>,
+    message: Option<(Tone, String)>,
+    applying: bool,
+    reading: bool,
+    /// Something changed while the collectors were running, so they have to run once more.
+    read_again: bool,
+    /// The user asked for new readings and is waiting for them.
+    refreshing: bool,
+    all_readings_in: bool,
+    idle_temperature_in: bool,
+    snapshot_asked: bool,
+}
+
+impl App {
+    pub fn new(lang: Lang, theme: Theme, entries: Vec<Entry>) -> App {
+        App {
+            lang,
+            theme,
+            width: 0,
+            height: 0,
+            page: Page::Health,
+            dirty: true,
+            data: Data::default(),
+            entries,
+            temperatures: VecDeque::with_capacity(CHART_SECONDS),
+            checks: Vec::new(),
+            headline: String::new(),
+            selected: Selection::default(),
+            open: None,
+            test: None,
+            cleanup: CleanUp::default(),
+            history: HistoryPage::default(),
+            dialog: None,
+            message: None,
+            applying: false,
+            reading: false,
+            read_again: false,
+            refreshing: false,
+            all_readings_in: false,
+            idle_temperature_in: false,
+            snapshot_asked: false,
+        }
+    }
+
+    /// What to do once the first frame is on the screen.
+    pub fn start(&mut self) -> Vec<Effect> {
+        let mut effects = vec![Effect::Refresh];
+        effects.extend(self.read());
+        effects
+    }
+
+    pub fn resize(&mut self, width: u16, height: u16) {
+        if (self.width, self.height) != (width, height) {
+            (self.width, self.height) = (width, height);
+            self.dirty = true;
+        }
+    }
+
+    fn too_small(&self) -> bool {
+        self.width < MIN_SIZE.0 || self.height < MIN_SIZE.1
+    }
+
+    pub fn set_checks(&mut self, checks: Vec<Check>, headline: String) {
+        self.checks = checks;
+        self.headline = headline;
+        self.selected.follow(&self.check_ids());
+        if let Some(open) = &mut self.open {
+            match self.checks.iter().find(|c| c.id == open.id) {
+                Some(check) => open.action = open.action.min(check.detail.actions.len().saturating_sub(1)),
+                None => self.open = None,
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn set_history(&mut self, trends: Vec<Trend>, headline: String, notes: Vec<(String, String)>) {
+        self.history.set(trends, headline, notes);
+        self.dirty = true;
+    }
+
+    pub fn check_ids(&self) -> Vec<&'static str> {
+        self.checks.iter().map(|c| c.id).collect()
+    }
+
+    pub fn open_check(&self) -> Option<&Check> {
+        let open = self.open.as_ref()?;
+        self.checks.iter().find(|c| c.id == open.id)
+    }
+
+    /// The first sentence of the Health page.
+    pub fn headline(&self) -> &str {
+        if self.checking() { self.lang.t("Checking…", "Memeriksa…") } else { &self.headline }
+    }
+
+    /// Some readings are still missing. A collector that failed never delivers, so the end of all
+    /// collectors counts too.
+    pub fn checking(&self) -> bool {
+        !(self.all_readings_in || self.data.complete())
+    }
+
+    fn testing(&self) -> bool {
+        self.test.as_ref().is_some_and(TestRun::running)
+    }
+
+    /// Something is going on, so the runtime should look for news more often.
+    pub fn busy(&self) -> bool {
+        self.reading || self.applying || self.testing() || self.cleanup.busy()
+    }
+
+    /// Is the live chart, or anything else that follows the sensors, on the screen?
+    fn shows_sensors(&self) -> bool {
+        self.page == Page::Health
+            && match (&self.test, &self.open) {
+                (Some(test), _) => test.limit.is_some(),
+                (None, Some(open)) => {
+                    open.guide.is_none()
+                        && self.open_check().is_some_and(|c| c.detail.temperature_limit.is_some())
+                }
+                (None, None) => false,
+            }
+    }
+
+    // ---------------------------------------------------------------- keys
+
+    pub fn on_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if key.kind == KeyEventKind::Release {
+            return Vec::new();
+        }
+        self.dirty = true;
+        let held =
+            key.modifiers.intersection(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        match (key.code, held) {
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) => return self.quit(),
+            (KeyCode::Char('q'), held) if held.is_empty() => return self.quit(),
+            (_, held) if !held.is_empty() => return Vec::new(),
+            _ => {}
+        }
+        if self.too_small() {
+            return Vec::new();
+        }
+        self.message = None;
+        if self.dialog.is_some() {
+            return self.dialog_key(key.code);
+        }
+        if self.testing() {
+            return self.test_key(key.code);
+        }
+        match key.code {
+            KeyCode::Tab | KeyCode::Right => self.turn_page(1),
+            KeyCode::BackTab | KeyCode::Left => self.turn_page(Page::ALL.len() - 1),
+            KeyCode::Char('r') => self.reload(),
+            code => match self.page {
+                Page::Health if self.test.is_some() => {
+                    if matches!(code, KeyCode::Esc | KeyCode::Enter) {
+                        self.test = None;
+                    }
+                    Vec::new()
+                }
+                Page::Health if self.open.is_some() => self.detail_key(code),
+                Page::Health => self.health_key(code),
+                Page::CleanUp => self.cleanup_key(code),
+                Page::History => {
+                    self.history.on_key(code, self.lang, self.width, self.height);
+                    Vec::new()
+                }
+            },
+        }
+    }
+
+    fn quit(&mut self) -> Vec<Effect> {
+        if self.cleanup.cleaning() {
+            self.say(
+                Tone::Plain,
+                self.lang.t("Still cleaning, please wait", "Masih membersihkan, tunggu sebentar"),
+            );
+            return Vec::new();
+        }
+        vec![Effect::Quit]
+    }
+
+    fn turn_page(&mut self, steps: usize) -> Vec<Effect> {
+        let now = Page::ALL.iter().position(|p| *p == self.page).unwrap_or(0);
+        self.go(Page::ALL[(now + steps) % Page::ALL.len()])
+    }
+
+    fn go(&mut self, page: Page) -> Vec<Effect> {
+        self.page = page;
+        if page == Page::CleanUp && self.cleanup.start_scan() { vec![Effect::Scan] } else { Vec::new() }
+    }
+
+    fn reload(&mut self) -> Vec<Effect> {
+        self.refreshing = true;
+        let mut effects = self.read();
+        if self.page == Page::CleanUp && self.cleanup.restart_scan() {
+            effects.push(Effect::Scan);
+        }
+        effects
+    }
+
+    /// Start the collectors, or let them run once more when they are already running.
+    fn read(&mut self) -> Vec<Effect> {
+        if self.reading {
+            self.read_again = true;
+            return Vec::new();
+        }
+        self.reading = true;
+        vec![Effect::Read]
+    }
+
+    fn health_key(&mut self, code: KeyCode) -> Vec<Effect> {
+        let ids = self.check_ids();
+        let now = self.selected.index(&ids);
+        let (next, _) = step(code, (now, 0), ids.len(), |_| 0);
+        if next != now || code == KeyCode::Enter {
+            self.selected.set(&ids, next);
+        }
+        if code == KeyCode::Enter {
+            self.open = ids.get(now).map(|id| Open::new(id));
+        }
+        Vec::new()
+    }
+
+    fn detail_key(&mut self, code: KeyCode) -> Vec<Effect> {
+        let Some(open) = &mut self.open else { return Vec::new() };
+        if let Some(guide) = &mut open.guide {
+            if code == KeyCode::Esc {
+                open.guide = None;
+            } else {
+                guide.on_key(code, self.width, self.height);
+            }
+            return Vec::new();
+        }
+        let now = (open.action, open.extra);
+        match code {
+            KeyCode::Esc => self.open = None,
+            KeyCode::Enter => return self.run_action(now.0),
+            KeyCode::Char(c @ '1'..='9') => return self.run_action(c as usize - '1' as usize),
+            // Past the last action the measurements scroll into view.
+            code => {
+                let next = self.open_check().map(|check| {
+                    let actions = check.detail.actions.len();
+                    step(code, now, actions, |action| detail::max_extra(self, check, action))
+                });
+                if let (Some(open), Some(next)) = (&mut self.open, next) {
+                    (open.action, open.extra) = next;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn run_action(&mut self, index: usize) -> Vec<Effect> {
+        let lang = self.lang;
+        let Some(action) = self.open_check().and_then(|c| c.detail.actions.get(index)).cloned() else {
+            return Vec::new();
+        };
+        if let Some(open) = &mut self.open {
+            (open.action, open.extra) = (index, 0);
+        }
+        let run = lang.t("Run", "Jalankan");
+        let start = lang.t("Start", "Mulai");
+        self.dialog = Some(match action.kind {
+            ActionKind::Apply(commands) => {
+                // One at a time: two changes to the same setting would race each other.
+                if std::mem::replace(&mut self.applying, true) {
+                    return Vec::new();
+                }
+                return vec![Effect::Apply(commands)];
+            }
+            ActionKind::Guide { title, steps } => {
+                if let Some(open) = &mut self.open {
+                    open.guide = Some(Sheet::steps(title, &steps));
+                }
+                return Vec::new();
+            }
+            ActionKind::OpenCleanUp => return self.go(Page::CleanUp),
+            ActionKind::Terminal { command, note } => {
+                Dialog::new(action.label, note, run, Confirm::Terminal(command.clone())).command(command)
+            }
+            ActionKind::ReadSmart { device } => {
+                let note = lang.t(
+                    "Reads what the SSD recorded about itself. It asks for your password.",
+                    "Membaca catatan kondisi dari SSD-nya sendiri. Nanti diminta password.",
+                );
+                let command = format!("sudo smartctl -j -a {device}");
+                Dialog::new(action.label, note.into(), run, Confirm::ReadSmart(device)).command(command)
+            }
+            ActionKind::StressTest => {
+                let title = lang.t("Start the load test?", "Mulai tes beban?");
+                let note = lang.t(
+                    format!("The laptop will get hot and loud for {STRESS_SECONDS} seconds."),
+                    format!("Laptop akan panas dan bising selama {STRESS_SECONDS} detik."),
+                );
+                Dialog::new(title.into(), note, start, Confirm::StressTest)
+            }
+            ActionKind::DiskTest => {
+                let title = lang.t("Start the disk speed test?", "Mulai tes kecepatan disk?");
+                let gb = lang.num(DISK_TEST_WRITES_GB, 1);
+                let note = lang.t(
+                    format!("It writes about {gb} GB to the disk and takes about a minute."),
+                    format!("Tes ini menulis sekitar {gb} GB ke disk, kira-kira satu menit."),
+                );
+                Dialog::new(title.into(), note, start, Confirm::DiskTest)
+            }
+        });
+        Vec::new()
+    }
+
+    fn cleanup_key(&mut self, code: KeyCode) -> Vec<Effect> {
+        if self.cleanup.cleaning() {
+            return Vec::new();
+        }
+        let lang = self.lang;
+        match code {
+            KeyCode::Char(' ') => {
+                if !self.cleanup.toggle() {
+                    self.say(Tone::Plain, lang.t("Still measuring this one", "Yang ini masih dihitung"));
+                }
+            }
+            KeyCode::Enter if !self.cleanup.has_cleanable() => {}
+            KeyCode::Enter if self.cleanup.chosen().is_empty() => {
+                self.say(Tone::Plain, lang.t("Tick something with Space first", "Centang dulu dengan Spasi"));
+            }
+            KeyCode::Enter => self.dialog = Some(self.cleanup.dialog(lang)),
+            code => self.cleanup.on_key(code, self.height),
+        }
+        Vec::new()
+    }
+
+    fn dialog_key(&mut self, code: KeyCode) -> Vec<Effect> {
+        let Some(dialog) = &mut self.dialog else { return Vec::new() };
+        match dialog.on_key(code, self.width, self.height) {
+            Answer::Open => return Vec::new(),
+            Answer::Cancelled => self.dialog = None,
+            Answer::Confirmed => {
+                if let Some(dialog) = self.dialog.take() {
+                    return self.confirmed(dialog.confirm);
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn confirmed(&mut self, confirm: Confirm) -> Vec<Effect> {
+        match confirm {
+            Confirm::Clean(keys) => self.cleanup.start(&keys, self.lang),
+            Confirm::Terminal(command) => vec![Effect::Terminal(command)],
+            Confirm::ReadSmart(device) => vec![Effect::ReadSmart(device)],
+            Confirm::StressTest => self.start_test(TestRun::stress, Effect::StressTest),
+            Confirm::DiskTest => self.start_test(TestRun::disk, Effect::DiskTest),
+        }
+    }
+
+    fn start_test(&mut self, make: fn(&Check) -> TestRun, effect: Effect) -> Vec<Effect> {
+        let Some(test) = self.open_check().map(make) else { return Vec::new() };
+        self.test = Some(test);
+        vec![effect]
+    }
+
+    fn test_key(&mut self, code: KeyCode) -> Vec<Effect> {
+        match &mut self.test {
+            Some(test) if code == KeyCode::Esc && !test.stopping => {
+                test.stopping = true;
+                vec![Effect::StopTest]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    // -------------------------------------------------------------- events
+
+    pub fn on_event(&mut self, event: Event) -> Vec<Effect> {
+        let lang = self.lang;
+        if !matches!(event, Event::Sensors(_)) {
+            self.dirty = true;
+        }
+        match event {
+            Event::Reading(reading) => {
+                self.apply(reading);
+                self.refreshed()
+            }
+            Event::ReadingsDone => self.readings_done(),
+            Event::Sensors(sensors) => {
+                if self.temperatures.len() == CHART_SECONDS {
+                    self.temperatures.pop_front();
+                }
+                self.temperatures.push_back(sensors.temp_c);
+                self.dirty |= self.shows_sensors();
+                Vec::new()
+            }
+            Event::Saved(Ok(entry)) => {
+                self.entries.push(entry);
+                vec![Effect::Refresh]
+            }
+            Event::Saved(Err(why)) => {
+                self.say(
+                    Tone::Bad,
+                    lang.t(
+                        format!("Could not save the history: {why}"),
+                        format!("Riwayat tidak bisa disimpan: {why}"),
+                    ),
+                );
+                Vec::new()
+            }
+            Event::Scan(event) => {
+                self.cleanup.on_scan(event);
+                Vec::new()
+            }
+            Event::Clean(event) => {
+                let effects = self.cleanup.on_clean(event, lang);
+                self.after_cleaning(effects)
+            }
+            Event::CleanedInTerminal(results) => {
+                self.cleanup.on_terminal(&results, lang);
+                self.after_cleaning(Vec::new())
+            }
+            Event::Applied(result) => {
+                self.applying = false;
+                self.finished(result)
+            }
+            Event::TerminalDone(true) => self.finished(Ok(())),
+            Event::TerminalDone(false) => {
+                self.finished(Err(lang.t("The command did not finish", "Perintahnya tidak selesai").into()))
+            }
+            Event::SmartRead(Ok(smart)) => {
+                self.say(Tone::Good, lang.t("Done", "Selesai"));
+                save("smart", &smart)
+            }
+            Event::SmartRead(Err(why)) => {
+                self.say(Tone::Bad, why);
+                Vec::new()
+            }
+            Event::StressSample(sample) => {
+                if let Some(test) = &mut self.test {
+                    test.on_sample(sample);
+                }
+                Vec::new()
+            }
+            Event::DiskResult(index, speed) => {
+                if let Some(test) = &mut self.test {
+                    test.on_speed(index, speed);
+                }
+                Vec::new()
+            }
+            Event::StressDone(None) | Event::DiskDone(None) => {
+                self.test = None;
+                self.say(
+                    Tone::Plain,
+                    lang.t("Stopped, nothing was saved", "Dihentikan, tidak ada yang disimpan"),
+                );
+                Vec::new()
+            }
+            Event::StressDone(Some((result, verdict))) => {
+                self.finish_test(verdict);
+                save("stress", &result)
+            }
+            Event::DiskDone(Some(Ok(data))) => {
+                self.finish_test(
+                    lang.t(
+                        "The test is finished and saved to the history.",
+                        "Tes selesai dan disimpan di riwayat.",
+                    )
+                    .into(),
+                );
+                vec![Effect::Save { kind: "disk", data }]
+            }
+            Event::DiskDone(Some(Err(why))) => {
+                self.finish_test(why);
+                Vec::new()
+            }
+        }
+    }
+
+    fn apply(&mut self, reading: Reading) {
+        let old_idle = self.data.cpu.as_ref().and_then(|c| c.temp_idle_c);
+        self.data.apply(reading);
+        if let Some(cpu) = &mut self.data.cpu {
+            self.idle_temperature_in |= cpu.temp_idle_c.is_some();
+            // While the CPU is read again its idle temperature comes later; keep the old one
+            // until then, so no line disappears for a few seconds.
+            cpu.temp_idle_c = cpu.temp_idle_c.or(old_idle);
+        }
+    }
+
+    fn readings_done(&mut self) -> Vec<Effect> {
+        self.reading = false;
+        self.all_readings_in = true;
+        self.idle_temperature_in = true;
+        let mut effects = self.refreshed();
+        if std::mem::take(&mut self.read_again) {
+            effects.extend(self.read());
+        } else {
+            self.refreshing = false;
+        }
+        effects
+    }
+
+    /// New readings are in. The first complete set goes into the history, once.
+    fn refreshed(&mut self) -> Vec<Effect> {
+        let mut effects = vec![Effect::Refresh];
+        if self.data.complete() && self.idle_temperature_in && !self.snapshot_asked {
+            self.snapshot_asked = true;
+            effects.push(Effect::Snapshot);
+        }
+        effects
+    }
+
+    fn finished(&mut self, result: Result<(), String>) -> Vec<Effect> {
+        match result {
+            Ok(()) => self.say(Tone::Good, self.lang.t("Done", "Selesai")),
+            Err(why) => self.say(Tone::Bad, why),
+        }
+        self.read()
+    }
+
+    fn after_cleaning(&mut self, mut effects: Vec<Effect>) -> Vec<Effect> {
+        if self.cleanup.take_finished() {
+            effects.extend(self.read());
+        }
+        effects
+    }
+
+    fn finish_test(&mut self, outcome: String) {
+        if let Some(test) = &mut self.test {
+            test.outcome = Some(outcome);
+        }
+    }
+
+    fn say(&mut self, tone: Tone, text: impl Into<String>) {
+        self.message = Some((tone, text.into()));
+    }
+
+    /// The line above the footer.
+    pub fn message(&self) -> Option<(Tone, String)> {
+        let plain = |text: &str| Some((Tone::Plain, text.to_string()));
+        if self.message.is_some() {
+            self.message.clone()
+        } else if self.applying {
+            plain(self.lang.t("Working…", "Sedang dikerjakan…"))
+        } else if self.refreshing {
+            plain(self.lang.t("Reading everything again…", "Membaca ulang semuanya…"))
+        } else if self.page == Page::CleanUp {
+            self.cleanup.selected_error(self.width).map(|why| (Tone::Bad, why.to_string()))
+        } else {
+            None
+        }
+    }
+
+    fn hints(&self) -> Vec<Hint> {
+        match self.page {
+            Page::Health if self.test.is_some() => {
+                self.test.iter().flat_map(|t| t.hints(self.lang)).collect()
+            }
+            Page::Health if self.open.is_some() => detail::hints(self),
+            Page::Health => health::hints(self),
+            Page::CleanUp => self.cleanup.hints(self.lang),
+            Page::History => self.history.hints(self.lang, self.width, self.height),
+        }
+    }
+}
+
+fn save(kind: &'static str, value: &impl serde::Serialize) -> Vec<Effect> {
+    serde_json::to_value(value).map_or(Vec::new(), |data| vec![Effect::Save { kind, data }])
+}
+
+/// Draw one frame. Reads the state and changes nothing.
+pub fn draw(app: &App, frame: &mut Frame) {
+    let mut c = Canvas::new(frame, app.theme, app.lang);
+    if app.too_small() {
+        return draw_too_small(&mut c);
+    }
+    let model = app.data.system.as_ref().and_then(|s| s.model.as_deref()).unwrap_or_default();
+    c.header(app.page, &health::short_model(model));
+    match app.page {
+        Page::Health => match (&app.test, &app.open) {
+            (Some(test), _) => test.draw(&mut c, &app.temperatures),
+            (None, Some(_)) => detail::draw(app, &mut c),
+            (None, None) => health::draw(app, &mut c),
+        },
+        Page::CleanUp => app.cleanup.draw(&mut c, app.data.disk.as_ref().and_then(|d| d.root)),
+        Page::History => app.history.draw(&mut c),
+    }
+    if let Some((tone, text)) = app.message() {
+        let style = match tone {
+            Tone::Plain => Style::new(),
+            Tone::Good => c.theme.green(),
+            Tone::Bad => c.theme.red(),
+        };
+        c.put_fit(super::canvas::LEFT, c.message_row(), &text, c.right_edge(), style);
+    }
+    c.footer(&app.hints());
+    if let Some(dialog) = &app.dialog {
+        c.fade();
+        dialog::draw(dialog, &mut c);
+    }
+}
+
+fn draw_too_small(c: &mut Canvas) {
+    let (w, h) = MIN_SIZE;
+    let text = c.lang.t(
+        format!("Please make this window larger ({w}×{h} or more)"),
+        format!("Perbesar dulu jendela ini (minimal {w}×{h})"),
+    );
+    let text = fit(&text, c.width().into());
+    let x = c.width().saturating_sub(width(&text) as u16) / 2;
+    c.put(x, c.height() / 2, &text, Style::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fixtures::{app, checks, items, key, lines, notes, open, render, trends, with_checks};
+    use super::*;
+    use crate::clean::ScanEvent;
+    use crate::lang::Lang::{En, Id};
+    use crate::model::{self, Cpu, Updates};
+
+    fn press(app: &mut App, code: KeyCode, held: KeyModifiers) -> Vec<Effect> {
+        app.on_key(KeyEvent::new(code, held))
+    }
+
+    /// Every collector's answer, the first CPU reading without its idle temperature.
+    fn readings() -> Vec<Reading> {
+        let data = model::sample();
+        vec![
+            Reading::Cpu(Cpu { temp_idle_c: None, ..data.cpu.unwrap() }),
+            Reading::System(data.system.unwrap()),
+            Reading::Power(data.power.unwrap()),
+            Reading::Gpu(data.gpu.unwrap()),
+            Reading::Memory(data.memory.unwrap()),
+            Reading::Battery(data.battery.unwrap()),
+            Reading::Disk(data.disk.unwrap()),
+            Reading::Logs(data.logs.unwrap()),
+            Reading::Updates(data.updates.unwrap()),
+        ]
+    }
+
+    #[test]
+    fn todays_numbers_are_saved_once_and_only_with_the_idle_temperature() {
+        let mut a = App::new(En, Theme::PLAIN, Vec::new());
+        assert_eq!(a.start(), [Effect::Refresh, Effect::Read]);
+        for reading in readings() {
+            assert!(a.checking());
+            assert_eq!(a.on_event(Event::Reading(reading)), [Effect::Refresh]);
+        }
+        assert!(!a.checking());
+        let cpu = Reading::Cpu(model::sample().cpu.unwrap());
+        assert_eq!(a.on_event(Event::Reading(cpu.clone())), [Effect::Refresh, Effect::Snapshot]);
+        assert_eq!(a.on_event(Event::Reading(cpu)), [Effect::Refresh]);
+        assert_eq!(a.on_event(Event::ReadingsDone), [Effect::Refresh]);
+    }
+
+    #[test]
+    fn a_laptop_without_a_temperature_sensor_is_saved_too() {
+        let mut a = App::new(En, Theme::PLAIN, Vec::new());
+        a.start();
+        for reading in readings() {
+            a.on_event(Event::Reading(reading));
+        }
+        assert_eq!(a.on_event(Event::ReadingsDone), [Effect::Refresh, Effect::Snapshot]);
+    }
+
+    #[test]
+    fn a_collector_that_fails_does_not_block_the_page_forever() {
+        let mut a = App::new(En, Theme::PLAIN, Vec::new());
+        a.start();
+        a.on_event(Event::Reading(Reading::Updates(Updates::default())));
+        a.set_checks(checks(), "2 things need attention".into());
+        assert_eq!(a.headline(), "Checking…");
+        assert_eq!(a.on_event(Event::ReadingsDone), [Effect::Refresh], "half a reading is not saved");
+        assert_eq!(a.headline(), "2 things need attention");
+    }
+
+    #[test]
+    fn reading_again_keeps_the_idle_temperature_until_the_new_one_is_in() {
+        let mut a = app(En);
+        assert_eq!(key(&mut a, KeyCode::Char('r')), [Effect::Read]);
+        assert_eq!(a.message().map(|m| m.1), Some("Reading everything again…".into()));
+        let first = Cpu { temp_idle_c: None, temp_c: Some(70.0), ..Cpu::default() };
+        a.on_event(Event::Reading(Reading::Cpu(first)));
+        let cpu = a.data.cpu.clone().unwrap();
+        assert_eq!((cpu.temp_c, cpu.temp_idle_c), (Some(70.0), Some(55.0)));
+
+        // A change while the collectors run needs one more round, and only one.
+        assert!(a.on_event(Event::Applied(Ok(()))).is_empty());
+        assert!(a.on_event(Event::Applied(Ok(()))).is_empty());
+        assert!(a.on_event(Event::ReadingsDone).contains(&Effect::Read));
+        assert!(!a.on_event(Event::ReadingsDone).contains(&Effect::Read));
+        key(&mut a, KeyCode::Home);
+        assert_eq!(a.message(), None);
+        assert!(!a.busy());
+    }
+
+    #[test]
+    fn tab_and_arrows_go_round_the_pages_and_search_only_once() {
+        let mut a = with_checks(app(En), checks());
+        assert_eq!(key(&mut a, KeyCode::Right), [Effect::Scan]);
+        assert_eq!(a.page, Page::CleanUp);
+        assert!(key(&mut a, KeyCode::Tab).is_empty());
+        assert_eq!(a.page, Page::History);
+        key(&mut a, KeyCode::Tab);
+        assert_eq!(a.page, Page::Health);
+        key(&mut a, KeyCode::Left);
+        assert_eq!(a.page, Page::History);
+        assert!(key(&mut a, KeyCode::BackTab).is_empty(), "the search is already running");
+        assert_eq!(a.page, Page::CleanUp);
+    }
+
+    #[test]
+    fn q_and_ctrl_c_quit_from_everywhere() {
+        let mut a = with_checks(app(En), checks());
+        open(&mut a, "boot");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.dialog.is_some());
+        assert_eq!(press(&mut a, KeyCode::Char('c'), KeyModifiers::CONTROL), [Effect::Quit]);
+        assert_eq!(key(&mut a, KeyCode::Char('q')), [Effect::Quit]);
+        a.resize(20, 5);
+        assert_eq!(key(&mut a, KeyCode::Char('q')), [Effect::Quit]);
+        // Held keys are not the plain keys: Alt+Enter must not confirm anything.
+        a.resize(100, 28);
+        assert!(press(&mut a, KeyCode::Enter, KeyModifiers::ALT).is_empty());
+        assert!(a.dialog.is_some());
+    }
+
+    #[test]
+    fn results_of_actions_are_shown_and_read_again() {
+        let mut a = with_checks(app(En), checks());
+        assert_eq!(a.on_event(Event::Applied(Err("asusctl did not answer".into()))), [Effect::Read]);
+        let page = lines(&render(&mut a, 80, 24));
+        assert_eq!(page[22], "   asusctl did not answer");
+        a.on_event(Event::ReadingsDone);
+        assert_eq!(a.on_event(Event::TerminalDone(true)), [Effect::Read]);
+        assert_eq!(a.message(), Some((Tone::Good, "Done".into())));
+
+        assert!(a.on_event(Event::Saved(Err("Permission denied".into()))).is_empty());
+        assert_eq!(a.message(), Some((Tone::Bad, "Could not save the history: Permission denied".into())));
+
+        let smart = Smart { percentage_used: Some(23.0), ..Smart::default() };
+        let effects = a.on_event(Event::SmartRead(Ok(smart)));
+        assert!(
+            matches!(&effects[..], [Effect::Save { kind: "smart", data }] if data["percentage_used"] == 23.0),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn reading_the_ssd_asks_first_and_shows_the_command() {
+        for lang in [En, Id] {
+            let mut a = with_checks(app(lang), checks());
+            open(&mut a, "ssd");
+            key(&mut a, KeyCode::Char('2'));
+            let page = lines(&render(&mut a, 80, 24)).join("\n");
+            assert!(page.contains("sudo smartctl -j -a /dev/nvme0"), "{page}");
+            assert_eq!(key(&mut a, KeyCode::Enter), [Effect::ReadSmart("/dev/nvme0".into())]);
+        }
+    }
+
+    #[test]
+    fn a_tiny_window_only_asks_for_more_room() {
+        for (lang, text) in [(En, "Please make this window larger"), (Id, "Perbesar dulu jendela ini")] {
+            for (w, h) in [(59, 16), (60, 15), (100, 3)] {
+                let mut a = with_checks(app(lang), checks());
+                let page = lines(&render(&mut a, w, h));
+                let filled: Vec<_> = page.iter().filter(|l| !l.is_empty()).collect();
+                assert_eq!(filled.len(), 1, "{page:#?}");
+                assert!(filled[0].contains(text));
+                assert!(key(&mut a, KeyCode::Enter).is_empty() && a.open.is_none());
+            }
+            // Even without room for the sentence nothing may break.
+            for (w, h) in [(1, 1), (10, 2)] {
+                render(&mut with_checks(app(lang), checks()), w, h);
+            }
+        }
+    }
+
+    /// Every page and view of the app, as the keys that lead there.
+    fn views(lang: Lang) -> Vec<App> {
+        use KeyCode::{BackTab, Char, Enter, Tab};
+        let ways: [&[KeyCode]; 12] = [
+            &[],
+            &[Enter],
+            &[Enter, Char('2')],
+            &[Enter, Char('4')],
+            &[Enter, Char('4'), Enter],
+            &[Tab],
+            &[Tab, Enter],
+            &[Tab, Enter, Enter],
+            &[BackTab],
+            &[BackTab, Enter],
+            &[Char('j'), Char('j'), Char('j'), Enter],
+            &[Char('j'), Char('j'), Char('j'), Enter, Enter],
+        ];
+        ways.iter()
+            .map(|way| {
+                let mut a = with_checks(app(lang), checks());
+                a.set_history(trends(), "Disk use is up since 12 Dec".into(), notes());
+                for item in items() {
+                    a.on_event(Event::Scan(ScanEvent::Item(item)));
+                }
+                for code in *way {
+                    key(&mut a, *code);
+                }
+                a
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_view_fits_every_window_in_both_languages() {
+        for lang in [En, Id] {
+            for mut a in views(lang) {
+                for (w, h) in [(60, 16), (64, 18), (80, 24), (100, 28), (200, 60)] {
+                    let page = lines(&render(&mut a, w, h));
+                    let shown = page.join("\n");
+                    if a.dialog.is_none() {
+                        // The row above the footer belongs to messages, and there is none now.
+                        assert_eq!(page[usize::from(h) - 2], "", "{w}x{h}\n{shown}");
+                    } else {
+                        assert!(shown.contains(lang.t("Cancel", "Batal")), "{w}x{h}\n{shown}");
+                    }
+                    let footer = page[usize::from(h) - 1].trim();
+                    let ends = [
+                        lang.t("quit", "keluar"),
+                        lang.t("back", "kembali"),
+                        lang.t("stop", "hentikan"),
+                        lang.t("next page", "halaman lain"),
+                    ];
+                    assert!(ends.iter().any(|end| footer.ends_with(end)), "{w}x{h}: {footer}");
+                    assert!(page[0].contains("ASUS TUF"), "{w}x{h}: {}", page[0]);
+                }
+            }
+        }
+    }
+}
