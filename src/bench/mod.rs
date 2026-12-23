@@ -6,13 +6,10 @@
 mod cpu;
 mod disk;
 
-use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-
-use crate::util;
 
 pub use cpu::{cpu_stress, verdict};
 pub use disk::disk_speed;
@@ -69,22 +66,6 @@ pub const DISK_TESTS: [(&str, &str, &str); 6] = [
     ("Tulis acak 4K Q1", "Write, one small file at a time", "Tulis, file kecil satu per satu"),
 ];
 
-/// A command in its own process group that is killed when this goes out of scope, so also after a
-/// panic, together with everything it started.
-struct Group(Child);
-
-impl Group {
-    fn running(&mut self) -> bool {
-        matches!(self.0.try_wait(), Ok(None))
-    }
-}
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        util::kill_group(&mut self.0);
-    }
-}
-
 /// Sleep until `end`. `false` as soon as `cancel` is set.
 fn wait_until(end: Instant, cancel: &AtomicBool) -> bool {
     // Short enough that stopping feels immediate.
@@ -106,52 +87,7 @@ fn round1(value: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::process::CommandExt;
-    use std::path::Path;
-    use std::process::{Command, Stdio};
-
     use super::*;
-
-    /// A shell that starts a second process, both in one group. Returns the id of the second one.
-    fn group() -> (Group, String) {
-        use std::io::{BufRead, BufReader};
-        let mut shell = Command::new("sh");
-        shell.args(["-c", "sleep 60 & echo $!; wait"]).stdout(Stdio::piped()).process_group(0);
-        let mut child = shell.spawn().unwrap();
-        let mut id = String::new();
-        BufReader::new(child.stdout.take().unwrap()).read_line(&mut id).unwrap();
-        (Group(child), id.trim().to_string())
-    }
-
-    /// Not there any more, or dead and waiting to be collected by its parent.
-    fn gone(id: &str) -> bool {
-        let stat = Path::new("/proc").join(id).join("stat");
-        let ended = || util::read(&stat).is_none_or(|s| s.contains(") Z ") || s.contains(") X "));
-        let start = Instant::now();
-        while !ended() && start.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        ended()
-    }
-
-    #[test]
-    fn a_group_ends_with_everything_it_started() {
-        let (mut group, id) = group();
-        assert!(group.running());
-        drop(group);
-        assert!(gone(&id));
-    }
-
-    #[test]
-    fn a_group_ends_when_its_owner_panics() {
-        let (group, id) = group();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _group = group;
-            panic!("on purpose");
-        }));
-        assert!(result.is_err());
-        assert!(gone(&id));
-    }
 
     #[test]
     fn waiting_ends_early_when_cancelled() {

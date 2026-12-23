@@ -1,7 +1,6 @@
 //! The disk speed test: six short `fio` runs on one temporary file.
 
 use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::{DISK_TESTS, Group, Speed, round1, wait_until};
+use super::{DISK_TESTS, Speed, round1, wait_until};
 use crate::lang::Lang;
-use crate::util;
+use crate::util::{self, Group};
 
 const TEST_FILE: &str = "sehatop-disk-test.bin";
 /// The test itself writes less than half of this. The rest keeps the system working meanwhile.
@@ -158,17 +157,16 @@ fn arguments(test: &Test) -> Vec<String> {
 
 /// Its output, or `None` when it failed or was cancelled.
 fn run_fio(test: &Test, folder: &Path, cancel: &AtomicBool) -> Option<String> {
-    let child = Command::new("fio")
+    let mut command = Command::new("fio");
+    command
         .args(arguments(test))
         .current_dir(folder)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn();
-    let mut fio = Group(child.ok()?);
-    let mut pipe = fio.0.stdout.take()?;
+        .stderr(Stdio::null());
+    let mut fio = Group::spawn(&mut command).ok()?;
+    let mut pipe = fio.stdout()?;
     // Read in a thread, or fio would wait for us as soon as the pipe is full.
     let (tx, rx) = channel();
     std::thread::spawn(move || {
@@ -177,12 +175,12 @@ fn run_fio(test: &Test, folder: &Path, cancel: &AtomicBool) -> Option<String> {
         let _ = tx.send(text);
     });
     let deadline = Instant::now() + LONGEST_TEST;
-    while fio.running() {
+    while !fio.ended() {
         if Instant::now() > deadline || !wait_until(Instant::now() + Duration::from_millis(100), cancel) {
             return None;
         }
     }
-    let ok = fio.0.wait().is_ok_and(|status| status.success());
+    let ok = fio.finish().is_some_and(|status| status.success());
     // It has ended, so the rest of its output arrives at once.
     rx.recv_timeout(Duration::from_secs(5)).ok().filter(|_| ok)
 }

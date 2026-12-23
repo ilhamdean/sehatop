@@ -3,8 +3,10 @@
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process_group, waitid};
 
 pub struct Output {
     /// Exit code. 127 = command missing, 124 = timed out, 126 = could not run.
@@ -23,21 +25,21 @@ impl Output {
 pub fn run(cmd: &[&str], timeout: Duration) -> Output {
     let fail = |code| Output { code, stdout: String::new() };
     let Some((program, args)) = cmd.split_first() else { return fail(126) };
-    let child = Command::new(program)
-        .args(args)
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn();
-    let mut child = match child {
-        Ok(c) => c,
+    let group = Group::spawn(
+        Command::new(program)
+            .args(args)
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    );
+    let mut group = match group {
+        Ok(g) => g,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return fail(127),
         Err(_) => return fail(126),
     };
-    let mut pipe = child.stdout.take().expect("stdout is piped");
+    let mut pipe = group.stdout().expect("stdout is piped");
     // Read in a thread, or a command that fills the pipe would wait for us forever.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -46,36 +48,70 @@ pub fn run(cmd: &[&str], timeout: Duration) -> Output {
         let _ = tx.send(bytes);
     });
     let deadline = Instant::now() + timeout;
-    let Ok(bytes) = rx.recv_timeout(timeout) else {
-        kill_group(&mut child);
-        return fail(124);
-    };
+    // Returning early drops the group, which kills it.
+    let Ok(bytes) = rx.recv_timeout(timeout) else { return fail(124) };
     // stdout is closed, so the command is finishing; still honour the deadline.
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = String::from_utf8_lossy(&bytes).into_owned();
-                return Output { code: status.code().unwrap_or(126), stdout };
-            }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-            _ => {
-                kill_group(&mut child);
-                return fail(124);
-            }
+    while !group.ended() {
+        if Instant::now() >= deadline {
+            return fail(124);
         }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let code = group.finish().and_then(|status| status.code()).unwrap_or(126);
+    Output { code, stdout: String::from_utf8_lossy(&bytes).into_owned() }
+}
+
+/// A command and everything it starts, as one process group. The whole group is killed when this
+/// goes out of scope, so also after a panic, unless `finish` was called.
+///
+/// The number of a process is free for others once its exit status was collected, and a signal
+/// could then reach a stranger. So the status is only looked at until the last signal was sent,
+/// and `Child::try_wait`, which collects it, is not used here.
+pub struct Group {
+    child: Child,
+    collected: bool,
+}
+
+impl Group {
+    pub fn spawn(command: &mut Command) -> std::io::Result<Group> {
+        Ok(Group { child: command.process_group(0).spawn()?, collected: false })
+    }
+
+    pub fn stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    pub fn stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    /// Has the command itself ended? What it started may still run.
+    pub fn ended(&self) -> bool {
+        !matches!(self.look(), Ok(None))
+    }
+
+    /// Wait for the command and return its status. What it left running stays.
+    pub fn finish(mut self) -> Option<ExitStatus> {
+        self.collected = true;
+        self.child.wait().ok()
+    }
+
+    /// The status if the command has ended, without collecting it. An error means that somebody
+    /// else collected it, as the kernel does when SIGCHLD is ignored.
+    fn look(&self) -> rustix::io::Result<Option<WaitIdStatus>> {
+        let only_look = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        waitid(WaitId::Pid(Pid::from_child(&self.child)), only_look)
     }
 }
 
-/// Kill a child started with `process_group(0)` together with everything it started, and reap it.
-pub fn kill_group(child: &mut std::process::Child) {
-    use rustix::process::{Pid, Signal, kill_process_group};
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
+impl Drop for Group {
+    fn drop(&mut self) {
+        if self.collected || self.look().is_err() {
+            return;
+        }
+        let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
+        let _ = self.child.wait();
     }
-    if let Some(pid) = Pid::from_raw(child.id() as i32) {
-        let _ = kill_process_group(pid, Signal::KILL);
-    }
-    let _ = child.wait();
 }
 
 /// Is this command on `$PATH`?
@@ -138,6 +174,76 @@ mod tests {
         // The child of the shell keeps the pipe open, so only a group kill ends this in time.
         assert_eq!(run(&["sh", "-c", "sleep 20 & sleep 20"], Duration::from_millis(200)).code, 124);
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Not there any more, or dead and waiting to be collected by its parent.
+    fn gone(id: &str) -> bool {
+        let stat = Path::new("/proc").join(id).join("stat");
+        let ended = || read(&stat).is_none_or(|s| s.contains(") Z ") || s.contains(") X "));
+        let start = Instant::now();
+        while !ended() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ended()
+    }
+
+    /// A shell that starts a second process. Returns the id of the second one.
+    fn group(script: &str) -> (Group, String) {
+        use std::io::{BufRead, BufReader};
+        let mut group = Group::spawn(Command::new("sh").args(["-c", script]).stdout(Stdio::piped())).unwrap();
+        let mut id = String::new();
+        BufReader::new(group.stdout().unwrap()).read_line(&mut id).unwrap();
+        (group, id.trim().to_string())
+    }
+
+    #[test]
+    fn a_group_ends_with_everything_it_started() {
+        let (running, id) = group("sleep 60 & echo $!; wait");
+        assert!(!running.ended());
+        drop(running);
+        assert!(gone(&id));
+    }
+
+    #[test]
+    fn a_group_ends_also_when_its_first_process_is_gone_already() {
+        let (left, id) = group("sleep 60 & echo $!");
+        while !left.ended() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Looking twice must not collect the status, or the group could not be killed any more.
+        assert!(left.ended());
+        assert!(Path::new("/proc").join(&id).exists());
+        drop(left);
+        assert!(gone(&id));
+    }
+
+    #[test]
+    fn a_group_ends_when_its_owner_panics() {
+        let (group, id) = group("sleep 60 & echo $!; wait");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _group = group;
+            panic!("on purpose");
+        }));
+        assert!(result.is_err());
+        assert!(gone(&id));
+    }
+
+    #[test]
+    fn a_finished_group_leaves_its_background_processes_alone() {
+        let (group, id) = group("sleep 2 & echo $!; exit 3");
+        assert_eq!(group.finish().and_then(|s| s.code()), Some(3));
+        assert!(Path::new("/proc").join(&id).exists());
+    }
+
+    #[test]
+    fn a_timeout_also_ends_what_an_ended_command_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("id");
+        // The shell ends at once. Its child keeps the pipe open.
+        let script = "sleep 60 & echo $! > \"$0\"; exit 0";
+        let out = run(&["sh", "-c", script, file.to_str().unwrap()], Duration::from_millis(500));
+        assert_eq!(out.code, 124);
+        assert!(gone(&read(&file).unwrap()));
     }
 
     #[test]

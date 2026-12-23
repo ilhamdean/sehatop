@@ -1,16 +1,16 @@
 //! The load test: every thread busy, one reading per second, then a short look at the cooldown.
 
-use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::{Group, Sample, StressResult, round1, wait_until};
+use super::{Sample, StressResult, round1, wait_until};
 use crate::collect;
 use crate::lang::Lang;
 use crate::model::Sensors;
+use crate::util::Group;
 
 /// Load every thread for `seconds`, then watch it cool down for `cooldown` seconds. Both parts
 /// stop when `cancel` is set. `on_sample` is called once per second during the load.
@@ -71,7 +71,7 @@ impl Load {
     /// test would report a cool laptop that did nothing.
     fn keep_up(&mut self) {
         if let Load::Openssl(group) = self
-            && !group.running()
+            && group.ended()
         {
             *self = Load::Own(Spinners::start(threads()));
         }
@@ -90,14 +90,13 @@ fn threads() -> usize {
 /// can't do that, openssl still ends by itself after six rounds instead of running for hours.
 fn openssl(seconds: u64) -> Option<Group> {
     let round = seconds.saturating_add(5).to_string();
-    let child = Command::new("openssl")
+    let mut command = Command::new("openssl");
+    command
         .args(["speed", "-multi", &threads().to_string(), "-seconds", &round, "-evp", "aes-256-gcm"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn();
-    child.ok().map(Group)
+        .stderr(Stdio::null());
+    Group::spawn(&mut command).ok()
 }
 
 /// Our own load, for laptops without openssl.
