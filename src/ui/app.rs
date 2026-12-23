@@ -271,7 +271,7 @@ impl App {
 
     /// Our own work that heats the CPU.
     fn working(&self) -> bool {
-        self.testing() || self.cleanup.busy()
+        self.testing() || self.cleanup.working()
     }
 
     /// Something is going on, so the runtime should look for news more often.
@@ -340,7 +340,8 @@ impl App {
     }
 
     fn quit(&mut self) -> Vec<Effect> {
-        if self.cleanup.cleaning() {
+        // What still waits for a password simply doesn't run then.
+        if self.cleanup.cleaning() && !self.cleanup.waiting() {
             self.say(
                 Tone::Plain,
                 self.lang.t("Still cleaning, please wait", "Masih membersihkan, tunggu sebentar"),
@@ -474,7 +475,7 @@ impl App {
                 let command = format!("sudo smartctl -j -a {device}");
                 Dialog::new(action.label, note.into(), run, Confirm::ReadSmart(device)).command(command)
             }
-            ActionKind::StressTest | ActionKind::DiskTest if self.cleanup.busy() => {
+            ActionKind::StressTest | ActionKind::DiskTest if self.cleanup.working() => {
                 let text = lang.t(
                     "Wait until Clean up is done, then start the test",
                     "Tunggu halaman Bersihkan selesai, baru mulai tesnya",
@@ -505,7 +506,7 @@ impl App {
 
     fn cleanup_key(&mut self, code: KeyCode) -> Vec<Effect> {
         if self.cleanup.cleaning() {
-            return Vec::new();
+            return if code == KeyCode::Enter { self.cleanup.ask_password() } else { Vec::new() };
         }
         let lang = self.lang;
         match code {
@@ -514,7 +515,7 @@ impl App {
                     self.say(Tone::Plain, lang.t("Still measuring this one", "Yang ini masih dihitung"));
                 }
             }
-            KeyCode::Enter if !self.cleanup.has_cleanable() => {}
+            KeyCode::Enter if !self.cleanup.has_selectable() => {}
             KeyCode::Enter if self.cleanup.chosen().is_empty() => {
                 self.say(Tone::Plain, lang.t("Tick something with Space first", "Centang dulu dengan Spasi"));
             }
@@ -542,7 +543,7 @@ impl App {
         match confirm {
             Confirm::Clean(keys) => {
                 self.work_begins();
-                self.cleanup.start(&keys, self.lang)
+                self.cleanup.start(&keys)
             }
             Confirm::Terminal(command) => vec![Effect::Terminal(command)],
             Confirm::ReadSmart(device) => vec![Effect::ReadSmart(device)],
@@ -608,12 +609,12 @@ impl App {
                 self.catch_up()
             }
             Event::Clean(event) => {
-                let effects = self.cleanup.on_clean(event, lang);
-                self.after_cleaning(effects)
+                self.cleanup.on_clean(event, lang);
+                self.after_cleaning()
             }
             Event::CleanedInTerminal(results) => {
                 self.cleanup.on_terminal(results, lang);
-                self.after_cleaning(Vec::new())
+                self.after_cleaning()
             }
             Event::Applied(result) => {
                 self.applying = false;
@@ -710,11 +711,15 @@ impl App {
         self.read()
     }
 
-    fn after_cleaning(&mut self, mut effects: Vec<Effect>) -> Vec<Effect> {
+    fn after_cleaning(&mut self) -> Vec<Effect> {
         if self.cleanup.take_finished() {
-            effects.extend(self.read());
+            self.read()
+        } else if self.page == Page::CleanUp {
+            self.cleanup.ask_password()
+        } else {
+            // A password prompt must not take the screen away from another page or a test.
+            self.catch_up()
         }
-        effects
     }
 
     fn finish_test(&mut self, outcome: String) -> Vec<Effect> {
@@ -733,6 +738,19 @@ impl App {
         let plain = |text: &str| Some((Tone::Plain, text.to_string()));
         if self.message.is_some() {
             self.message.clone()
+        } else if self.cleanup.waiting() {
+            plain(match self.page {
+                Page::CleanUp => self.lang.t(
+                    "The last step needs your password, press Enter",
+                    "Langkah terakhir butuh kata sandimu, tekan Enter",
+                ),
+                _ => self.lang.t(
+                    "Cleaning needs your password, open Clean up",
+                    "Pembersihan butuh kata sandimu, buka Bersihkan",
+                ),
+            })
+        } else if self.page == Page::CleanUp && self.cleanup.asks_password() {
+            plain(self.lang.t("It asks for your password at the end", "Di akhir nanti diminta kata sandi"))
         } else if self.applying {
             plain(self.lang.t("Working…", "Sedang dikerjakan…"))
         } else if self.refreshing {
@@ -751,7 +769,7 @@ impl App {
             }
             Page::Health if self.open.is_some() => detail::hints(self),
             Page::Health => health::hints(self),
-            Page::CleanUp => self.cleanup.hints(self.lang),
+            Page::CleanUp => self.cleanup.hints(self.lang, self.height),
             Page::History => self.history.hints(self.lang, self.width, self.height),
         }
     }

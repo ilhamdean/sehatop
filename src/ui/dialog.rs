@@ -166,7 +166,7 @@ pub fn draw(dialog: &Dialog, c: &mut Canvas) {
     let after = c.put(after + 1, y, c.lang.t(" Cancel ", " Batal "), styles.1);
     let mut hint = c.lang.t("←→ choose, Enter", "←→ pilih, Enter").to_string();
     if layout.list().more(0) > 0 {
-        hint = format!("{}, {hint}", c.lang.t("↑↓ see all", "↑↓ lihat semua"));
+        hint = format!("{}, {hint}", c.lang.t("↑↓ see all", "↑↓ gulir"));
     }
     if usize::from(after) + 1 + width(&hint) <= end.into() {
         c.put_right(end, y, &hint, muted);
