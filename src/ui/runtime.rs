@@ -1,0 +1,435 @@
+//! Connects the app to the machine: the terminal, the threads, and what the other modules do.
+
+use std::collections::VecDeque;
+use std::io::{self, IsTerminal};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event as input;
+use serde_json::Value;
+
+use super::app::{App, Effect, Event, draw};
+use super::terminal::{Screen, read_visibly, restore, run_visibly, say, wait_for_enter};
+use super::test_run::STRESS_SECONDS;
+use super::theme::Theme;
+use crate::clean::{CleanEvent, Item, ScanEvent};
+use crate::lang::Lang;
+use crate::{bench, checks, clean, collect, history, util};
+
+/// How long to wait for a key before looking for news from the threads. Keys wake the app at
+/// once in either case.
+const WAIT_BUSY: Duration = Duration::from_millis(50);
+const WAIT_IDLE: Duration = Duration::from_millis(250);
+/// Stopping a test kills its processes and removes its file, which takes well under a second.
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Settings go to a service that answers within a second; more than this means it hangs.
+const APPLY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Same as `sehatop stress`, so both save comparable results.
+const COOLDOWN_SECONDS: u64 = 10;
+
+pub fn run(lang: Lang) -> io::Result<()> {
+    if !io::stdout().is_terminal() {
+        return Err(io::Error::other(lang.t(
+            "the app needs a terminal, use `sehatop report` for plain text",
+            "aplikasi ini butuh terminal, pakai `sehatop report` untuk teks biasa",
+        )));
+    }
+    let theme = Theme::detect();
+    let jobs = Jobs::default();
+    // Dropped after the screen: the terminal is back at once, then the last work is stopped.
+    let _stop = StopOnDrop(jobs.clone());
+    let screen = Screen::open()?;
+    watch_signals(jobs.clone(), screen.lent.clone())?;
+    let (tx, rx) = channel();
+    let app = App::new(lang, theme, Vec::new());
+    Runtime { app, screen, jobs, lang, tx, rx, test: Arc::default() }.run()
+}
+
+/// Work that has to end before the process does.
+#[derive(Clone, Default)]
+struct Jobs(Arc<Mutex<Vec<Job>>>);
+
+struct Job {
+    cancel: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+impl Jobs {
+    fn lock(&self) -> MutexGuard<'_, Vec<Job>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn start(&self, cancel: Arc<AtomicBool>, work: impl FnOnce() + Send + 'static) {
+        let mut jobs = self.lock();
+        jobs.retain(|job| !job.thread.is_finished());
+        jobs.push(Job { cancel, thread: thread::spawn(work) });
+    }
+
+    /// Ask everything to stop and wait for it, but not forever.
+    fn stop(&self) {
+        let jobs = std::mem::take(&mut *self.lock());
+        for job in &jobs {
+            job.cancel.store(true, Relaxed);
+        }
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while jobs.iter().any(|job| !job.thread.is_finished()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+struct StopOnDrop(Jobs);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// `kill`, a closed window or a logout must not leave a load process or a test file behind.
+fn watch_signals(jobs: Jobs, lent: Arc<AtomicBool>) -> io::Result<()> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+    thread::spawn(move || {
+        for signal in signals.forever() {
+            // While a command has the terminal, Ctrl+C stops that command and not the app. In
+            // the app itself Ctrl+C arrives as a key.
+            if signal == SIGINT && lent.load(Relaxed) {
+                continue;
+            }
+            jobs.stop();
+            restore();
+            std::process::exit(128 + signal);
+        }
+    });
+    Ok(())
+}
+
+struct Runtime {
+    app: App,
+    screen: Screen,
+    jobs: Jobs,
+    lang: Lang,
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+    /// Stops the running test.
+    test: Arc<AtomicBool>,
+}
+
+impl Runtime {
+    fn run(mut self) -> io::Result<()> {
+        self.draw()?;
+        self.watch_sensors();
+        self.app.entries = history::load();
+        let mut effects = self.app.start();
+        while !self.perform(effects)? {
+            if self.app.dirty {
+                self.draw()?;
+            }
+            effects = self.keys(if self.app.busy() { WAIT_BUSY } else { WAIT_IDLE })?;
+            while let Ok(event) = self.rx.try_recv() {
+                effects.extend(self.app.on_event(event));
+            }
+        }
+        Ok(())
+    }
+
+    fn draw(&mut self) -> io::Result<()> {
+        let size = self.screen.terminal.size()?;
+        self.app.resize(size.width, size.height);
+        self.app.dirty = false;
+        self.screen.terminal.draw(|frame| draw(&self.app, frame))?;
+        Ok(())
+    }
+
+    /// Wait for a key, then take everything that is already there.
+    fn keys(&mut self, mut wait: Duration) -> io::Result<Vec<Effect>> {
+        let mut effects = Vec::new();
+        while input::poll(wait)? {
+            match input::read()? {
+                input::Event::Key(key) => effects.extend(self.app.on_key(key)),
+                input::Event::Resize(..) => self.app.dirty = true,
+                _ => {}
+            }
+            wait = Duration::ZERO;
+        }
+        Ok(effects)
+    }
+
+    /// `true` when the user quits.
+    fn perform(&mut self, effects: Vec<Effect>) -> io::Result<bool> {
+        let mut queue = VecDeque::from(effects);
+        let mut refresh = false;
+        while let Some(effect) = queue.pop_front() {
+            let event = match effect {
+                Effect::Quit => return Ok(true),
+                Effect::Refresh => {
+                    refresh = true;
+                    None
+                }
+                Effect::Terminal(command) => Some(self.terminal(&command)?),
+                Effect::CleanInTerminal(commands) => Some(self.clean_in_terminal(commands)?),
+                Effect::ReadSmart(device) => Some(self.read_smart(&device)?),
+                Effect::Snapshot => history::snapshot_due(&self.app.entries)
+                    .then(|| saved("snapshot", history::snapshot(&self.app.data))),
+                Effect::Save { kind, data } => Some(saved(kind, data)),
+                effect => {
+                    self.start(effect);
+                    None
+                }
+            };
+            if let Some(event) = event {
+                queue.extend(self.app.on_event(event));
+            }
+        }
+        // Readings often arrive together; the checks only have to be worked out once.
+        if refresh {
+            self.refresh();
+        }
+        Ok(false)
+    }
+
+    fn refresh(&mut self) {
+        let (data, entries, lang) = (&self.app.data, &self.app.entries, self.lang);
+        let checks = checks::evaluate(data, entries, lang);
+        let headline = checks::headline(&checks, lang);
+        let trends = history::trends(entries, data, lang);
+        let change = history::headline(&trends, lang);
+        let notes = history::notes(entries, lang);
+        self.app.set_checks(checks, headline);
+        self.app.set_history(trends, change, notes);
+    }
+
+    /// What runs in the background and answers later.
+    fn start(&mut self, effect: Effect) {
+        match effect {
+            Effect::Read => self.read(),
+            Effect::Scan => self.scan(),
+            Effect::Clean(items) => self.clean(items),
+            Effect::Apply(commands) => {
+                let (tx, lang) = (self.tx.clone(), self.lang);
+                thread::spawn(move || {
+                    let _ = tx.send(Event::Applied(apply(&commands, lang)));
+                });
+            }
+            Effect::StressTest => self.stress_test(),
+            Effect::DiskTest => self.disk_test(),
+            Effect::StopTest => self.test.store(true, Relaxed),
+            _ => {}
+        }
+    }
+
+    /// One reading per second from the start, because the chart shows the last two minutes.
+    fn watch_sensors(&self) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            while tx.send(Event::Sensors(collect::sensors())).is_ok() {
+                thread::sleep(Duration::from_secs(1));
+            }
+        });
+    }
+
+    fn read(&self) {
+        let (tx, readings) = channel();
+        collect::spawn_all(&tx);
+        // Only the collectors hold a sender now, so the loop below ends with the last of them.
+        drop(tx);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            for reading in readings {
+                let _ = tx.send(Event::Reading(reading));
+            }
+            let _ = tx.send(Event::ReadingsDone);
+        });
+    }
+
+    fn scan(&self) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, found) = channel();
+        clean::scan(self.lang, &tx, &cancel);
+        drop(tx);
+        let tx = self.tx.clone();
+        // This job ends with the last search thread, so waiting for it means waiting for them.
+        self.jobs.start(cancel, move || {
+            let mut done = false;
+            for event in found {
+                done |= event == ScanEvent::Done;
+                let _ = tx.send(Event::Scan(event));
+            }
+            if !done {
+                let _ = tx.send(Event::Scan(ScanEvent::Done));
+            }
+        });
+    }
+
+    fn clean(&self, items: Vec<Item>) {
+        let (tx, events) = channel();
+        clean::clean(items, self.lang, &tx);
+        drop(tx);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            for event in events.iter().take_while(|e| *e != CleanEvent::AllDone) {
+                let _ = tx.send(Event::Clean(event));
+            }
+            // Sent exactly once, also when the cleaning ended early.
+            let _ = tx.send(Event::Clean(CleanEvent::AllDone));
+        });
+    }
+
+    fn stress_test(&mut self) {
+        let cancel = self.new_test();
+        let (tx, lang, stop) = (self.tx.clone(), self.lang, cancel.clone());
+        self.jobs.start(cancel, move || {
+            let result = bench::cpu_stress(STRESS_SECONDS, COOLDOWN_SECONDS, &stop, |sample| {
+                let _ = tx.send(Event::StressSample(*sample));
+            });
+            let stopped = result.cancelled || stop.load(Relaxed);
+            let verdict = bench::verdict(&result, lang);
+            let _ = tx.send(Event::StressDone((!stopped).then_some((result, verdict))));
+        });
+    }
+
+    fn disk_test(&mut self) {
+        let cancel = self.new_test();
+        let (tx, lang, stop) = (self.tx.clone(), self.lang, cancel.clone());
+        self.jobs.start(cancel, move || {
+            let result = bench::disk_speed(&stop, lang, |index, speed| {
+                let _ = tx.send(Event::DiskResult(index, speed));
+            });
+            let _ = tx.send(Event::DiskDone((!stop.load(Relaxed)).then_some(result)));
+        });
+    }
+
+    fn new_test(&mut self) -> Arc<AtomicBool> {
+        self.test = Arc::default();
+        self.test.clone()
+    }
+
+    fn terminal(&mut self, command: &str) -> io::Result<Event> {
+        let lang = self.lang;
+        let ok = self.screen.lend(|| {
+            let ok = run_visibly(command, lang);
+            wait_for_enter(lang);
+            ok
+        })?;
+        Ok(Event::TerminalDone(ok))
+    }
+
+    fn clean_in_terminal(&mut self, commands: Vec<(&'static str, String)>) -> io::Result<Event> {
+        let lang = self.lang;
+        let results = self.screen.lend(|| {
+            let results = commands.iter().map(|(key, command)| (*key, run_visibly(command, lang))).collect();
+            wait_for_enter(lang);
+            results
+        })?;
+        Ok(Event::CleanedInTerminal(results))
+    }
+
+    fn read_smart(&mut self, device: &str) -> io::Result<Event> {
+        let lang = self.lang;
+        if !installed("smartctl") {
+            let why = lang.t(
+                "Install smartmontools with your package manager first",
+                "Pasang dulu smartmontools lewat package manager",
+            );
+            return Ok(Event::SmartRead(Err(why.into())));
+        }
+        let smart = self.screen.lend(|| {
+            // The exit code of smartctl is a set of flags and not zero on many healthy disks, so
+            // only the output counts.
+            let output = read_visibly(&["sudo", "smartctl", "-j", "-a", device]);
+            let smart = output.and_then(|json| collect::parse_smart(&json));
+            if smart.is_none() {
+                say(no_smart(lang));
+                wait_for_enter(lang);
+            }
+            smart
+        })?;
+        Ok(Event::SmartRead(smart.ok_or_else(|| no_smart(lang).into())))
+    }
+}
+
+fn no_smart(lang: Lang) -> &'static str {
+    lang.t("The SSD's health log could not be read", "Catatan kondisi SSD tidak bisa dibaca")
+}
+
+fn saved(kind: &str, data: Value) -> Event {
+    Event::Saved(history::append(kind, data).map_err(|e| e.to_string()))
+}
+
+/// Administrator tools often live in folders that are not on a normal user's `$PATH`, but
+/// `sudo` finds them there.
+fn installed(program: &str) -> bool {
+    util::has(program)
+        || ["/usr/sbin", "/usr/local/sbin", "/sbin"].iter().any(|dir| Path::new(dir).join(program).is_file())
+}
+
+/// Run these one after another. The first that fails ends it, with a sentence for the user.
+fn apply(commands: &[Vec<String>], lang: Lang) -> Result<(), String> {
+    for command in commands {
+        let words: Vec<&str> = command.iter().map(String::as_str).collect();
+        let program = words.first().copied().unwrap_or_default();
+        match util::run(&words, APPLY_TIMEOUT).code {
+            0 => {}
+            127 => {
+                return Err(
+                    lang.t(format!("{program} is not installed"), format!("{program} belum terpasang"))
+                );
+            }
+            124 => {
+                return Err(lang.t(format!("{program} did not answer"), format!("{program} tidak merespons")));
+            }
+            _ => {
+                let command = words.join(" ");
+                return Err(
+                    lang.t(format!("This did not work: {command}"), format!("Ini tidak berhasil: {command}"))
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lang::Lang::En;
+
+    fn commands(list: &[&[&str]]) -> Vec<Vec<String>> {
+        list.iter().map(|c| c.iter().map(|w| w.to_string()).collect()).collect()
+    }
+
+    #[test]
+    fn applying_stops_at_the_first_command_that_fails() {
+        assert_eq!(apply(&commands(&[&["true"], &["true"]]), En), Ok(()));
+        assert_eq!(
+            apply(&commands(&[&["true"], &["false", "x"], &["definitely-not-a-command"]]), En),
+            Err("This did not work: false x".into())
+        );
+        assert_eq!(
+            apply(&commands(&[&["definitely-not-a-command"]]), En),
+            Err("definitely-not-a-command is not installed".into())
+        );
+    }
+
+    #[test]
+    fn stopping_waits_until_the_work_has_cleaned_up() {
+        let jobs = Jobs::default();
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (stop, flag) = (cancel.clone(), cleaned.clone());
+        jobs.start(cancel, move || {
+            while !stop.load(Relaxed) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            thread::sleep(Duration::from_millis(50));
+            flag.store(true, Relaxed);
+        });
+        drop(StopOnDrop(jobs));
+        assert!(cleaned.load(Relaxed));
+    }
+}
