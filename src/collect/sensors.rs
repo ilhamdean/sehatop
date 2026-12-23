@@ -16,6 +16,7 @@ const GPU_DRIVERS: [&str; 5] = ["amdgpu", "nouveau", "radeon", "i915", "xe"];
 
 /// Where the readings live. Searched once, because `sensors()` runs every second.
 struct Paths {
+    /// The `tempN_input` of the whole CPU; its limits lie beside it.
     temp: Option<PathBuf>,
     fan: Option<PathBuf>,
     freqs: Vec<PathBuf>,
@@ -28,19 +29,23 @@ fn find_paths(sys: &Path) -> Paths {
         .into_iter()
         .map(|dir| (text(dir.join("name")).unwrap_or_default(), dir))
         .collect();
-    let first_of = |names: &[&str]| {
-        names.iter().find_map(|n| hwmons.iter().find(|(name, _)| name == n)).map(|(_, d)| d.clone())
-    };
-    let any_fan = || {
-        hwmons
-            .iter()
-            .find(|(name, d)| !GPU_DRIVERS.contains(&name.as_str()) && d.join("fan1_input").exists())
-            .map(|(_, d)| d.clone())
-    };
+    let temp_driver = CPU_DRIVERS.iter().find_map(|n| hwmons.iter().find(|(name, _)| name == n));
+    // `temp1` is the whole package. Intel chips from before 2011 only have one sensor per core,
+    // and those start at `temp2`.
+    let temp = temp_driver.and_then(|(_, dir)| {
+        ["temp1_input", "temp2_input"].iter().map(|file| dir.join(file)).find(|p| p.exists())
+    });
+    // A driver known to run the CPU fan comes first, then any that is not the graphics card's.
+    let rank = |name: &str| FAN_DRIVERS.iter().position(|n| *n == name).unwrap_or(FAN_DRIVERS.len());
+    let fan = hwmons
+        .iter()
+        .filter(|(name, dir)| !GPU_DRIVERS.contains(&name.as_str()) && dir.join("fan1_input").exists())
+        .min_by_key(|(name, _)| rank(name))
+        .map(|(_, dir)| dir.clone());
     let cpus = cpu_dirs(sys);
     Paths {
-        temp: first_of(&CPU_DRIVERS),
-        fan: first_of(&FAN_DRIVERS).or_else(any_fan),
+        temp,
+        fan,
         freqs: cpus.iter().map(|c| c.join("cpufreq/scaling_cur_freq")).collect(),
         rapl: sys.join("class/powercap/intel-rapl:0"),
         cpu0: sys.join("devices/system/cpu/cpu0"),
@@ -63,7 +68,7 @@ fn read_sensors(paths: &Paths) -> Sensors {
     let fan = |file: &str| paths.fan.as_ref().and_then(|d| read_num(d.join(file)));
     Sensors {
         at: Instant::now(),
-        temp_c: paths.temp.as_ref().and_then(|d| read_num(d.join("temp1_input"))).map(|t| t / 1000.0),
+        temp_c: paths.temp.as_ref().and_then(read_num).map(|t| t / 1000.0),
         mhz: (!freqs.is_empty()).then(|| freqs.iter().sum::<f64>() / freqs.len() as f64 / 1000.0),
         fan_cpu: fan("fan1_input"),
         fan_gpu: fan("fan2_input"),
@@ -101,9 +106,10 @@ pub(super) fn cpu() -> Cpu {
 
 fn cpu_from(paths: &Paths) -> Cpu {
     let s = read_sensors(paths);
-    let limit = |file: &str| {
-        let value = read_num(paths.temp.as_ref()?.join(file))?;
-        (value > 0.0).then_some(value / 1000.0)
+    let limit = |kind: &str| {
+        let input = paths.temp.as_ref()?;
+        let file = input.file_name()?.to_str()?.replace("input", kind);
+        read_num(input.with_file_name(file)).filter(|t| *t > 0.0).map(|t| t / 1000.0)
     };
     // The highest of all cores: on hybrid chips the first one need not be the fastest.
     let max_khz =
@@ -111,7 +117,7 @@ fn cpu_from(paths: &Paths) -> Cpu {
     Cpu {
         temp_c: s.temp_c,
         temp_idle_c: None,
-        temp_max_c: limit("temp1_max").or_else(|| limit("temp1_crit")),
+        temp_max_c: limit("max").or_else(|| limit("crit")),
         mhz: s.mhz,
         max_mhz: (max_khz > 0.0).then_some(max_khz / 1000.0),
         fan_cpu: s.fan_cpu,
@@ -122,12 +128,11 @@ fn cpu_from(paths: &Paths) -> Cpu {
     }
 }
 
-/// Median CPU temperature over a couple of seconds.
+/// Median CPU temperature over two seconds. The pause comes before each reading, because the
+/// chip is still warm from the collectors when this starts.
 pub(super) fn idle_temp() -> Option<f64> {
-    let samples = (0..5).filter_map(|i| {
-        if i > 0 {
-            std::thread::sleep(Duration::from_millis(400));
-        }
+    let samples = (0..5).filter_map(|_| {
+        std::thread::sleep(Duration::from_millis(400));
         sensors().temp_c
     });
     median(samples.collect())
@@ -174,6 +179,27 @@ mod tests {
         ]);
         assert_eq!((s.temp_c, s.mhz, s.fan_cpu, s.energy_uj), (None, None, None, None));
         assert_eq!((cpu.temp_max_c, cpu.max_mhz, cpu.governor), (None, None, None));
+    }
+
+    #[test]
+    fn old_intel_chips_have_a_sensor_per_core_only() {
+        let (s, cpu) = sensors_in(&[
+            ("class/hwmon/hwmon0/name", "coretemp"),
+            ("class/hwmon/hwmon0/temp2_input", "47000"),
+            ("class/hwmon/hwmon0/temp2_crit", "105000"),
+            ("class/hwmon/hwmon0/temp3_input", "49000"),
+        ]);
+        assert_eq!((s.temp_c, cpu.temp_max_c), (Some(47.0), Some(105.0)));
+    }
+
+    #[test]
+    fn a_known_driver_without_fans_does_not_hide_another_one() {
+        let (s, _) = sensors_in(&[
+            ("class/hwmon/hwmon0/name", "some_ec"),
+            ("class/hwmon/hwmon0/fan1_input", "2500"),
+            ("class/hwmon/hwmon1/name", "asus"),
+        ]);
+        assert_eq!(s.fan_cpu, Some(2500.0));
     }
 
     #[test]

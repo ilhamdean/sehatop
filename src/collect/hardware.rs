@@ -135,8 +135,9 @@ fn parse_asusd(ron: &str) -> Option<Asusd> {
         ron.lines().find_map(|line| {
             let line = line.strip_prefix("    ").filter(|l| !l.starts_with(char::is_whitespace))?;
             let value = line.strip_prefix(key)?.strip_prefix(':')?;
-            let value = value.trim().strip_suffix(',')?.trim_matches('"');
-            (!value.is_empty()).then(|| value.to_string())
+            let value = value.trim().trim_end_matches(',').trim_matches('"');
+            let is_word = !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            is_word.then(|| value.to_string())
         })
     };
     let asusd = Asusd {
@@ -162,24 +163,35 @@ pub(super) fn battery() -> Battery {
     battery_from(Path::new("/sys"))
 }
 
+/// Some laptops have two batteries. The most worn one is reported, because that is the one that
+/// may need replacing.
 fn battery_from(sys: &Path) -> Battery {
-    // Scope "Device" is the battery of a mouse or headset.
-    let found = entries(&sys.join("class/power_supply")).into_iter().find(|d| {
-        text(d.join("type")).as_deref() == Some("Battery")
-            && text(d.join("scope")).as_deref() != Some("Device")
-            && text(d.join("present")).as_deref() != Some("0")
-    });
-    let Some(dir) = found else { return Battery::default() };
+    let health = |b: &Battery| b.health_pct.unwrap_or(f64::INFINITY);
+    entries(&sys.join("class/power_supply"))
+        .iter()
+        .filter(|dir| is_laptop_battery(dir))
+        .map(|dir| read_battery(dir))
+        .min_by(|a, b| health(a).total_cmp(&health(b)))
+        .unwrap_or_default()
+}
+
+/// Scope "Device" is the battery of a mouse or headset; `present` is 0 for an empty battery bay.
+fn is_laptop_battery(dir: &Path) -> bool {
+    let is = |file: &str, value: &str| text(dir.join(file)).as_deref() == Some(value);
+    is("type", "Battery") && !is("scope", "Device") && !is("present", "0")
+}
+
+fn read_battery(dir: &Path) -> Battery {
     let num = |file: &str| read_num(dir.join(file));
     Battery {
         present: true,
         model: text(dir.join("model_name")),
-        health_pct: health(&dir, "charge").or_else(|| health(&dir, "energy")),
+        health_pct: health(dir, "charge").or_else(|| health(dir, "energy")),
         capacity_pct: num("capacity"),
         status: text(dir.join("status")),
         // Firmware that does not count cycles reports 0.
         cycles: num("cycle_count").filter(|c| *c > 0.0),
-        power_w: battery_watts(&dir),
+        power_w: battery_watts(dir),
         charge_limit: num("charge_control_end_threshold"),
     }
 }
@@ -241,9 +253,14 @@ fn parse_smi_gpu(csv: &str, gpu: &mut Gpu) {
     gpu.power_w = fields.next().and_then(|f| f.parse().ok());
 }
 
-/// Program names without their folders, which may hold the user's name.
+/// Program names without their folders, which may hold the user's name. Some programs put their
+/// arguments in the name, and nvidia-smi writes "[Not Found]" for one inside a container.
 fn parse_smi_apps(csv: &str) -> Vec<String> {
-    csv.lines().filter_map(|l| Path::new(l.trim()).file_name()?.to_str()).map(str::to_string).collect()
+    let names = csv.lines().map(str::trim).filter(|l| !l.starts_with('['));
+    names
+        .filter_map(|l| Path::new(l.split(" --").next()?).file_name()?.to_str())
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]
@@ -275,6 +292,24 @@ mod tests {
         assert!(b.present);
         assert_eq!((b.health_pct, b.cycles, b.power_w), (Some(50.0), None, Some(12.0)));
         assert_eq!(on_ac_from(dir.path()), Some(true));
+    }
+
+    #[test]
+    fn the_most_worn_of_two_batteries_is_reported() {
+        let dir = tree(&[
+            ("class/power_supply/BAT0/type", "Battery"),
+            ("class/power_supply/BAT0/energy_full", "22000000"),
+            ("class/power_supply/BAT0/energy_full_design", "24000000"),
+            ("class/power_supply/BAT1/type", "Battery"),
+            ("class/power_supply/BAT1/model_name", "worn"),
+            ("class/power_supply/BAT1/energy_full", "12000000"),
+            ("class/power_supply/BAT1/energy_full_design", "24000000"),
+            ("class/power_supply/BAT2/type", "Battery"),
+            ("class/power_supply/BAT2/present", "0"),
+            ("class/power_supply/BAT3/type", "Battery"),
+        ]);
+        let b = battery_from(dir.path());
+        assert_eq!((b.model.as_deref(), b.health_pct), (Some("worn"), Some(50.0)));
     }
 
     #[test]
@@ -320,7 +355,8 @@ mod tests {
         parse_smi_gpu("NVIDIA GeForce RTX 3050 Laptop GPU, 53, [N/A]\n", &mut gpu);
         assert_eq!(gpu.name.as_deref(), Some("NVIDIA GeForce RTX 3050 Laptop GPU"));
         assert_eq!((gpu.temp_c, gpu.power_w), (Some(53.0), None));
-        assert_eq!(parse_smi_apps("/opt/tool/bin/trainer\n\n"), ["trainer"]);
+        let apps = "/opt/tool/bin/trainer\n\n[Not Found]\n/opt/web/browser --type=gpu --data=/srv/x/dir\n";
+        assert_eq!(parse_smi_apps(apps), ["trainer", "browser"]);
     }
 
     #[test]

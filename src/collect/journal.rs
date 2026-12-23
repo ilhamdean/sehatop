@@ -7,21 +7,27 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeDelta};
+use regex_lite::Regex;
 
 use super::entries;
 use crate::model::Logs;
 use crate::util::{Output, run};
 
 const DAYS: u32 = 7;
-const TIMEOUT: Duration = Duration::from_secs(30);
+/// A week of kernel messages takes 1 to 4 seconds from an SSD, but far longer from a hard disk.
+const TIMEOUT: Duration = Duration::from_secs(60);
 /// One crash prints many lines within seconds; a driver retries for a few minutes at most.
 const SAME_CRASH_S: i64 = 5 * 60;
 
 /// Every kernel message that `parse_kernel` counts.
 const KERNEL_PATTERN: &str = "Out of memory: Killed process|segfault at|\
-    nvme\\S* .*(timeout|i/o error|reset controller)|EXT4-fs error|\\bI/O error\\b|\
+    nvme\\S* .*(timeout|i/o error|reset controller|controller is down)|EXT4-fs error|\\bI/O error\\b|\
     chip reset failed|Microcode SW error detected|firmware crashed";
+/// The mt76, iwlwifi and ath10k/ath11k drivers, in this order.
 const WIFI_CRASHES: [&str; 3] = ["chip reset failed", "Microcode SW error detected", "firmware crashed"];
+/// systemd-oomd says "Killed <unit> due to memory pressure ..." or, in newer versions,
+/// "Marked <unit> for killing due to memory pressure ...".
+const OOMD_PATTERN: &str = "^(Killed|Marked) .* due to memory";
 
 pub(super) fn logs() -> Logs {
     let since = format!("{DAYS} days ago");
@@ -36,15 +42,18 @@ pub(super) fn logs() -> Logs {
                 journal(&all)
             })
         };
-        let probe = ask(&["_TRANSPORT=kernel", "-n", "1", "-o", "cat"], false);
+        // With a pattern that matches anything, so it also fails where journalctl was built
+        // without `-g`; every count below would silently be 0 there.
+        let probe = ask(&["_TRANSPORT=kernel", "-n", "1", "-o", "cat", "-g", "."], false);
         let kernel = ask(
             &["_TRANSPORT=kernel", "-o", "short-iso", "--case-sensitive=false", "-g", KERNEL_PATTERN],
             true,
         );
-        let oomd = ask(&["-u", "systemd-oomd", "-o", "cat", "-g", "Killed .* due to"], true);
+        let oomd = ask(&["-u", "systemd-oomd", "-o", "cat", "-g", OOMD_PATTERN], true);
         // Not filtered: it matters whether the watchdog wrote anything at all.
         let watchdog = ask(&["-t", "mt7921-watchdog", "-o", "short-iso"], true);
-        let efi = ask(&["_TRANSPORT=kernel", "-b", "0", "-o", "cat", "-g", "not properly unmounted"], false);
+        let dirty =
+            ask(&["_TRANSPORT=kernel", "-b", "0", "-o", "cat", "-g", "not properly unmounted"], false);
         let boots = scope.spawn(boot_history);
         let system_units = scope.spawn(|| failed_units(&[]));
         let user_units = scope.spawn(|| failed_units(&["--user"]));
@@ -60,6 +69,8 @@ pub(super) fn logs() -> Logs {
         let (journal_since, unclean) = boots.join().unwrap_or_default();
         let mut failed = system_units.join().unwrap_or_default();
         failed.extend(user_units.join().unwrap_or_default());
+        let wifi_crashes = wifi_crashes(&text(watchdog), &counts.wifi_times);
+        let efi_device = efi_device.join().unwrap_or_default();
         Logs {
             days: DAYS,
             journal_since: journal_since.filter(|_| readable),
@@ -68,13 +79,14 @@ pub(super) fn logs() -> Logs {
             nvme_errors: counts.nvme_errors,
             fs_errors: counts.fs_errors,
             segfault_by_proc: counts.segfault_by_proc,
-            has_wifi: has_wifi(Path::new("/sys")),
-            wifi_crashes: wifi_crashes(&text(watchdog), &counts.wifi_times),
+            // An adapter that crashed badly enough disappears from the system until a cold start.
+            has_wifi: has_wifi(Path::new("/sys")) || !wifi_crashes.is_empty(),
+            wifi_crashes,
             // A user's own journal never says "Journal stopped", so every boot would look unclean.
             unclean_shutdowns: if readable { unclean } else { Vec::new() },
             failed_units: failed,
-            efi_dirty: text(efi).contains("not properly unmounted"),
-            efi_device: efi_device.join().unwrap_or_default(),
+            efi_dirty: is_dirty(&text(dirty), efi_device.as_deref()),
+            efi_device,
         }
     })
 }
@@ -99,13 +111,16 @@ struct KernelCounts {
     wifi_times: Vec<DateTime<FixedOffset>>,
 }
 
-static NVME_ERROR: LazyLock<Option<regex_lite::Regex>> =
-    LazyLock::new(|| regex_lite::Regex::new(r"(?i)nvme\S* .*(timeout|i/o error|reset controller)").ok());
+static NVME_ERROR: LazyLock<Regex> = LazyLock::new(|| {
+    let pattern = r"(?i)nvme\S* .*(timeout|i/o error|reset controller|controller is down)";
+    Regex::new(pattern).expect("a fixed pattern")
+});
+static FS_ERROR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)EXT4-fs error|\bI/O error\b").expect("a fixed pattern"));
 
 fn parse_kernel(log: &str) -> KernelCounts {
     let mut counts = KernelCounts::default();
     for line in log.lines() {
-        let low = line.to_lowercase();
         // The capital O leaves out "Memory cgroup out of memory": a container hit its own limit.
         if line.contains("Out of memory: Killed process") {
             counts.oom_kills += 1;
@@ -115,10 +130,11 @@ fn parse_kernel(log: &str) -> KernelCounts {
         {
             *counts.segfault_by_proc.entry(name.to_string()).or_default() += 1;
         }
-        if NVME_ERROR.as_ref().is_some_and(|re| re.is_match(line)) {
+        // Many healthy disks print "Shutdown timeout set to 8 seconds" at every start.
+        if NVME_ERROR.is_match(line) && !line.contains("Shutdown timeout set") {
             counts.nvme_errors += 1;
         }
-        if low.contains("ext4-fs error") || has_word(&low, "i/o error") {
+        if FS_ERROR.is_match(line) {
             counts.fs_errors += 1;
         }
         if WIFI_CRASHES.iter().any(|m| line.contains(m))
@@ -130,24 +146,18 @@ fn parse_kernel(log: &str) -> KernelCounts {
     counts
 }
 
-fn has_word(text: &str, word: &str) -> bool {
-    let is_part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-    text.match_indices(word).any(|(at, _)| {
-        !is_part(text[..at].chars().next_back()) && !is_part(text[at + word.len()..].chars().next())
-    })
-}
-
-/// The program's file name, as in "... in name[...]". Thread names may hold spaces, so the
-/// name before "[pid]: segfault" is only the fallback.
+/// The kernel writes `thread[pid]: segfault ... in file[...]`. The file is the better name,
+/// because threads are named freely, unless it is a library that many programs share.
 fn segfault_name(line: &str) -> Option<&str> {
-    let in_file = line.split(" in ").skip(1).find_map(|rest| {
+    let in_program = line.split(" in ").skip(1).find_map(|rest| {
         let (name, _) = rest.split_once('[')?;
-        (!name.is_empty() && !name.contains(char::is_whitespace)).then_some(name)
+        let is_program = !name.is_empty() && !name.contains(char::is_whitespace) && !name.contains(".so");
+        is_program.then_some(name)
     });
-    in_file.or_else(|| {
+    in_program.or_else(|| {
         let (_, message) = line.split_once("kernel: ")?;
-        let (name, _) = message.split_once("]: segfault")?;
-        name.rsplit_once('[').map(|(name, _)| name)
+        let (thread, _) = message.split_once("]: segfault")?;
+        thread.rsplit_once('[').map(|(name, _)| name).filter(|name| !name.is_empty())
     })
 }
 
@@ -157,7 +167,9 @@ fn line_time(line: &str) -> Option<DateTime<FixedOffset>> {
 }
 
 fn count_oomd(log: &str) -> u32 {
-    log.lines().filter(|l| l.contains("Killed ") && l.contains(" due to ")).count() as u32
+    let is_kill =
+        |l: &&str| (l.starts_with("Killed ") || l.starts_with("Marked ")) && l.contains(" due to memory");
+    log.lines().filter(is_kill).count() as u32
 }
 
 /// Crashes per day. The watchdog, where installed, counts them itself; otherwise the kernel
@@ -190,6 +202,7 @@ fn wifi_crashes(watchdog: &str, kernel: &[DateTime<FixedOffset>]) -> BTreeMap<St
 #[derive(Debug, PartialEq)]
 struct Boot {
     index: i32,
+    id: String,
     first: NaiveDateTime,
     last: NaiveDateTime,
 }
@@ -202,13 +215,12 @@ fn parse_boots(table: &str) -> Vec<Boot> {
         .filter_map(|line| {
             let words: Vec<&str> = line.split_whitespace().collect();
             let index = words.first()?.parse().ok()?;
+            let id = words.get(1).filter(|w| w.len() == 32 && w.bytes().all(|b| b.is_ascii_hexdigit()))?;
             let mut times = words.windows(2).filter_map(|w| {
                 NaiveDateTime::parse_from_str(&format!("{} {}", w[0], w[1].get(..8)?), "%Y-%m-%d %H:%M:%S")
                     .ok()
             });
-            let first = times.next()?;
-            let last = times.next()?;
-            Some(Boot { index, first, last })
+            Some(Boot { index, id: id.to_string(), first: times.next()?, last: times.next()? })
         })
         .collect()
 }
@@ -237,8 +249,8 @@ fn boot_history() -> (Option<String>, Vec<String>) {
                     .iter()
                     .map(|boot| {
                         scope.spawn(move || {
-                            let index = boot.index.to_string();
-                            let out = journal(&["-b", &index, "-n", "5", "-o", "cat"]);
+                            // By id: the index of a boot can shift when old logs are removed.
+                            let out = journal(&["-b", &boot.id, "-n", "5", "-o", "cat"]);
                             (out.ok() && ended_uncleanly(&out.stdout)).then(|| boot.last.to_string())
                         })
                     })
@@ -266,6 +278,14 @@ fn parse_units(list: &str) -> Vec<String> {
     list.lines().filter_map(|l| l.split_whitespace().next()).map(str::to_string).collect()
 }
 
+/// Did the kernel find the boot partition dirty? It says the same about a USB stick that was
+/// pulled out, so the device in "FAT-fs (sda1): ..." decides.
+fn is_dirty(log: &str, device: Option<&str>) -> bool {
+    let Some(name) = device.and_then(|d| d.strip_prefix("/dev/")) else { return false };
+    let name = format!("({name})");
+    log.lines().any(|l| l.contains(&name) && l.contains("not properly unmounted"))
+}
+
 /// The boot partition's device, wherever this distribution mounts it.
 fn efi_device() -> Option<String> {
     ["/boot/efi", "/boot"].iter().find_map(|mount| {
@@ -288,6 +308,12 @@ mod tests {
     use super::*;
     use crate::collect::write_tree;
 
+    /// journalctl only passes on what matches the pattern, so the parser never sees the rest.
+    fn asked_for(log: &str) -> bool {
+        let pattern = Regex::new(&format!("(?i){KERNEL_PATTERN}")).unwrap();
+        log.lines().all(|l| pattern.is_match(l))
+    }
+
     fn at(time: &str) -> String {
         format!("2026-12-{time}+08:00 host kernel: mt7921e 0000:2d:00.0: chip reset failed")
     }
@@ -299,23 +325,34 @@ mod tests {
 2026-12-19T10:16:54+08:00 host kernel: Memory cgroup out of memory: Killed process 77 (worker) total-vm:1kB
 2026-12-19T10:16:55+08:00 host kernel: Out of memory: Killed process 123 (cc1plus) total-vm:1kB";
         assert_eq!(parse_kernel(log).oom_kills, 1);
+        assert!(asked_for(log.lines().last().unwrap()));
     }
 
     #[test]
     fn oomd_counts_only_kills() {
         let log = "Started systemd-oomd.service.\n\
                    Considered 3 cgroups for killing, top candidates were:\n\
-                   Killed /user.slice/app.scope due to memory pressure for /user.slice being 60% > 50%\n";
-        assert_eq!(count_oomd(log), 1);
+                   systemd-oomd.service: Main process exited, code=killed, status=9/KILL\n\
+                   Killed /user.slice/app.scope due to memory pressure for /user.slice being 60% > 50%\n\
+                   Marked /user.slice/b.scope for killing due to memory used (9) / total (10) and swap used\n";
+        assert_eq!(count_oomd(log), 2);
+        let pattern = Regex::new(OOMD_PATTERN).unwrap();
+        assert_eq!(log.lines().filter(|l| pattern.is_match(l)).count(), 2);
     }
 
     #[test]
     fn segfaults_are_counted_by_program() {
         let log = "\
 2026-12-07T23:23:33+0800 host kernel: opt 63j1l3q[359760]: segfault at 0 ip 0 sp 0 error 4 in rustc[12065,561ccf6f3000+78000] likely on CPU 11
-2026-12-08T22:51:23+0800 host kernel: antiword[1679618]: segfault at 60ac9c570001 ip 0 sp 0 error 4";
+2026-12-08T22:51:23+0800 host kernel: antiword[1679618]: segfault at 60ac9c570001 ip 0 sp 0 error 4
+2026-12-08T22:51:24+0800 host kernel: cc1plus[42]: segfault at 0 ip 0 sp 0 error 4 in libc.so.6[28000,7f0000000000+188000] likely on CPU 2
+2026-12-08T22:51:25+0800 host kernel: cc1plus[43]: segfault at 0 ip 0 sp 0 error 4 in cc1plus[400000+1000]";
         let names = parse_kernel(log).segfault_by_proc;
-        assert_eq!(names, BTreeMap::from([("rustc".to_string(), 1), ("antiword".to_string(), 1)]));
+        assert_eq!(
+            names,
+            BTreeMap::from([("rustc".into(), 1), ("antiword".into(), 1), ("cc1plus".into(), 2)])
+        );
+        assert!(asked_for(log));
     }
 
     #[test]
@@ -324,10 +361,43 @@ mod tests {
 2026-12-07T10:00:00+0800 host kernel: nvme nvme0: I/O 5 QID 3 timeout, reset controller
 2026-12-07T10:00:01+0800 host kernel: blk_update_request: I/O error, dev sda, sector 1
 2026-12-07T10:00:02+0800 host kernel: EXT4-fs error (device sda2): bad block
-2026-12-07T10:00:03+0800 host kernel: nvme nvme0: pci function 0000:01:00.0";
+2026-12-07T10:00:03+0800 host kernel: nvme nvme0: controller is down; will reset: CSTS=0xffffffff, PCI_STATUS=0x10";
         let k = parse_kernel(log);
-        assert_eq!((k.nvme_errors, k.fs_errors), (1, 2));
+        assert_eq!((k.nvme_errors, k.fs_errors), (2, 2));
+        assert!(asked_for(log));
         assert_eq!(parse_kernel(""), KernelCounts::default());
+    }
+
+    #[test]
+    fn normal_start_messages_are_not_disk_errors() {
+        let log = "\
+2026-12-07T10:00:00+0800 host kernel: nvme nvme0: Shutdown timeout set to 8 seconds
+2026-12-07T10:00:01+0800 host kernel: nvme nvme0: pci function 0000:01:00.0
+2026-12-07T10:00:02+0800 host kernel: nvme nvme0: 8/0/0 default/read/poll queues";
+        assert_eq!(parse_kernel(log), KernelCounts::default());
+    }
+
+    #[test]
+    fn lines_cut_in_odd_places_are_no_trouble() {
+        for line in [
+            " segfault at ",
+            "kernel: ]: segfault at ",
+            " segfault at 0 in [",
+            "chip reset failed",
+            "\u{2014}",
+        ] {
+            assert_eq!(parse_kernel(line), KernelCounts::default(), "{line}");
+        }
+    }
+
+    #[test]
+    fn only_the_boot_partition_makes_it_dirty() {
+        let log = "FAT-fs (nvme0n1p1): Volume was not properly unmounted. Some data may be corrupt.\n";
+        assert!(is_dirty(log, Some("/dev/nvme0n1p1")));
+        assert!(!is_dirty(log, Some("/dev/nvme0n1p11")));
+        assert!(!is_dirty("exFAT-fs (sdb1): Volume was not properly unmounted.", Some("/dev/nvme0n1p1")));
+        assert!(!is_dirty(log, None));
+        assert!(!is_dirty("", Some("/dev/nvme0n1p1")));
     }
 
     #[test]
@@ -337,6 +407,7 @@ mod tests {
         let times = parse_kernel(&log.join("\n")).wifi_times;
         let per_day = wifi_crashes("", &times);
         assert_eq!(per_day, BTreeMap::from([("2026-12-08".into(), 2), ("2026-12-09".into(), 1)]));
+        assert!(asked_for(&log.join("\n")));
     }
 
     #[test]
@@ -361,9 +432,14 @@ IDX BOOT ID                          FIRST ENTRY                 LAST ENTRY
         let boots = parse_boots(table);
         assert_eq!(boots.iter().map(|b| b.index).collect::<Vec<_>>(), [-2, -1, 0]);
         assert_eq!(boots[1].last.to_string(), "2026-12-09 09:12:49");
+        assert_eq!(boots[1].id, "596bd0852e5049fba514c1aff597387b");
         let since = NaiveDateTime::parse_from_str("2026-12-05 00:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
         assert_eq!(recent_boots(&boots, since).iter().map(|b| b.index).collect::<Vec<_>>(), [-1]);
-        assert!(parse_boots("").is_empty());
+        for odd in
+            ["", "-1", "-1 id Tue 2026-12-01 16:08:52 +08 Wed 2026-12-02 09:12:49 +08", "No journal files"]
+        {
+            assert!(parse_boots(odd).is_empty(), "{odd}");
+        }
     }
 
     #[test]
