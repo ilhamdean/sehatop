@@ -23,7 +23,7 @@ pub fn cpu_stress(
     let start = collect::sensors();
     let mut samples = Vec::new();
     let mut before = start;
-    let mut load = Load::start();
+    let mut load = Load::start(seconds);
     let begin = Instant::now();
     for second in 1..=seconds {
         if !wait_until(begin + Duration::from_secs(second), cancel) {
@@ -63,8 +63,8 @@ enum Load {
 }
 
 impl Load {
-    fn start() -> Load {
-        openssl().map_or_else(|| Load::Own(Spinners::start(threads())), Load::Openssl)
+    fn start(seconds: u64) -> Load {
+        openssl(seconds).map_or_else(|| Load::Own(Spinners::start(threads())), Load::Openssl)
     }
 
     /// An openssl that doesn't know this test ends at once. Our own threads take over then, or the
@@ -83,10 +83,15 @@ fn threads() -> usize {
 }
 
 /// Encryption is a steady, realistic heater, and the older tool used it too, so old and new
-/// results can be compared. It is stopped long before its hour is over.
-fn openssl() -> Option<Group> {
+/// results can be compared.
+///
+/// openssl spends `-seconds` on each of six block sizes. A little more than the test takes keeps it
+/// on the first size throughout, as before, and we stop it there. If sehatop itself is killed and
+/// can't do that, openssl still ends by itself after six rounds instead of running for hours.
+fn openssl(seconds: u64) -> Option<Group> {
+    let round = seconds.saturating_add(5).to_string();
     let child = Command::new("openssl")
-        .args(["speed", "-multi", &threads().to_string(), "-seconds", "3600", "-evp", "aes-256-gcm"])
+        .args(["speed", "-multi", &threads().to_string(), "-seconds", &round, "-evp", "aes-256-gcm"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
