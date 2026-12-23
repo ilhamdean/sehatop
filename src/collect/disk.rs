@@ -1,5 +1,6 @@
 //! The root filesystem, the disk behind it and its trim timer.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,9 +9,12 @@ use crate::model::{Disk, Space, Trim};
 use crate::util::{read_num, run};
 
 pub(super) fn disk() -> Disk {
-    let block = root_device(&text("/proc/self/mounts").unwrap_or_default())
-        .and_then(|device| whole_disk(Path::new("/sys"), &device));
-    Disk { root: root_space(), trim: trim(), ..disk_from(Path::new("/sys"), block) }
+    let sys = Path::new("/sys");
+    Disk { root: root_space(), trim: trim(), ..disk_from(sys, root_disk(sys)) }
+}
+
+fn root_disk(sys: &Path) -> Option<String> {
+    whole_disk(sys, &root_device(&text("/proc/self/mounts")?)?)
 }
 
 fn root_space() -> Option<Space> {
@@ -50,28 +54,73 @@ fn root_device(mounts: &str) -> Option<String> {
 /// The disk under a partition or an encrypted or logical volume. `None` if there are several
 /// (RAID, a volume over two disks) or the device is unknown (such as "/dev/root").
 fn whole_disk(sys: &Path, name: &str) -> Option<String> {
-    // A limit, so that a broken tree cannot loop forever.
-    disk_below(sys, name, 8)
+    let mut disks = disks_below(sys, name)?.into_iter();
+    disks.next().filter(|_| disks.next().is_none())
 }
 
-fn disk_below(sys: &Path, name: &str, steps: u8) -> Option<String> {
-    let steps = steps.checked_sub(1)?;
-    let dir = sys.join("class/block").join(name);
-    // A link into the device tree, where a partition sits inside its disk.
-    let real = std::fs::canonicalize(&dir).ok()?;
-    let parent = real.parent()?;
-    if dir.join("partition").exists() {
-        return disk_below(sys, parent.file_name()?.to_str()?, steps);
+/// Every disk that a device is made of. `None` if that can't be followed.
+fn disks_below(sys: &Path, name: &str) -> Option<BTreeSet<String>> {
+    fn follow(sys: &Path, name: &str, steps: u8) -> Option<BTreeSet<String>> {
+        let steps = steps.checked_sub(1)?;
+        let dir = sys.join("class/block").join(name);
+        // A link into the device tree, where a partition sits inside its disk.
+        let real = std::fs::canonicalize(&dir).ok()?;
+        let parent = real.parent()?;
+        if dir.join("partition").exists() {
+            return follow(sys, parent.file_name()?.to_str()?, steps);
+        }
+        let slaves = entries(&dir.join("slaves"));
+        if slaves.is_empty() {
+            // A virtual device on top of nothing: a loop or RAM disk, as on a live system.
+            return (!parent.ends_with("virtual/block")).then(|| BTreeSet::from([name.to_string()]));
+        }
+        // A thin volume has two parts below it, normally on the same disk.
+        let mut disks = BTreeSet::new();
+        for slave in &slaves {
+            disks.extend(follow(sys, slave.file_name()?.to_str()?, steps)?);
+        }
+        Some(disks)
     }
-    let slaves = entries(&dir.join("slaves"));
-    if slaves.is_empty() {
-        // A virtual device on top of nothing: a loop or RAM disk, as on a live system.
-        return (!parent.ends_with("virtual/block")).then(|| name.to_string());
-    }
-    // A thin volume has two parts below it, normally on the same disk.
-    let mut disks = slaves.iter().map(|s| disk_below(sys, s.file_name()?.to_str()?, steps));
-    let first = disks.next()??;
-    disks.all(|disk| disk.as_ref() == Some(&first)).then_some(first)
+    // A limit, so that a broken tree cannot loop forever.
+    follow(sys, name, 8)
+}
+
+/// Kernel names under which errors of the laptop's own disk appear in the log: the disk behind
+/// `/`, its partitions and the volumes on it. Every built-in disk if that one is unknown.
+pub(super) fn own_devices() -> BTreeSet<String> {
+    let sys = Path::new("/sys");
+    own_devices_in(sys, root_disk(sys).as_deref())
+}
+
+fn own_devices_in(sys: &Path, root: Option<&str>) -> BTreeSet<String> {
+    let is_own = |name: &String| {
+        disks_below(sys, name).is_some_and(|disks| {
+            root.is_none_or(|root| disks.contains(root)) && disks.iter().all(|disk| is_built_in(sys, disk))
+        })
+    };
+    let devices = entries(&sys.join("class/block"));
+    let mut own: BTreeSet<String> =
+        devices.iter().filter_map(|d| Some(d.file_name()?.to_str()?.to_string())).filter(is_own).collect();
+    let controllers: Vec<String> =
+        own.iter().filter_map(|n| nvme_controller(n)).map(str::to_string).collect();
+    own.extend(controllers);
+    own
+}
+
+/// Not a USB disk, SD card or CD drive. USB hard disks call themselves not removable, and so do
+/// SD cards.
+fn is_built_in(sys: &Path, disk: &str) -> bool {
+    let dir = sys.join("class/block").join(disk);
+    let on_usb = std::fs::canonicalize(&dir)
+        .is_ok_and(|real| real.iter().any(|part| part.to_str().is_some_and(|p| p.starts_with("usb"))));
+    let is_sd_card = text(dir.join("device/type")).is_some_and(|kind| kind.starts_with("SD"));
+    text(dir.join("removable")).as_deref() == Some("0") && !on_usb && !is_sd_card
+}
+
+/// "nvme0" from "nvme0n1p3", from the path name "nvme0c0n1" and from "nvme0" itself.
+pub(super) fn nvme_controller(name: &str) -> Option<&str> {
+    let digits = name.strip_prefix("nvme")?.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 { None } else { name.get(.."nvme".len() + digits) }
 }
 
 fn disk_from(sys: &Path, block: Option<String>) -> Disk {
@@ -188,6 +237,17 @@ mod tests {
                 ("devices/virtual/block/md0/slaves/sda", ""),
                 ("devices/virtual/block/md0/md0p1/partition", "1"),
                 ("devices/virtual/block/loop0/size", "1"),
+                ("devices/virtual/block/loop0/removable", "0"),
+                ("devices/pci/nvme0n1/removable", "0"),
+                ("devices/pci/sda/removable", "0"),
+                ("devices/pci/sr0/removable", "1"),
+                ("devices/pci/usb2/2-1/sdb/removable", "0"),
+                ("devices/pci/usb2/2-1/sdb/sdb1/partition", "1"),
+                ("devices/virtual/block/dm-6/slaves/sdb1", ""),
+                ("devices/pci/mmcblk0/removable", "0"),
+                ("devices/pci/mmcblk0/device/type", "SD"),
+                ("devices/pci/mmcblk1/removable", "0"),
+                ("devices/pci/mmcblk1/device/type", "MMC"),
             ],
         );
         std::fs::create_dir_all(root.join("class/block")).unwrap();
@@ -205,6 +265,12 @@ mod tests {
             "virtual/block/md0",
             "virtual/block/md0/md0p1",
             "virtual/block/loop0",
+            "pci/sr0",
+            "pci/usb2/2-1/sdb",
+            "pci/usb2/2-1/sdb/sdb1",
+            "virtual/block/dm-6",
+            "pci/mmcblk0",
+            "pci/mmcblk1",
         ] {
             let target = root.join("devices").join(path);
             symlink(&target, root.join("class/block").join(target.file_name().unwrap())).unwrap();
@@ -232,6 +298,39 @@ mod tests {
         // Two disks, nothing below, a loop, a live system, and names that sysfs does not know.
         for name in ["dm-2", "dm-3", "dm-5", "loop0", "root", "missing"] {
             assert_eq!(whole_disk(dir.path(), name), None, "{name}");
+        }
+    }
+
+    fn own(root: Option<&str>) -> Vec<String> {
+        own_devices_in(block_tree().path(), root).into_iter().collect()
+    }
+
+    #[test]
+    fn own_devices_are_those_on_the_root_disk() {
+        let names = ["dm-0", "dm-1", "dm-2", "dm-4", "nvme0", "nvme0n1", "nvme0n1p3", "nvme0n1p4"];
+        assert_eq!(own(Some("nvme0n1")), names);
+        assert_eq!(own(Some("mmcblk1")), ["mmcblk1"]);
+    }
+
+    #[test]
+    fn with_an_unknown_root_disk_every_built_in_disk_is_own() {
+        let names = own(None);
+        for built_in in ["nvme0", "nvme0n1p3", "dm-1", "sda", "md0p1", "mmcblk1"] {
+            assert!(names.iter().any(|n| n == built_in), "{built_in}");
+        }
+        for other in ["sdb", "sdb1", "dm-6", "mmcblk0", "sr0", "loop0"] {
+            assert!(!names.iter().any(|n| n == other), "{other}");
+        }
+    }
+
+    #[test]
+    fn nvme_controller_names() {
+        for name in ["nvme0", "nvme0n1", "nvme0n1p3", "nvme0c0n1"] {
+            assert_eq!(nvme_controller(name), Some("nvme0"), "{name}");
+        }
+        assert_eq!(nvme_controller("nvme12n1"), Some("nvme12"));
+        for name in ["nvme", "nvme-pci", "sda", ""] {
+            assert_eq!(nvme_controller(name), None, "{name}");
         }
     }
 

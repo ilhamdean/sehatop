@@ -1,7 +1,7 @@
 //! What the system journal says about the last week. Each question is its own `journalctl`
 //! run, filtered by journalctl itself, because reading whole logs takes seconds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -9,6 +9,7 @@ use std::time::Duration;
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeDelta};
 use regex_lite::Regex;
 
+use super::disk::{nvme_controller, own_devices};
 use super::entries;
 use crate::model::Logs;
 use crate::util::{Output, run};
@@ -19,12 +20,22 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// One crash prints many lines within seconds; a driver retries for a few minutes at most.
 const SAME_CRASH_S: i64 = 5 * 60;
 
-/// Every kernel message that `parse_kernel` counts.
-const KERNEL_PATTERN: &str = "Out of memory: Killed process|segfault at|\
-    nvme\\S* .*(timeout|i/o error|reset controller|controller is down)|EXT4-fs error|\\bI/O error\\b|\
-    chip reset failed|Microcode SW error detected|firmware crashed";
+const NVME_ERRORS: &str = r"nvme\S* .*(timeout|i/o error|reset controller|controller is down)";
+/// ext4, any disk ("critical medium error" is a bad sector), btrfs and XFS.
+const FS_ERRORS: &str = r"EXT4-fs error|\b(I/O|critical medium) error\b|BTRFS:? (error|critical)|XFS \(\S+\): .*(corruption|CRC error|internal error)";
+/// Lines that match the patterns above on a healthy disk: what many NVMe disks print at every
+/// start, btrfs messages below the level of an error, and its counters when nothing was counted.
+const HARMLESS: [&str; 4] =
+    ["Shutdown timeout set", "BTRFS warning", "BTRFS info", "errs: wr 0, rd 0, flush 0, corrupt 0, gen 0"];
 /// The mt76, iwlwifi and ath10k/ath11k drivers, in this order.
 const WIFI_CRASHES: [&str; 3] = ["chip reset failed", "Microcode SW error detected", "firmware crashed"];
+
+/// Every kernel message that `parse_kernel` counts, for `journalctl -g`.
+fn kernel_pattern() -> String {
+    let wifi = WIFI_CRASHES.join("|");
+    format!("Out of memory: Killed process|segfault at|{NVME_ERRORS}|{FS_ERRORS}|{wifi}")
+}
+
 /// systemd-oomd says "Killed <unit> due to memory pressure ..." or, in newer versions,
 /// "Marked <unit> for killing due to memory pressure ...".
 const OOMD_PATTERN: &str = "^(Killed|Marked) .* due to memory";
@@ -32,28 +43,24 @@ const OOMD_PATTERN: &str = "^(Killed|Marked) .* due to memory";
 pub(super) fn logs() -> Logs {
     let since = format!("{DAYS} days ago");
     let since = since.as_str();
+    let pattern = kernel_pattern();
     std::thread::scope(|scope| {
-        let ask = |args: &'static [&'static str], recent: bool| {
-            scope.spawn(move || {
-                let mut all = args.to_vec();
-                if recent {
-                    all.extend(["--since", since]);
-                }
-                journal(&all)
-            })
+        let ask = |mut args: Vec<_>, recent: bool| {
+            if recent {
+                args.extend(["--since", since]);
+            }
+            scope.spawn(move || journal(&args))
         };
         // With a pattern that matches anything, so it also fails where journalctl was built
         // without `-g`; every count below would silently be 0 there.
-        let probe = ask(&["_TRANSPORT=kernel", "-n", "1", "-o", "cat", "-g", "."], false);
-        let kernel = ask(
-            &["_TRANSPORT=kernel", "-o", "short-iso", "--case-sensitive=false", "-g", KERNEL_PATTERN],
-            true,
-        );
-        let oomd = ask(&["-u", "systemd-oomd", "-o", "cat", "-g", OOMD_PATTERN], true);
+        let probe = ask(vec!["_TRANSPORT=kernel", "-n", "1", "-o", "cat", "-g", "."], false);
+        let kernel =
+            ask(vec!["_TRANSPORT=kernel", "-o", "short-iso", "--case-sensitive=false", "-g", &pattern], true);
+        let oomd = ask(vec!["-u", "systemd-oomd", "-o", "cat", "-g", OOMD_PATTERN], true);
         // Not filtered: it matters whether the watchdog wrote anything at all.
-        let watchdog = ask(&["-t", "mt7921-watchdog", "-o", "short-iso"], true);
+        let watchdog = ask(vec!["-t", "mt7921-watchdog", "-o", "short-iso"], true);
         let dirty =
-            ask(&["_TRANSPORT=kernel", "-b", "0", "-o", "cat", "-g", "not properly unmounted"], false);
+            ask(vec!["_TRANSPORT=kernel", "-b", "0", "-o", "cat", "-g", "not properly unmounted"], false);
         let boots = scope.spawn(boot_history);
         let system_units = scope.spawn(|| failed_units(&[]));
         let user_units = scope.spawn(|| failed_units(&["--user"]));
@@ -65,7 +72,7 @@ pub(super) fn logs() -> Logs {
         // A query that failed or timed out leaves the counts meaningless too.
         let kernel = kernel.join().ok().filter(|out| answered(out.code));
         let readable = !text(probe).trim().is_empty() && kernel.is_some();
-        let counts = parse_kernel(&kernel.map(|out| out.stdout).unwrap_or_default());
+        let counts = parse_kernel(&kernel.map(|out| out.stdout).unwrap_or_default(), &own_devices());
         let (journal_since, unclean) = boots.join().unwrap_or_default();
         let mut failed = system_units.join().unwrap_or_default();
         failed.extend(user_units.join().unwrap_or_default());
@@ -111,14 +118,16 @@ struct KernelCounts {
     wifi_times: Vec<DateTime<FixedOffset>>,
 }
 
-static NVME_ERROR: LazyLock<Regex> = LazyLock::new(|| {
-    let pattern = r"(?i)nvme\S* .*(timeout|i/o error|reset controller|controller is down)";
-    Regex::new(pattern).expect("a fixed pattern")
-});
-static FS_ERROR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)EXT4-fs error|\bI/O error\b").expect("a fixed pattern"));
+static NVME_ERROR: LazyLock<Regex> = LazyLock::new(|| ignoring_case(NVME_ERRORS));
+static FS_ERROR: LazyLock<Regex> = LazyLock::new(|| ignoring_case(FS_ERRORS));
 
-fn parse_kernel(log: &str) -> KernelCounts {
+fn ignoring_case(pattern: &str) -> Regex {
+    Regex::new(&format!("(?i){pattern}")).expect("a fixed pattern")
+}
+
+/// `own` holds the names of the laptop's own disk: a USB stick that was pulled out also leaves
+/// errors behind, and those say nothing about the laptop.
+fn parse_kernel(log: &str, own: &BTreeSet<String>) -> KernelCounts {
     let mut counts = KernelCounts::default();
     for line in log.lines() {
         // The capital O leaves out "Memory cgroup out of memory": a container hit its own limit.
@@ -130,12 +139,11 @@ fn parse_kernel(log: &str) -> KernelCounts {
         {
             *counts.segfault_by_proc.entry(name.to_string()).or_default() += 1;
         }
-        // Many healthy disks print "Shutdown timeout set to 8 seconds" at every start.
-        if NVME_ERROR.is_match(line) && !line.contains("Shutdown timeout set") {
-            counts.nvme_errors += 1;
-        }
-        if FS_ERROR.is_match(line) {
-            counts.fs_errors += 1;
+        // Without the start of the line, where the name of the laptop could look like a disk.
+        let message = line.split_once("kernel: ").map_or(line, |(_, message)| message);
+        if !HARMLESS.iter().any(|m| message.contains(m)) && names_one_of(message, own) {
+            counts.nvme_errors += u32::from(NVME_ERROR.is_match(message));
+            counts.fs_errors += u32::from(FS_ERROR.is_match(message));
         }
         if WIFI_CRASHES.iter().any(|m| line.contains(m))
             && let Some(at) = line_time(line)
@@ -144,6 +152,14 @@ fn parse_kernel(log: &str) -> KernelCounts {
         }
     }
     counts
+}
+
+/// Does the kernel message name one of these devices, as in "dev sda, sector 1",
+/// "(device dm-0)" or "nvme0: "?
+fn names_one_of(message: &str, devices: &BTreeSet<String>) -> bool {
+    message.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').any(|word| {
+        devices.contains(word) || nvme_controller(word).is_some_and(|controller| devices.contains(controller))
+    })
 }
 
 /// The kernel writes `thread[pid]: segfault ... in file[...]`. The file is the better name,
@@ -310,8 +326,18 @@ mod tests {
 
     /// journalctl only passes on what matches the pattern, so the parser never sees the rest.
     fn asked_for(log: &str) -> bool {
-        let pattern = Regex::new(&format!("(?i){KERNEL_PATTERN}")).unwrap();
+        let pattern = ignoring_case(&kernel_pattern());
         log.lines().all(|l| pattern.is_match(l))
+    }
+
+    /// The names of a laptop with one NVMe disk and an encrypted volume on it.
+    fn own() -> BTreeSet<String> {
+        ["nvme0", "nvme0n1", "nvme0n1p3", "dm-0"].map(String::from).into()
+    }
+
+    fn disk_errors(log: &str) -> (u32, u32) {
+        let counts = parse_kernel(log, &own());
+        (counts.nvme_errors, counts.fs_errors)
     }
 
     fn at(time: &str) -> String {
@@ -324,7 +350,7 @@ mod tests {
 2026-12-19T10:16:53+08:00 host kernel: NVRM: nvCheckOkFailedNoLog: Check failed: Out of memory [NV_ERR_NO_MEMORY] (0x00000051)
 2026-12-19T10:16:54+08:00 host kernel: Memory cgroup out of memory: Killed process 77 (worker) total-vm:1kB
 2026-12-19T10:16:55+08:00 host kernel: Out of memory: Killed process 123 (cc1plus) total-vm:1kB";
-        assert_eq!(parse_kernel(log).oom_kills, 1);
+        assert_eq!(parse_kernel(log, &own()).oom_kills, 1);
         assert!(asked_for(log.lines().last().unwrap()));
     }
 
@@ -347,7 +373,7 @@ mod tests {
 2026-12-08T22:51:23+0800 host kernel: antiword[1679618]: segfault at 60ac9c570001 ip 0 sp 0 error 4
 2026-12-08T22:51:24+0800 host kernel: cc1plus[42]: segfault at 0 ip 0 sp 0 error 4 in libc.so.6[28000,7f0000000000+188000] likely on CPU 2
 2026-12-08T22:51:25+0800 host kernel: cc1plus[43]: segfault at 0 ip 0 sp 0 error 4 in cc1plus[400000+1000]";
-        let names = parse_kernel(log).segfault_by_proc;
+        let names = parse_kernel(log, &own()).segfault_by_proc;
         assert_eq!(
             names,
             BTreeMap::from([("rustc".into(), 1), ("antiword".into(), 1), ("cc1plus".into(), 2)])
@@ -356,16 +382,74 @@ mod tests {
     }
 
     #[test]
-    fn disk_errors() {
+    fn errors_of_the_own_disk_count() {
         let log = "\
-2026-12-07T10:00:00+0800 host kernel: nvme nvme0: I/O 5 QID 3 timeout, reset controller
-2026-12-07T10:00:01+0800 host kernel: blk_update_request: I/O error, dev sda, sector 1
-2026-12-07T10:00:02+0800 host kernel: EXT4-fs error (device sda2): bad block
-2026-12-07T10:00:03+0800 host kernel: nvme nvme0: controller is down; will reset: CSTS=0xffffffff, PCI_STATUS=0x10";
-        let k = parse_kernel(log);
-        assert_eq!((k.nvme_errors, k.fs_errors), (2, 2));
+2026-12-07T10:00:00+0800 host kernel: nvme nvme0: I/O tag 5 (1005) opcode 0x2 (Read) QID 3 timeout, reset controller
+2026-12-07T10:00:01+0800 host kernel: nvme nvme0: controller is down; will reset: CSTS=0xffffffff, PCI_STATUS=0x10
+2026-12-07T10:00:02+0800 host kernel: I/O error, dev nvme0n1, sector 1 op 0x0:(READ) flags 0x0
+2026-12-07T10:00:03+0800 host kernel: critical medium error, dev nvme0n1, sector 1 op 0x0:(READ) flags 0x0
+2026-12-07T10:00:04+0800 host kernel: Buffer I/O error on dev dm-0, logical block 0, async page read
+2026-12-07T10:00:05+0800 host kernel: EXT4-fs error (device nvme0n1p3): ext4_lookup:1: bad block";
+        assert_eq!(disk_errors(log), (2, 4));
         assert!(asked_for(log));
-        assert_eq!(parse_kernel(""), KernelCounts::default());
+        assert_eq!(disk_errors(""), (0, 0));
+    }
+
+    #[test]
+    fn errors_of_a_usb_stick_or_cd_do_not_count() {
+        let log = "\
+2026-12-07T10:00:00+0800 host kernel: I/O error, dev sdb, sector 1 op 0x0:(READ) flags 0x0
+2026-12-07T10:00:01+0800 host kernel: Buffer I/O error on dev sdb1, logical block 0, async page read
+2026-12-07T10:00:02+0800 host kernel: EXT4-fs error (device sdb1): ext4_lookup:1: bad block
+2026-12-07T10:00:03+0800 host kernel: BTRFS error (device dm-6): bdev /dev/mapper/x errs: wr 1, rd 0, flush 0, corrupt 0, gen 0
+2026-12-07T10:00:04+0800 host kernel: I/O error, dev sr0, sector 0 op 0x0:(READ) flags 0x80700
+2026-12-07T10:00:05+0800 host kernel: nvme nvme1: I/O tag 5 (1005) QID 3 timeout, reset controller";
+        assert_eq!(disk_errors(log), (0, 0));
+    }
+
+    #[test]
+    fn errors_need_a_known_device() {
+        let log = "\
+2026-12-07T10:00:00+0800 nvme0 kernel: I/O error, dev sda, sector 1 op 0x0:(READ) flags 0x0
+2026-12-07T10:00:01+0800 nvme0 kernel: I/O error somewhere";
+        let sees = |names: &[&str]| {
+            let counts = parse_kernel(log, &names.iter().map(|n| n.to_string()).collect());
+            (counts.nvme_errors, counts.fs_errors)
+        };
+        // The host name is not a device.
+        assert_eq!(sees(&["nvme0"]), (0, 0));
+        // With an unknown root disk every built-in disk is in the list, or none is.
+        assert_eq!(sees(&["sda", "sda1"]), (0, 1));
+        assert_eq!(sees(&[]), (0, 0));
+    }
+
+    #[test]
+    fn btrfs_errors_count_but_warnings_and_empty_counters_do_not() {
+        let errors = "\
+2026-12-07T10:00:00+0800 host kernel: BTRFS error (device nvme0n1p3): bdev /dev/nvme0n1p3 errs: wr 0, rd 0, flush 0, corrupt 5, gen 0
+2026-12-07T10:00:01+0800 host kernel: BTRFS critical (device dm-0 state EA): corrupt leaf: root=1 block=2 slot=3
+2026-12-07T10:00:02+0800 host kernel: BTRFS: error (device dm-0) in btrfs_commit_transaction:2323: errno=-5 IO failure";
+        assert_eq!(disk_errors(errors), (0, 3));
+        assert!(asked_for(errors));
+        let harmless = "\
+2026-12-07T10:00:00+0800 host kernel: BTRFS warning (device nvme0n1p3): scrub: i/o error at logical 1 on dev /dev/nvme0n1p3
+2026-12-07T10:00:01+0800 host kernel: BTRFS info (device nvme0n1p3): bdev /dev/nvme0n1p3 errs: wr 0, rd 0, flush 0, corrupt 5, gen 0
+2026-12-07T10:00:02+0800 host kernel: BTRFS error (device nvme0n1p3): bdev /dev/nvme0n1p3 errs: wr 0, rd 0, flush 0, corrupt 0, gen 0";
+        assert_eq!(disk_errors(harmless), (0, 0));
+    }
+
+    #[test]
+    fn xfs_errors_count_but_a_normal_mount_does_not() {
+        let errors = "\
+2026-12-07T10:00:00+0800 host kernel: XFS (dm-0): Metadata CRC error detected at xfs_agi_read_verify+0xce/0x120 [xfs], xfs_agi block 0x2
+2026-12-07T10:00:01+0800 host kernel: XFS (dm-0): Corruption detected. Unmount and run xfs_repair
+2026-12-07T10:00:02+0800 host kernel: XFS (dm-0): metadata I/O error in \"xfs_trans_read_buf_map\" at daddr 0x2 len 1 error 74";
+        assert_eq!(disk_errors(errors), (0, 3));
+        assert!(asked_for(errors));
+        let normal = "\
+2026-12-07T10:00:00+0800 host kernel: XFS (dm-0): Mounting V5 Filesystem
+2026-12-07T10:00:01+0800 host kernel: XFS (dm-0): Ending clean mount";
+        assert_eq!(disk_errors(normal), (0, 0));
     }
 
     #[test]
@@ -374,7 +458,7 @@ mod tests {
 2026-12-07T10:00:00+0800 host kernel: nvme nvme0: Shutdown timeout set to 8 seconds
 2026-12-07T10:00:01+0800 host kernel: nvme nvme0: pci function 0000:01:00.0
 2026-12-07T10:00:02+0800 host kernel: nvme nvme0: 8/0/0 default/read/poll queues";
-        assert_eq!(parse_kernel(log), KernelCounts::default());
+        assert_eq!(disk_errors(log), (0, 0));
     }
 
     #[test]
@@ -386,7 +470,7 @@ mod tests {
             "chip reset failed",
             "\u{2014}",
         ] {
-            assert_eq!(parse_kernel(line), KernelCounts::default(), "{line}");
+            assert_eq!(parse_kernel(line, &own()), KernelCounts::default(), "{line}");
         }
     }
 
@@ -404,7 +488,7 @@ mod tests {
     fn messages_close_together_are_one_wifi_crash() {
         let log =
             [at("08T10:00:00"), at("08T10:00:01"), at("08T10:04:00"), at("08T10:09:00"), at("09T01:00:00")];
-        let times = parse_kernel(&log.join("\n")).wifi_times;
+        let times = parse_kernel(&log.join("\n"), &own()).wifi_times;
         let per_day = wifi_crashes("", &times);
         assert_eq!(per_day, BTreeMap::from([("2026-12-08".into(), 2), ("2026-12-09".into(), 1)]));
         assert!(asked_for(&log.join("\n")));
@@ -412,7 +496,7 @@ mod tests {
 
     #[test]
     fn the_watchdog_count_wins_over_the_kernel_log() {
-        let kernel = parse_kernel(&at("08T10:00:00")).wifi_times;
+        let kernel = parse_kernel(&at("08T10:00:00"), &own()).wifi_times;
         let watchdog = "\
 2026-12-07T16:46:28+08:00 host mt7921-watchdog[1]: chip reset failed seen, running recovery
 2026-12-07T17:00:50+08:00 host mt7921-watchdog[2]: chip reset failed seen, running recovery

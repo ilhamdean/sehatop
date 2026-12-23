@@ -117,7 +117,9 @@ fn cpu_from(paths: &Paths) -> Cpu {
     Cpu {
         temp_c: s.temp_c,
         temp_idle_c: None,
-        temp_max_c: limit("max").or_else(|| limit("crit")),
+        // `crit` is where the chip slows itself down. `max` is only a target for the fans on
+        // Intel, and a fixed 70 degrees on older AMD chips.
+        temp_max_c: limit("crit").or_else(|| limit("max")),
         mhz: s.mhz,
         max_mhz: (max_khz > 0.0).then_some(max_khz / 1000.0),
         fan_cpu: s.fan_cpu,
@@ -186,10 +188,24 @@ mod tests {
         let (s, cpu) = sensors_in(&[
             ("class/hwmon/hwmon0/name", "coretemp"),
             ("class/hwmon/hwmon0/temp2_input", "47000"),
+            ("class/hwmon/hwmon0/temp2_max", "85000"),
             ("class/hwmon/hwmon0/temp2_crit", "105000"),
             ("class/hwmon/hwmon0/temp3_input", "49000"),
         ]);
         assert_eq!((s.temp_c, cpu.temp_max_c), (Some(47.0), Some(105.0)));
+    }
+
+    #[test]
+    fn the_limit_is_the_critical_temperature_when_there_is_one() {
+        let files = [
+            ("class/hwmon/hwmon0/name", "coretemp"),
+            ("class/hwmon/hwmon0/temp1_input", "55000"),
+            ("class/hwmon/hwmon0/temp1_max", "80000"),
+            ("class/hwmon/hwmon0/temp1_crit", "100000"),
+        ];
+        assert_eq!(sensors_in(&files).1.temp_max_c, Some(100.0));
+        assert_eq!(sensors_in(&files[..3]).1.temp_max_c, Some(80.0));
+        assert_eq!(sensors_in(&files[..2]).1.temp_max_c, None);
     }
 
     #[test]
