@@ -9,12 +9,14 @@ The tool is now called `sehatop` and is rewritten in Rust. It is one file and no
 ### Added
 - Three pages instead of seven tabs: Health, Clean up and History. Every problem opens a page with its measurements and what to do about it.
 - English is the default language. Indonesian: `--lang id` or `SEHATOP_LANG=id`.
-- Updates from dnf and pacman, WiFi crashes of Intel and Qualcomm adapters, disks behind LUKS or LVM.
+- Updates from dnf and pacman, WiFi crashes of Intel, Qualcomm, Realtek (rtw88) and Broadcom adapters, disks behind LUKS or LVM.
+- The question before a cleaning names every folder that is deleted.
 
 ### Changed
 - All checks run at the same time, and every line appears as soon as it is known.
 - The history moves to `~/.local/share/sehatop/`. The old file is copied at the first start and stays where it is.
 - Disk use is counted the way `df` does, so it can read a few points higher than before.
+- Swap only needs attention from 90% on. A half full swap is normal on Linux.
 
 ### Fixed
 - Messages of the NVIDIA driver no longer count as the laptop running out of memory.
