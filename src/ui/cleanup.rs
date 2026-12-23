@@ -209,7 +209,9 @@ impl CleanUp {
     }
 
     pub fn dialog(&self, lang: Lang) -> Dialog {
-        let items = self.chosen();
+        let mut items = self.chosen();
+        // A long list of folders must not push what is gone for good out of sight.
+        items.sort_by_key(|item| item.ticked);
         let size = lang.size(self.total());
         // Only lines that rebuild themselves are ticked from the start.
         let mut text = if items.iter().all(|i| i.ticked) {
@@ -634,6 +636,22 @@ mod tests {
             for i in 1..=30 {
                 assert!(seen.contains(&format!("~/code/project-{i}/target ")), "{i}\n{seen}");
             }
+        }
+    }
+
+    #[test]
+    fn what_is_gone_for_good_stands_above_a_long_list_of_folders() {
+        let folders = (1..=30).map(|i| format!("/srv/project-{i}/target").into()).collect();
+        let mut list = items();
+        list[0].job = Some(Job { shown: "delete 30 target folders".into(), work: Work::Delete(folders) });
+        let mut a = opened(En, list);
+        keys(&mut a, KeyCode::Down, 3);
+        key(&mut a, KeyCode::Char(' '));
+        key(&mut a, KeyCode::Enter);
+        for (w, h) in [(60, 16), (80, 24)] {
+            let page = lines(&render(&mut a, w, h)).join("\n");
+            assert!(page.contains("Old logs are gone for good   "), "{page}");
+            assert!(page.contains("/srv/project-1/target") && !page.contains("/srv/project-30/"), "{page}");
         }
     }
 
