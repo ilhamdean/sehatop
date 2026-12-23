@@ -7,8 +7,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Where people usually keep their projects, below the home folder.
-const DEV_FOLDERS: [&str; 8] =
-    ["Dev", "Project", "Projects", "projects", "code", "src", "repos", "workspace"];
+const DEV_FOLDERS: [&str; 16] = [
+    "Dev",
+    "dev",
+    "Developer",
+    "Development",
+    "Project",
+    "Projects",
+    "projects",
+    "Code",
+    "code",
+    "Repos",
+    "repos",
+    "git",
+    "src",
+    "source",
+    "work",
+    "workspace",
+];
 /// Folders full of other people's code. Those starting with a dot are skipped too.
 const SKIP: [&str; 5] = ["node_modules", "venv", "vendor", "dist", "target"];
 /// Deep enough for ~/Dev/client/product/service/crate, and still quick on a slow disk.
@@ -188,6 +204,8 @@ mod tests {
         assert_eq!(roots("/data/a:~/b"), [PathBuf::from("/data/a"), home.join("b")]);
         assert_eq!(roots("relative:../up::~other"), [] as [PathBuf; 0]);
         assert_eq!(roots(""), dev_roots(None, home));
-        assert!(dev_roots(None, home).contains(&home.join("Projects")));
+        for usual in ["Projects", "dev", "code", "git"] {
+            assert!(dev_roots(None, home).contains(&home.join(usual)), "{usual}");
+        }
     }
 }

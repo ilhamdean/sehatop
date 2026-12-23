@@ -63,7 +63,7 @@ sehatop snapshot    # save today's readings to the history
 sehatop --lang id   # Bahasa Indonesia
 ```
 
-Set `SEHATOP_LANG=id` to always use Indonesian. The history is one text file, `~/.local/share/sehatop/history.jsonl`.
+Set `SEHATOP_LANG=id` to always use Indonesian. Rust projects are searched in the usual folders such as `~/dev`, `~/code` and `~/projects`; `SEHATOP_DEV_ROOTS=~/one:~/two` sets your own. The history is one text file, `~/.local/share/sehatop/history.jsonl`.
 
 ## Supported laptops
 

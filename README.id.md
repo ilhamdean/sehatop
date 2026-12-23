@@ -65,7 +65,7 @@ sehatop snapshot    # simpan data hari ini ke riwayat
 sehatop --lang id   # Bahasa Indonesia
 ```
 
-Supaya selalu berbahasa Indonesia, atur `SEHATOP_LANG=id`. Riwayat disimpan di satu file teks, `~/.local/share/sehatop/history.jsonl`.
+Supaya selalu berbahasa Indonesia, atur `SEHATOP_LANG=id`. Proyek Rust dicari di folder yang umum seperti `~/dev`, `~/code`, dan `~/projects`; `SEHATOP_DEV_ROOTS=~/satu:~/dua` untuk folder lain. Riwayat disimpan di satu file teks, `~/.local/share/sehatop/history.jsonl`.
 
 ## Laptop yang didukung
 
