@@ -17,7 +17,7 @@ use crate::util::{Output, run};
 const DAYS: u32 = 7;
 /// A week of kernel messages takes 1 to 4 seconds from an SSD, but far longer from a hard disk.
 const TIMEOUT: Duration = Duration::from_secs(60);
-/// One crash prints many lines within seconds; a driver retries for a few minutes at most.
+/// One crash prints many lines, while the driver tries again for up to a few minutes.
 const SAME_CRASH_S: i64 = 5 * 60;
 
 const NVME_ERRORS: &str = r"nvme\S* .*(timeout|i/o error|reset controller|controller is down)";
@@ -27,8 +27,21 @@ const FS_ERRORS: &str = r"EXT4-fs error|\b(I/O|critical medium) error\b|BTRFS:? 
 /// start, btrfs messages below the level of an error, and its counters when nothing was counted.
 const HARMLESS: [&str; 4] =
     ["Shutdown timeout set", "BTRFS warning", "BTRFS info", "errs: wr 0, rd 0, flush 0, corrupt 0, gen 0"];
-/// The mt76, iwlwifi and ath10k/ath11k drivers, in this order.
-const WIFI_CRASHES: [&str; 3] = ["chip reset failed", "Microcode SW error detected", "firmware crashed"];
+/// What the drivers below write when the adapter's firmware crashes, in the same order.
+const WIFI_CRASHES: [&str; 5] = [
+    "chip reset failed",
+    "Microcode SW error detected",
+    "firmware crashed",
+    "firmware crash, start reset and recover",
+    "Firmware has halted or crashed",
+];
+/// How the names of those drivers start: MediaTek mt7921 and mt7925, Intel, Atheros, Realtek
+/// rtw88 (two names, by kernel version) and Broadcom. Others crash without a message of their
+/// own, or write the same one for small hiccups (rtw89), so for them "no crashes" means nothing.
+const WIFI_DRIVERS: [&str; 7] = ["mt792", "iwl", "ath10k", "ath11k", "rtw88_", "rtw_8", "brcmfmac"];
+
+/// Other services and mounts stop at the same time as the journal and write a few lines each.
+const LAST_LINES: &str = "50";
 
 /// Every kernel message that `parse_kernel` counts, for `journalctl -g`.
 fn kernel_pattern() -> String {
@@ -40,7 +53,9 @@ fn kernel_pattern() -> String {
 /// "Marked <unit> for killing due to memory pressure ...".
 const OOMD_PATTERN: &str = "^(Killed|Marked) .* due to memory";
 
-pub(super) fn logs() -> Logs {
+/// `None` if the kernel log could be read but the search in it failed or took too long. Neither
+/// "no access" nor "no errors" would be true then.
+pub(super) fn logs() -> Option<Logs> {
     let since = format!("{DAYS} days ago");
     let since = since.as_str();
     let pattern = kernel_pattern();
@@ -68,17 +83,14 @@ pub(super) fn logs() -> Logs {
 
         let text =
             |h: std::thread::ScopedJoinHandle<'_, Output>| h.join().map(|out| out.stdout).unwrap_or_default();
-        // Without the right to read the system journal there are no kernel entries at all.
-        // A query that failed or timed out leaves the counts meaningless too.
-        let kernel = kernel.join().ok().filter(|out| answered(out.code));
-        let readable = !text(probe).trim().is_empty() && kernel.is_some();
-        let counts = parse_kernel(&kernel.map(|out| out.stdout).unwrap_or_default(), &own_devices());
+        let (readable, kernel) = kernel_log(&text(probe), kernel.join().ok()?)?;
+        let counts = parse_kernel(&kernel, &own_devices());
         let (journal_since, unclean) = boots.join().unwrap_or_default();
         let mut failed = system_units.join().unwrap_or_default();
         failed.extend(user_units.join().unwrap_or_default());
         let wifi_crashes = wifi_crashes(&text(watchdog), &counts.wifi_times);
         let efi_device = efi_device.join().unwrap_or_default();
-        Logs {
+        Some(Logs {
             days: DAYS,
             journal_since: journal_since.filter(|_| readable),
             readable,
@@ -94,7 +106,7 @@ pub(super) fn logs() -> Logs {
             failed_units: failed,
             efi_dirty: is_dirty(&text(dirty), efi_device.as_deref()),
             efi_device,
-        }
+        })
     })
 }
 
@@ -104,9 +116,13 @@ fn journal(args: &[&str]) -> Output {
     run(&cmd, TIMEOUT)
 }
 
-/// `journalctl -g` exits with 1 when nothing matches.
-fn answered(code: i32) -> bool {
-    matches!(code, 0 | 1)
+/// Whether this user may read the kernel log, and what was found in it. Without the right to
+/// read the system journal there are no kernel entries at all, so the probe is empty.
+fn kernel_log(probe: &str, found: Output) -> Option<(bool, String)> {
+    let readable = !probe.trim().is_empty();
+    // `journalctl -g` exits with 1 when nothing matches.
+    let answered = matches!(found.code, 0 | 1);
+    (answered || !readable).then_some((readable, found.stdout))
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -195,10 +211,12 @@ fn wifi_crashes(watchdog: &str, kernel: &[DateTime<FixedOffset>]) -> BTreeMap<St
         let mut days = Vec::new();
         let mut last: Option<DateTime<FixedOffset>> = None;
         for &at in kernel {
+            // Measured from the first message, or an adapter that crashes every few minutes all
+            // day would count as one crash.
             if last.is_none_or(|last| (at - last).num_seconds() >= SAME_CRASH_S) {
                 days.push(at.date_naive().to_string());
+                last = Some(at);
             }
-            last = Some(at);
         }
         days
     } else {
@@ -248,7 +266,16 @@ fn recent_boots(boots: &[Boot], since: NaiveDateTime) -> Vec<&Boot> {
 
 /// An empty answer means the boot's log could not be read, which proves nothing.
 fn ended_uncleanly(last_lines: &str) -> bool {
-    !last_lines.trim().is_empty() && !last_lines.contains("Journal stopped")
+    !last_lines.trim().is_empty() && !last_lines.lines().any(is_shutdown)
+}
+
+/// The journal's own last words. Where `/var` is a separate file system the journal leaves it
+/// before it is unmounted, so there the last trace is the stopping of its flush service. (Its
+/// "Starting" and "Finished" are written at every start.)
+fn is_shutdown(line: &str) -> bool {
+    let stops_flush = line.starts_with("Stopping ")
+        && (line.contains("systemd-journal-flush") || line.contains("Flush Journal to Persistent Storage"));
+    stops_flush || line.contains("Journal stopped")
 }
 
 /// The start of the journal and the boots that ended without a normal shutdown.
@@ -266,7 +293,7 @@ fn boot_history() -> (Option<String>, Vec<String>) {
                     .map(|boot| {
                         scope.spawn(move || {
                             // By id: the index of a boot can shift when old logs are removed.
-                            let out = journal(&["-b", &boot.id, "-n", "5", "-o", "cat"]);
+                            let out = journal(&["-b", &boot.id, "-n", LAST_LINES, "-o", "cat"]);
                             (out.ok() && ended_uncleanly(&out.stdout)).then(|| boot.last.to_string())
                         })
                     })
@@ -278,8 +305,17 @@ fn boot_history() -> (Option<String>, Vec<String>) {
     (oldest, unclean)
 }
 
+/// Is there a WiFi adapter whose crashes would be noticed?
 fn has_wifi(sys: &Path) -> bool {
-    entries(&sys.join("class/net")).iter().any(|d| d.join("wireless").exists() || d.join("phy80211").exists())
+    let is_known = |adapter: &Path| {
+        let driver = std::fs::canonicalize(adapter.join("device/driver")).ok()?;
+        let name = driver.file_name()?.to_str()?;
+        Some(WIFI_DRIVERS.iter().any(|known| name.starts_with(known)))
+    };
+    entries(&sys.join("class/net"))
+        .iter()
+        .filter(|d| d.join("wireless").exists() || d.join("phy80211").exists())
+        .any(|d| is_known(d).unwrap_or(false))
 }
 
 fn failed_units(scope: &[&str]) -> Vec<String> {
@@ -495,6 +531,31 @@ mod tests {
     }
 
     #[test]
+    fn an_adapter_that_crashes_all_day_is_not_one_crash() {
+        let log: Vec<String> =
+            (0..60).map(|i| at(&format!("08T{:02}:{:02}:00", 8 + i * 4 / 60, i * 4 % 60))).collect();
+        let times = parse_kernel(&log.join("\n"), &own()).wifi_times;
+        // Every 4 minutes for 4 hours. The next one that counts is the one after 8 minutes.
+        assert_eq!(wifi_crashes("", &times), BTreeMap::from([("2026-12-08".into(), 30)]));
+    }
+
+    #[test]
+    fn every_known_driver_message_is_a_crash() {
+        for message in [
+            "mt7921e 0000:2d:00.0: chip reset failed",
+            "iwlwifi 0000:00:14.3: Microcode SW error detected. Restarting 0x0.",
+            "ath10k_pci 0000:3a:00.0: firmware crashed! (guid 0-0-0-0-0)",
+            "ath11k_pci 0000:03:00.0: firmware crashed: MHI_CB_EE_RDDM",
+            "firmware crash, start reset and recover",
+            "ieee80211 phy0: brcmf_fw_crashed: Firmware has halted or crashed",
+        ] {
+            let line = format!("2026-12-08T10:00:00+08:00 host kernel: {message}");
+            assert_eq!(parse_kernel(&line, &own()).wifi_times.len(), 1, "{message}");
+            assert!(asked_for(&line), "{message}");
+        }
+    }
+
+    #[test]
     fn the_watchdog_count_wins_over_the_kernel_log() {
         let kernel = parse_kernel(&at("08T10:00:00"), &own()).wifi_times;
         let watchdog = "\
@@ -534,16 +595,62 @@ IDX BOOT ID                          FIRST ENTRY                 LAST ENTRY
     }
 
     #[test]
-    fn units_partitions_and_wifi_adapters() {
+    fn with_a_separate_var_the_journal_ends_before_the_last_message() {
+        let new = "\
+Stopping systemd-journal-flush.service - Flush Journal to Persistent Storage...
+Unmounted boot-efi.mount - /boot/efi.
+systemd-random-seed.service: Deactivated successfully.";
+        assert!(!ended_uncleanly(new));
+        assert!(!ended_uncleanly("Stopping Flush Journal to Persistent Storage...\n"));
+        // The power was cut soon after the start.
+        let cut = "\
+Starting systemd-journal-flush.service - Flush Journal to Persistent Storage...
+Finished systemd-journal-flush.service - Flush Journal to Persistent Storage.
+Stopping plymouth-start.service - Show Plymouth Boot Screen...";
+        assert!(ended_uncleanly(cut));
+    }
+
+    #[test]
+    fn a_failed_search_is_neither_no_access_nor_no_errors() {
+        let found = |code| Output { code, stdout: String::new() };
+        assert_eq!(kernel_log("Linux version 6.8", found(124)), None);
+        assert_eq!(kernel_log("Linux version 6.8", found(1)), Some((true, String::new())));
+        assert_eq!(kernel_log("Linux version 6.8", found(0)), Some((true, String::new())));
+        assert_eq!(kernel_log("", found(1)), Some((false, String::new())));
+        assert_eq!(kernel_log("", found(127)), Some((false, String::new())));
+    }
+
+    #[test]
+    fn units_and_partitions() {
         assert_eq!(parse_units("a.service loaded failed failed A\n\n"), ["a.service"]);
         let auto = "systemd-1 autofs\n/dev/sda1 vfat\n";
         assert_eq!(parse_findmnt(auto).as_deref(), Some("/dev/sda1"));
         assert_eq!(parse_findmnt("/dev/sda2 ext4\n"), None);
         assert_eq!(parse_findmnt(""), None);
-        let dir = tempfile::tempdir().unwrap();
-        write_tree(dir.path(), &[("class/net/eth0/address", "x")]);
-        assert!(!has_wifi(dir.path()));
-        write_tree(dir.path(), &[("class/net/wlan0/phy80211/name", "phy0")]);
-        assert!(has_wifi(dir.path()));
+    }
+
+    #[test]
+    fn only_adapters_with_a_known_crash_message_are_judged() {
+        let has = |driver: &str, is_wifi: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let (net, bus) = ("class/net/x0/device/vendor", format!("bus/pci/drivers/{driver}/bind"));
+            write_tree(dir.path(), &[(net, "0x1"), (&bus, "")]);
+            if is_wifi {
+                write_tree(dir.path(), &[("class/net/x0/phy80211/name", "phy0")]);
+            }
+            let link = dir.path().join("class/net/x0/device/driver");
+            std::os::unix::fs::symlink(dir.path().join("bus/pci/drivers").join(driver), link).unwrap();
+            has_wifi(dir.path())
+        };
+        for driver in
+            ["mt7921e", "mt7925e", "iwlwifi", "ath10k_pci", "rtw88_8822ce", "rtw_8822ce", "brcmfmac"]
+        {
+            assert!(has(driver, true), "{driver}");
+        }
+        for driver in ["rtw89_8852be", "mwifiex_pcie", "wl", "mt7615e", "ath12k_pci"] {
+            assert!(!has(driver, true), "{driver}");
+        }
+        assert!(!has("iwlwifi", false));
+        assert!(!has_wifi(tempfile::tempdir().unwrap().path()));
     }
 }
