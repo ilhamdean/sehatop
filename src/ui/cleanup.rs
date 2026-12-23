@@ -6,7 +6,7 @@ use ratatui::style::{Modifier, Style};
 use super::app::{Effect, Selection};
 use super::canvas::{Canvas, Hint, LEFT, message_row, right_edge};
 use super::dialog::{Confirm, Dialog};
-use super::scroll::{max_extra, offset, step};
+use super::scroll::List;
 use super::text::{fit, width};
 use crate::clean::{CleanEvent, Item, ORDER, ScanEvent, Work};
 use crate::lang::Lang;
@@ -180,10 +180,7 @@ impl CleanUp {
     pub fn on_key(&mut self, code: KeyCode, height: u16) {
         let keys = self.keys();
         let now = self.selected.index(&keys);
-        let (next, extra) = step(code, (now, self.extra), keys.len(), |i| {
-            let rows = self.rows(Lang::En);
-            max_extra(rows.len(), space(height), row_of(&rows, keys.get(i).copied()))
-        });
+        let (next, extra) = list(&self.rows(Lang::En), height).step(code, (now, self.extra));
         if next != now {
             self.selected.set(&keys, next);
         }
@@ -355,10 +352,14 @@ impl CleanUp {
         self.draw_summary(c, disk);
         let rows = self.rows(c.lang);
         let height = space(c.height());
+        let list = list(&rows, c.height());
         // During a run the line that is being cleaned stays in view, afterwards the selection.
         let selected = self.selected_line().map(|l| l.item.key).filter(|_| !self.cleaning());
-        let working = self.lines.iter().find(|l| l.state == State::Cleaning).map(|l| l.item.key);
-        let first = offset(rows.len(), height, row_of(&rows, selected.or(working)), self.extra);
+        let working = rows.iter().position(|r| matches!(r, Row::Line(l) if l.state == State::Cleaning));
+        let first = match working {
+            Some(row) => list.around(row),
+            None => list.first((self.selected.index(&self.keys()), self.extra)),
+        };
         for (y, row) in (TOP..).zip(rows.iter().skip(first).take(height)) {
             match row {
                 Row::Blank => {}
@@ -456,8 +457,9 @@ fn space(height: u16) -> usize {
     message_row(height).saturating_sub(TOP).into()
 }
 
-fn row_of(rows: &[Row], key: Option<&str>) -> usize {
-    rows.iter().position(|r| matches!(r, Row::Line(l) if Some(l.item.key) == key)).unwrap_or(0)
+fn list(rows: &[Row], height: u16) -> List {
+    let lines = rows.iter().enumerate().filter(|(_, row)| matches!(row, Row::Line(l) if l.cleanable()));
+    List::new(rows.len(), space(height), lines.map(|(y, _)| y).collect())
 }
 
 #[cfg(test)]

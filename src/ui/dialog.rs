@@ -4,7 +4,7 @@ use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Modifier, Style};
 
 use super::canvas::Canvas;
-use super::scroll::{max_extra, step};
+use super::scroll::List;
 use super::text::{sentences, width, wrap};
 
 /// Space inside the frame, and where the second column of a list starts.
@@ -82,8 +82,7 @@ impl Dialog {
             }
             code => {
                 let layout = Layout::new(self, window, height);
-                let more = max_extra(layout.lines.len(), layout.visible, 0);
-                (_, self.scroll) = step(code, (0, self.scroll), 0, |_| more);
+                (_, self.scroll) = layout.list().step(code, (0, self.scroll));
             }
         }
         Answer::Open
@@ -135,6 +134,10 @@ impl Layout {
         let visible = lines.len().min(usize::from(height).saturating_sub(fixed));
         Layout { width, height: (fixed + visible) as u16, lines, visible }
     }
+
+    fn list(&self) -> List {
+        List::text(self.lines.len(), self.visible)
+    }
 }
 
 pub fn draw(dialog: &Dialog, c: &mut Canvas) {
@@ -148,8 +151,8 @@ pub fn draw(dialog: &Dialog, c: &mut Canvas) {
     let x = left + PAD;
     let end = left + w - PAD;
     c.put_fit(x, top + 2, &dialog.title, end, plain.add_modifier(Modifier::BOLD));
-    let hidden = max_extra(layout.lines.len(), layout.visible, 0);
-    let lines = layout.lines.iter().skip(dialog.scroll.min(hidden)).take(layout.visible);
+    let first = layout.list().first((0, dialog.scroll));
+    let lines = layout.lines.iter().skip(first).take(layout.visible);
     for (y, line) in (top + 3..).zip(lines) {
         let stop = if line.second.is_empty() { end } else { left + DETAIL - 1 };
         c.put_fit(x, y, &line.first, stop, if line.muted { muted } else { plain });
@@ -162,7 +165,7 @@ pub fn draw(dialog: &Dialog, c: &mut Canvas) {
     // Both labels keep their place when the choice moves, so only the colour changes.
     let after = c.put(after + 1, y, c.lang.t(" Cancel ", " Batal "), styles.1);
     let mut hint = c.lang.t("←→ choose, Enter", "←→ pilih, Enter").to_string();
-    if hidden > 0 {
+    if layout.list().more(0) > 0 {
         hint = format!("{}, {hint}", c.lang.t("↑↓ see all", "↑↓ lihat semua"));
     }
     if usize::from(after) + 1 + width(&hint) <= end.into() {

@@ -4,7 +4,7 @@ use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Modifier, Style};
 
 use super::canvas::{Canvas, Hint, LEFT, NAME, message_row, right_edge};
-use super::scroll::{max_extra, offset, step};
+use super::scroll::List;
 use super::text::wrap;
 use crate::lang::Lang;
 
@@ -60,18 +60,17 @@ impl Sheet {
         lines
     }
 
-    fn max_scroll(&self, width: u16, height: u16) -> usize {
-        max_extra(self.lines(width).len(), space(height), 0)
+    fn list(&self, width: u16, height: u16) -> List {
+        List::text(self.lines(width).len(), space(height))
     }
 
     pub fn on_key(&mut self, code: KeyCode, width: u16, height: u16) {
-        let max = self.max_scroll(width, height);
-        (_, self.scroll) = step(code, (0, self.scroll), 0, |_| max);
+        (_, self.scroll) = self.list(width, height).step(code, (0, self.scroll));
     }
 
     pub fn hints(&self, lang: Lang, width: u16, height: u16) -> Vec<Hint> {
         let mut hints = vec![("Esc", lang.t("back", "kembali"))];
-        if self.max_scroll(width, height) > 0 {
+        if self.list(width, height).more(0) > 0 {
             hints.insert(0, ("↑↓", lang.t("scroll", "gulir")));
         }
         hints
@@ -81,7 +80,7 @@ impl Sheet {
         c.headline(3, &self.title, "", Style::new());
         let lines = self.lines(c.width());
         let height = space(c.height());
-        let first = offset(lines.len(), height, 0, self.scroll);
+        let first = List::text(lines.len(), height).first((0, self.scroll));
         let (left, text) = self.columns();
         let style = match self.kind {
             Kind::Steps => c.theme.blue().add_modifier(Modifier::BOLD),

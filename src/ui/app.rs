@@ -14,7 +14,6 @@ use super::detail::{self, Open};
 use super::dialog::{self, Answer, Confirm, Dialog};
 use super::health;
 use super::history::HistoryPage;
-use super::scroll::step;
 use super::sheet::Sheet;
 use super::test_run::{STRESS_SECONDS, TestRun};
 use super::text::{fit, width};
@@ -374,7 +373,7 @@ impl App {
     fn health_key(&mut self, code: KeyCode) -> Vec<Effect> {
         let ids = self.check_ids();
         let now = self.selected.index(&ids);
-        let (next, _) = step(code, (now, 0), ids.len(), |_| 0);
+        let next = health::step(self, code, now);
         if next != now || code == KeyCode::Enter {
             self.selected.set(&ids, next);
         }
@@ -395,20 +394,20 @@ impl App {
             return Vec::new();
         }
         let now = (open.action, open.extra);
-        match code {
-            KeyCode::Esc => self.open = None,
-            KeyCode::Enter => return self.run_action(now.0),
-            KeyCode::Char(c @ '1'..='9') => return self.run_action(c as usize - '1' as usize),
-            // Past the last action the measurements scroll into view.
-            code => {
-                let next = self.open_check().map(|check| {
-                    let actions = check.detail.actions.len();
-                    step(code, now, actions, |action| detail::max_extra(self, check, action))
-                });
-                if let (Some(open), Some(next)) = (&mut self.open, next) {
-                    (open.action, open.extra) = next;
-                }
+        let Some(list) = self.open_check().map(|check| detail::list(self, check)) else { return Vec::new() };
+        let next = match code {
+            KeyCode::Esc => {
+                self.open = None;
+                return Vec::new();
             }
+            KeyCode::Char(c @ '1'..='9') => return self.run_action(c as usize - '1' as usize),
+            KeyCode::Enter if list.shows(now) => return self.run_action(now.0),
+            // Nothing runs before the user could see what it is.
+            KeyCode::Enter => list.reveal(now.0),
+            code => list.step(code, now),
+        };
+        if let Some(open) = &mut self.open {
+            (open.action, open.extra) = next;
         }
         Vec::new()
     }
@@ -418,7 +417,7 @@ impl App {
         let Some(action) = self.open_check().and_then(|c| c.detail.actions.get(index)).cloned() else {
             return Vec::new();
         };
-        if let Some(open) = &mut self.open {
+        if let Some(open) = self.open.as_mut().filter(|open| open.action != index) {
             (open.action, open.extra) = (index, 0);
         }
         let run = lang.t("Run", "Jalankan");

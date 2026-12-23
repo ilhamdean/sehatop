@@ -1,10 +1,11 @@
 //! The Health page: one line per check, in groups.
 
+use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Modifier, Style};
 
 use super::app::App;
 use super::canvas::{Canvas, Hint, LEFT, NAME, message_row};
-use super::scroll::offset;
+use super::scroll::List;
 use super::text::{fit, width};
 use super::theme::Theme;
 use crate::checks::{Check, Level};
@@ -39,6 +40,20 @@ fn rows(checks: &[Check]) -> Vec<Row<'_>> {
         rows.push(Row::Line(i, check));
     }
     rows
+}
+
+fn list(rows: &[Row], height: u16) -> List {
+    let lines = rows.iter().enumerate().filter(|(_, row)| matches!(row, Row::Line(..)));
+    List::new(rows.len(), space(height), lines.map(|(y, _)| y).collect())
+}
+
+/// Which check a key selects.
+pub fn step(app: &App, code: KeyCode, selected: usize) -> usize {
+    list(&rows(&app.checks), app.height).step(code, (selected, 0)).0
+}
+
+fn space(height: u16) -> usize {
+    message_row(height).saturating_sub(TOP).into()
 }
 
 fn group_name(level: Level, lang: Lang) -> &'static str {
@@ -78,10 +93,8 @@ pub fn draw(app: &App, c: &mut Canvas) {
 
     let selected = app.selected.index(&app.check_ids());
     let rows = rows(&app.checks);
-    let at = rows.iter().position(|r| matches!(r, Row::Line(i, _) if *i == selected)).unwrap_or(0);
-    let height = usize::from(message_row(c.height()).saturating_sub(TOP));
-    let first = offset(rows.len(), height, at, 0);
-    for (y, row) in (TOP..).zip(rows.iter().skip(first).take(height)) {
+    let first = list(&rows, c.height()).first((selected, 0));
+    for (y, row) in (TOP..).zip(rows.iter().skip(first).take(space(c.height()))) {
         match row {
             Row::Blank => {}
             Row::Group(level) => c.title(y, group_name(*level, c.lang)),
@@ -154,7 +167,6 @@ mod tests {
     use super::super::fixtures::{app, checks, key, keys, render, screen, with_checks};
     use super::*;
     use crate::lang::Lang::{En, Id};
-    use ratatui::crossterm::event::KeyCode;
     use ratatui::style::Color;
 
     #[test]

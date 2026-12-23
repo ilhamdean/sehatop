@@ -6,7 +6,7 @@ use super::app::App;
 use super::canvas::{Canvas, Hint, LEFT, NAME, message_row, right_edge};
 use super::chart::{self, CHART_ROWS};
 use super::health::draw_mark;
-use super::scroll::{max_extra as extra_rows, offset};
+use super::scroll::List;
 use super::sheet::Sheet;
 use super::text::{sentences, width};
 use crate::checks::{Check, Level, Measurement};
@@ -23,7 +23,7 @@ pub const NOTE: u16 = 46;
 pub struct Open {
     pub id: &'static str,
     pub action: usize,
-    /// Rows scrolled past the last action.
+    /// Rows scrolled on while this action is selected.
     pub extra: usize,
     pub guide: Option<Sheet>,
 }
@@ -63,14 +63,14 @@ fn space(height: u16) -> usize {
     message_row(height).saturating_sub(TOP).into()
 }
 
-fn row_of(rows: &[Row], action: usize) -> usize {
-    rows.iter().position(|r| matches!(r, Row::Action(i) if *i == action)).unwrap_or(0)
+fn list_of(rows: &[Row], height: u16) -> List {
+    let actions = rows.iter().enumerate().filter(|(_, row)| matches!(row, Row::Action(_)));
+    List::new(rows.len(), space(height), actions.map(|(y, _)| y).collect())
 }
 
-/// How far the page can scroll on when this action is selected.
-pub fn max_extra(app: &App, check: &Check, action: usize) -> usize {
-    let rows = rows(check, app.lang, app.width);
-    extra_rows(rows.len(), space(app.height), row_of(&rows, action))
+/// The rows of this page, for moving through them.
+pub fn list(app: &App, check: &Check) -> List {
+    list_of(&rows(check, app.lang, app.width), app.height)
 }
 
 pub fn draw(app: &App, c: &mut Canvas) {
@@ -81,7 +81,7 @@ pub fn draw(app: &App, c: &mut Canvas) {
     title(c, &check.detail.title, check.level, check.urgent);
     let rows = rows(check, c.lang, c.width());
     let height = space(c.height());
-    let first = offset(rows.len(), height, row_of(&rows, open.action), open.extra);
+    let first = list_of(&rows, c.height()).first((open.action, open.extra));
     for (y, row) in (TOP..).zip(rows.iter().skip(first).take(height)) {
         match row {
             Row::Blank => {}
@@ -148,7 +148,7 @@ pub fn hints(app: &App) -> Vec<Hint> {
         let actions = check.detail.actions.len();
         if actions > 1 {
             hints.push(("↑↓", lang.t("select", "pilih")));
-        } else if max_extra(app, check, 0) > 0 {
+        } else if list(app, check).more(0) > 0 {
             hints.push(("↑↓", lang.t("scroll", "gulir")));
         }
         if actions > 0 {
@@ -231,6 +231,44 @@ mod tests {
         // One press up moves the view again at once.
         key(&mut a, KeyCode::Up);
         assert!(!lines(&render(&mut a, 60, 16))[13].contains("Last tested"));
+    }
+
+    /// The cooling page with this many sentences, in the smallest window.
+    fn with_sentences(count: usize) -> App {
+        let mut list = checks();
+        list[0].detail.text =
+            (1..=count).map(|i| format!("Sentence {i} is short.")).collect::<Vec<_>>().join(" ");
+        let mut a = with_checks(app(En), list);
+        a.resize(60, 16);
+        key(&mut a, KeyCode::Enter);
+        a
+    }
+
+    #[test]
+    fn a_small_window_shows_the_start_of_the_text_first() {
+        // The first action still fits below the text, so both are on the screen.
+        let mut a = with_sentences(7);
+        let page = lines(&render(&mut a, 60, 16));
+        assert_eq!(page[4], "     Sentence 1 is short.");
+        assert!(page[13].contains("1 Use the Balanced power profile"), "{page:#?}");
+
+        for back in [KeyCode::Up, KeyCode::Home] {
+            let mut a = with_sentences(9);
+            assert_eq!(lines(&render(&mut a, 60, 16))[4], "     Sentence 1 is short.");
+            keys(&mut a, KeyCode::Down, 30);
+            assert!(!lines(&render(&mut a, 60, 16)).join("").contains("Sentence 1 "));
+            keys(&mut a, back, 30);
+            assert_eq!(lines(&render(&mut a, 60, 16))[4], "     Sentence 1 is short.");
+        }
+    }
+
+    #[test]
+    fn enter_never_runs_an_action_that_is_out_of_view() {
+        let mut a = with_sentences(9);
+        assert!(key(&mut a, KeyCode::Enter).is_empty());
+        let page = lines(&render(&mut a, 60, 16));
+        assert!(page[13].contains("1 Use the Balanced power profile"), "{page:#?}");
+        assert!(matches!(key(&mut a, KeyCode::Enter)[..], [Effect::Apply(_)]));
     }
 
     #[test]
