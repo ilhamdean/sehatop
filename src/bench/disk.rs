@@ -1,0 +1,303 @@
+//! The disk speed test: six short `fio` runs on one temporary file.
+
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::{DISK_TESTS, Group, Speed, round1, wait_until};
+use crate::lang::Lang;
+use crate::util;
+
+const TEST_FILE: &str = "sehatop-disk-test.bin";
+/// The test itself writes less than half of this. The rest keeps the system working meanwhile.
+const FREE_NEEDED: u64 = 8_000_000_000;
+/// Lets the SSD finish its own work, so one test doesn't slow down the next.
+const PAUSE: Duration = Duration::from_secs(2);
+/// A test runs for 6 seconds. The first one also writes the file, which takes a minute at the
+/// 20 MB/s of a slow memory card. After this long the disk is stuck.
+const LONGEST_TEST: Duration = Duration::from_secs(180);
+
+struct Test {
+    mode: &'static str,
+    block: &'static str,
+    /// Requests waiting at the same time, per job.
+    depth: u32,
+    jobs: u32,
+    /// Most that each job writes, in MiB. Keeps the whole test light for the SSD.
+    write_limit: Option<u32>,
+}
+
+/// In the order of `DISK_TESTS`, with the settings of the older tool.
+const TESTS: [Test; 6] = [
+    Test { mode: "read", block: "1M", depth: 8, jobs: 1, write_limit: None },
+    Test { mode: "randread", block: "4k", depth: 32, jobs: 4, write_limit: None },
+    Test { mode: "randread", block: "4k", depth: 1, jobs: 1, write_limit: None },
+    Test { mode: "write", block: "1M", depth: 8, jobs: 1, write_limit: Some(1024) },
+    Test { mode: "randwrite", block: "4k", depth: 32, jobs: 4, write_limit: Some(64) },
+    Test { mode: "randwrite", block: "4k", depth: 1, jobs: 1, write_limit: Some(1024) },
+];
+
+/// Run the six `fio` tests. `on_result` gets the index into `DISK_TESTS`. Returns the `data` of
+/// a `disk` history entry, or a sentence for the user when it can't run.
+pub fn disk_speed(
+    cancel: &AtomicBool,
+    lang: Lang,
+    mut on_result: impl FnMut(usize, Option<Speed>),
+) -> Result<Value, String> {
+    if !util::has("fio") {
+        let text = (
+            "The disk test needs fio. Install it with your package manager.",
+            "Tes disk butuh fio. Pasang lewat package manager kamu.",
+        );
+        return Err(lang.t(text.0, text.1).to_string());
+    }
+    let folder = util::home().join(".cache/sehatop");
+    let _file = TestFile::create(&folder, lang)?;
+    enough_room(&folder, lang)?;
+    let mut results = serde_json::Map::new();
+    for (i, test) in TESTS.iter().enumerate() {
+        if i > 0 && !wait_until(Instant::now() + PAUSE, cancel) {
+            break;
+        }
+        let output = run_fio(test, &folder, cancel);
+        // Stopped halfway, so there is no result, which is not the same as a failed test.
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let speed = output.as_deref().and_then(parse_fio);
+        on_result(i, speed);
+        let value = speed.and_then(|s| serde_json::to_value(s).ok());
+        results.insert(DISK_TESTS[i].0.to_string(), value.unwrap_or(Value::Null));
+    }
+    Ok(serde_json::json!({ "tests": results, "cancelled": cancel.load(Ordering::Relaxed) }))
+}
+
+fn enough_room(folder: &Path, lang: Lang) -> Result<(), String> {
+    // Unknown is no reason to stop: fio itself stops when the disk is full.
+    let Ok(disk) = rustix::fs::statvfs(folder) else { return Ok(()) };
+    let free = disk.f_bavail.saturating_mul(disk.f_frsize);
+    if free >= FREE_NEEDED {
+        return Ok(());
+    }
+    let (needed, free) = (lang.size(FREE_NEEDED), lang.size(free));
+    Err(lang.t(
+        format!("The disk test needs {needed} of free space, only {free} is left."),
+        format!("Tes disk butuh ruang kosong {needed}, sisanya hanya {free}."),
+    ))
+}
+
+/// The file `fio` reads and writes. Removed when it goes out of scope, so also after a panic.
+struct TestFile(PathBuf);
+
+impl TestFile {
+    fn create(folder: &Path, lang: Lang) -> Result<TestFile, String> {
+        let path = folder.join(TEST_FILE);
+        let failed = |e: std::io::Error| {
+            let shown = util::tilde(&path);
+            lang.t(
+                format!("The test file {shown} could not be created ({e})."),
+                format!("File tes {shown} tidak bisa dibuat ({e})."),
+            )
+        };
+        std::fs::create_dir_all(folder).map_err(failed)?;
+        match path.symlink_metadata() {
+            Ok(meta) if !meta.is_file() => {
+                let shown = util::tilde(&path);
+                return Err(lang.t(
+                    format!("Something else is in the place of the test file {shown}. Move it away first."),
+                    format!("Ada hal lain di tempat file tes {shown}. Pindahkan dulu."),
+                ));
+            }
+            // Left by a test that was killed. Never written to again: a hard link would lead the
+            // test into another file.
+            Ok(_) => std::fs::remove_file(&path).map_err(failed)?,
+            Err(_) => {}
+        }
+        // Fails when something appeared at this path in the meantime.
+        std::fs::File::create_new(&path).map_err(failed)?;
+        Ok(TestFile(path))
+    }
+}
+
+impl Drop for TestFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn arguments(test: &Test) -> Vec<String> {
+    let mut args = vec![
+        "--name=sehatop".to_string(),
+        // Only the name: in a longer path fio would take a colon as the start of another file.
+        format!("--filename={TEST_FILE}"),
+        "--size=1G".to_string(),
+        "--direct=1".to_string(),
+        "--ioengine=libaio".to_string(),
+        format!("--rw={}", test.mode),
+        format!("--bs={}", test.block),
+        format!("--iodepth={}", test.depth),
+        format!("--numjobs={}", test.jobs),
+        // As processes, fio's jobs leave our process group and would outlive a cancelled test.
+        "--thread".to_string(),
+        "--group_reporting".to_string(),
+        "--runtime=5".to_string(),
+        "--output-format=json".to_string(),
+    ];
+    match test.write_limit {
+        Some(limit) => args.push(format!("--io_size={limit}M")),
+        None => args.extend(["--time_based".to_string(), "--ramp_time=1".to_string()]),
+    }
+    args
+}
+
+/// Its output, or `None` when it failed or was cancelled.
+fn run_fio(test: &Test, folder: &Path, cancel: &AtomicBool) -> Option<String> {
+    let child = Command::new("fio")
+        .args(arguments(test))
+        .current_dir(folder)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+    let mut fio = Group(child.ok()?);
+    let mut pipe = fio.0.stdout.take()?;
+    // Read in a thread, or fio would wait for us as soon as the pipe is full.
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = pipe.read_to_string(&mut text);
+        let _ = tx.send(text);
+    });
+    let deadline = Instant::now() + LONGEST_TEST;
+    while fio.running() {
+        if Instant::now() > deadline || !wait_until(Instant::now() + Duration::from_millis(100), cancel) {
+            return None;
+        }
+    }
+    let ok = fio.0.wait().is_ok_and(|status| status.success());
+    // It has ended, so the rest of its output arrives at once.
+    rx.recv_timeout(Duration::from_secs(5)).ok().filter(|_| ok)
+}
+
+/// The result of the direction that did something. fio may print notes before the JSON.
+fn parse_fio(text: &str) -> Option<Speed> {
+    let json = &text[text.find('{')?..];
+    let output = serde_json::Deserializer::from_str(json).into_iter::<Value>().next()?.ok()?;
+    let job = output.get("jobs")?.get(0)?;
+    let used = |side: &&Value| side["io_bytes"].as_f64().is_some_and(|bytes| bytes > 0.0);
+    let side = ["read", "write"].iter().filter_map(|name| job.get(name)).find(used)?;
+    let latency = |name: &str| side[name]["mean"].as_f64().filter(|ns| *ns > 0.0);
+    Some(Speed {
+        // fio reports KiB/s, so this is MiB/s although it is shown as MB/s. The older tool stored
+        // it like this, and a better unit would look like a faster disk in the history.
+        mb_s: round1(side["bw"].as_f64()? / 1024.0),
+        iops: side["iops"].as_f64()?.round(),
+        lat_us: latency("clat_ns").or_else(|| latency("lat_ns")).map(|ns| round1(ns / 1000.0)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::super::DISK_TEST_WRITES_GB;
+    use super::*;
+
+    const READ: &str = r#"fio: a note before the result
+{
+  "fio version" : "fio-3.36",
+  "jobs" : [
+    {
+      "jobname" : "sehatop",
+      "read" : {
+        "io_bytes" : 10737418240, "bw" : 2187264, "iops" : 2136.4321,
+        "clat_ns" : { "min" : 100, "max" : 900000, "mean" : 3712345.678 }
+      },
+      "write" : { "io_bytes" : 0, "bw" : 0, "iops" : 0.0, "clat_ns" : { "mean" : 0.0 } }
+    }
+  ]
+}
+"#;
+
+    #[test]
+    fn fio_results_are_read_from_the_side_that_worked() {
+        let speed = parse_fio(READ).unwrap();
+        assert_eq!(speed, Speed { mb_s: 2136.0, iops: 2136.0, lat_us: Some(3712.3) });
+        let write = r#"{"jobs":[{"read":{"io_bytes":0,"bw":0,"iops":0},
+            "write":{"io_bytes":4096,"bw":512,"iops":127.6,"lat_ns":{"mean":7800.0}}}]}"#;
+        assert_eq!(parse_fio(write), Some(Speed { mb_s: 0.5, iops: 128.0, lat_us: Some(7.8) }));
+        let plain = r#"{"jobs":[{"read":{"io_bytes":4096,"bw":1024,"iops":1.0}}]} and more"#;
+        assert_eq!(parse_fio(plain), Some(Speed { mb_s: 1.0, iops: 1.0, lat_us: None }));
+    }
+
+    #[test]
+    fn broken_fio_output_gives_no_result() {
+        let cut = &READ[..READ.len() / 2];
+        let idle = r#"{"jobs":[{"read":{"io_bytes":0},"write":{"io_bytes":0}}]}"#;
+        for text in ["", "fio: engine not found", "{", "{}", r#"{"jobs":[]}"#, r#"{"jobs":7}"#, cut, idle] {
+            assert_eq!(parse_fio(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn settings_match_the_labels_and_the_promised_amount() {
+        let mut written = 1024;
+        for (test, (key, label, _)) in TESTS.iter().zip(DISK_TESTS) {
+            assert_eq!(test.mode.contains("write"), label.starts_with("Write"), "{key}");
+            assert_eq!(test.write_limit.is_some(), label.starts_with("Write"), "{key}");
+            assert_eq!(test.block == "1M", label.contains("large"), "{key}");
+            assert!(key.contains(&format!("Q{}", test.depth)), "{key}");
+            written += test.write_limit.unwrap_or(0) * test.jobs;
+        }
+        assert!(f64::from(written) * 1_048_576.0 <= DISK_TEST_WRITES_GB * 1e9);
+    }
+
+    #[test]
+    fn the_test_file_is_removed_also_after_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("cache/sehatop");
+        let result = std::panic::catch_unwind(|| {
+            let _file = TestFile::create(&folder, Lang::En).unwrap();
+            assert!(folder.join(TEST_FILE).is_file());
+            panic!("on purpose");
+        });
+        assert!(result.is_err());
+        assert!(!folder.join(TEST_FILE).exists());
+    }
+
+    #[test]
+    fn a_leftover_file_is_replaced_and_not_written_to() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("precious"), "keep me").unwrap();
+        fs::hard_link(dir.path().join("precious"), dir.path().join(TEST_FILE)).unwrap();
+        let file = TestFile::create(dir.path(), Lang::En).unwrap();
+        assert_eq!(fs::metadata(&file.0).unwrap().len(), 0);
+        fs::write(&file.0, "test data").unwrap();
+        drop(file);
+        assert_eq!(fs::read_to_string(dir.path().join("precious")).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn anything_but_a_file_in_its_place_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TEST_FILE);
+        fs::write(dir.path().join("precious"), "keep me").unwrap();
+        symlink(dir.path().join("precious"), &path).unwrap();
+        assert!(TestFile::create(dir.path(), Lang::En).is_err());
+        assert!(path.is_symlink());
+        assert_eq!(fs::read_to_string(dir.path().join("precious")).unwrap(), "keep me");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(TestFile::create(dir.path(), Lang::En).is_err());
+        assert!(path.is_dir());
+    }
+}
