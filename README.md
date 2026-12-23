@@ -34,12 +34,12 @@ SSD wear needs `smartmontools` and an NVMe disk. The disk speed test needs `fio`
 
 | Check | Needs attention when |
 |---|---|
-| Cooling | the CPU slows down from heat during a 30-second load test, which you start yourself |
+| Cooling | the CPU reaches 90°C and slows down in a 30-second load test, which you start yourself, or it is at 70°C or more while idle |
 | Battery | it holds less than 60% of what it held when new |
 | Memory | less than 10% is free, more than 90% of the swap is in use, programs have to wait for memory, or Linux had to kill one |
 | Disk | it is 80% full |
 | SSD | it is 70% worn, or reports errors |
-| WiFi | the adapter crashed 10 times or more in 7 days |
+| WiFi | the adapter crashed 10 times or more in 7 days. Only shown for adapters that report crashes in a way sehatop knows |
 | System | a service failed, or the laptop was not shut down properly |
 
 If your laptop doesn't have the hardware or the sensor for a check, that check is not shown.

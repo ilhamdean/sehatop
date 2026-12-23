@@ -36,12 +36,12 @@ Tampilannya berbahasa Inggris. Untuk bahasa Indonesia, jalankan `sehatop --lang 
 
 | Pemeriksaan | Perlu perhatian kalau |
 |---|---|
-| Pendinginan | CPU melambat karena panas saat tes beban 30 detik, yang kamu mulai sendiri |
+| Pendinginan | CPU mencapai 90°C dan melambat saat tes beban 30 detik, yang kamu mulai sendiri, atau suhunya 70°C ke atas saat laptop tidak dipakai |
 | Baterai | kapasitasnya di bawah 60% dari saat baru |
 | Memori | sisa di bawah 10%, lebih dari 90% swap terpakai, program harus menunggu memori, atau Linux terpaksa mematikan program |
 | Disk | terisi 80% |
 | SSD | keausannya 70%, atau melaporkan error |
-| WiFi | adapternya crash 10 kali atau lebih dalam 7 hari |
+| WiFi | adapternya macet 10 kali atau lebih dalam 7 hari. Hanya tampil untuk adapter yang catatan macetnya dikenali sehatop |
 | Sistem | ada layanan yang gagal, atau laptop pernah mati tidak normal |
 
 Kalau laptopmu tidak punya perangkat atau sensor untuk satu pemeriksaan, pemeriksaan itu tidak ditampilkan.

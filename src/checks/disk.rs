@@ -59,11 +59,10 @@ pub(super) fn disk(input: &Input) -> Option<Check> {
 }
 
 fn disk_text(full: bool, urgent: bool, ssd: bool, lang: Lang) -> String {
-    let mut parts =
-        vec![lang.t(
-            "This is the part of the disk that holds the system.",
-            "Ini bagian disk tempat sistem berada.",
-        )];
+    let mut parts = vec![lang.t(
+        "This is the part of the disk that holds the system and your files.",
+        "Ini bagian disk tempat sistem dan file-mu berada.",
+    )];
     if urgent {
         parts.push(lang.t(
             "When it is full, updates fail and programs can't save their work.",
@@ -91,17 +90,15 @@ pub(super) fn trim(input: &Input) -> Option<Check> {
     if disk.rotational != Some(false) || trim.enabled {
         return None;
     }
-    // "may": a disk that is mounted with `discard` does this without the timer.
+    // "may": it depends on the SSD how much this matters.
     let sentence = lang.t("Off, the SSD may get slower", "Mati, SSD bisa jadi lambat");
     let value = lang.t("off", "mati");
     let mut check = Check::new("trim", Level::Suggestion, "TRIM", sentence, value);
     check.detail.text = lang
         .t(
-            "TRIM tells the SSD which blocks are free again. Without it, writing gets slower over time. If \
-             your disk is mounted with the discard option it already does this, and you can ignore this line.",
+            "TRIM tells the SSD which blocks are free again. Without it, writing gets slower over time.",
             "TRIM memberi tahu SSD blok mana yang sudah kosong. Tanpa itu, menulis makin lama makin \
-             lambat. Kalau disk dipasang dengan opsi discard, ini sudah berjalan sendiri dan baris ini \
-             boleh diabaikan.",
+             lambat.",
         )
         .to_string();
     check.detail.actions.push(Action::terminal(
