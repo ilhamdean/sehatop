@@ -6,19 +6,99 @@ use std::time::Duration;
 
 use super::{entries, round, text};
 use crate::model::{Disk, Space, Trim};
-use crate::util::{read_num, run};
+use crate::util::{self, read_num, run};
 
 pub(super) fn disk() -> Disk {
     let sys = Path::new("/sys");
-    Disk { root: root_space(), trim: trim(), ..disk_from(sys, root_disk(sys)) }
+    let mounts = mounts();
+    let system = system_mount(&parse_mounts(&mounts), &home());
+    let block = system.as_ref().and_then(|s| whole_disk(sys, &device_name(s.mount.source)?));
+    Disk {
+        root: system.as_ref().and_then(|s| space_in(&s.folder)),
+        trim: with_discard(trim_timer(), system.is_some_and(|s| s.mount.discards())),
+        ..disk_from(sys, block)
+    }
 }
 
-fn root_disk(sys: &Path) -> Option<String> {
-    whole_disk(sys, &root_device(&text("/proc/self/mounts")?)?)
+/// Not `util::read`: one mounted folder with an odd name must not hide all the others.
+fn mounts() -> String {
+    std::fs::read("/proc/self/mounts").map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
 }
 
-fn root_space() -> Option<Space> {
-    let v = rustix::fs::statvfs("/").ok()?;
+/// `/home` itself is a link on some systems.
+fn home() -> PathBuf {
+    let home = util::home();
+    std::fs::canonicalize(&home).unwrap_or(home)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Mount<'a> {
+    source: &'a str,
+    folder: &'a str,
+    kind: &'a str,
+    options: &'a str,
+}
+
+impl Mount<'_> {
+    /// Room for files on a disk, not an image or a folder in memory.
+    fn is_on_disk(&self) -> bool {
+        let is_image = matches!(self.kind, "squashfs" | "erofs" | "iso9660");
+        let is_pool = matches!(self.kind, "zfs" | "btrfs" | "bcachefs");
+        !is_image && (is_pool || self.source.starts_with("/dev/"))
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.options.split(',').any(|o| o == "ro")
+    }
+
+    /// The file system itself tells the SSD which blocks are free ("discard", "discard=async").
+    fn discards(&self) -> bool {
+        self.options.split(',').any(|o| o == "discard" || o.starts_with("discard="))
+    }
+}
+
+fn parse_mounts(mounts: &str) -> Vec<Mount<'_>> {
+    let parse = |line| {
+        let mut fields = str::split_whitespace(line);
+        Some(Mount {
+            source: fields.next()?,
+            folder: fields.next()?,
+            kind: fields.next()?,
+            options: fields.next()?,
+        })
+    };
+    mounts.lines().filter_map(parse).collect()
+}
+
+/// The file system that fills up when the laptop is used, and a folder on it.
+#[derive(Debug, PartialEq)]
+struct System<'a> {
+    folder: PathBuf,
+    mount: Mount<'a>,
+}
+
+/// Normally `/`. Where the system is a read-only image (Fedora Atomic, SteamOS) `/` is always
+/// full and nobody can change that, so the home folder counts there, or else `/var`.
+fn system_mount<'a>(mounts: &[Mount<'a>], home: &Path) -> Option<System<'a>> {
+    let at = |folder: &Path| {
+        // The deepest mount holds the folder, and of several on one folder the last.
+        let holds = mounts.iter().filter(|m| folder.starts_with(m.folder));
+        let mount = *holds.max_by_key(|m| m.folder.len())?;
+        Some(System { folder: folder.to_path_buf(), mount })
+    };
+    let fills_up = |s: &System| s.mount.is_on_disk() && !s.mount.is_read_only();
+    let root = at(Path::new("/"))?;
+    if fills_up(&root) {
+        return Some(root);
+    }
+    let other = [home, Path::new("/var")].into_iter().filter_map(at).find(fills_up);
+    // Left are a disk that turned read-only after an error and a live system in memory, which
+    // are still worth showing, and images, which are not.
+    other.or_else(|| Some(root).filter(|r| r.mount.is_on_disk() || !r.mount.is_read_only()))
+}
+
+fn space_in(folder: &Path) -> Option<Space> {
+    let v = rustix::fs::statvfs(folder).ok()?;
     space(v.f_frsize, v.f_blocks, v.f_bfree, v.f_bavail)
 }
 
@@ -35,14 +115,8 @@ fn space(block_size: u64, blocks: u64, free: u64, available: u64) -> Option<Spac
     })
 }
 
-/// Kernel name of the device mounted at `/`, e.g. "nvme0n1p3" or "dm-0".
-fn root_device(mounts: &str) -> Option<String> {
-    // Later lines are mounted over earlier ones.
-    let source = mounts.lines().rev().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let source = fields.next()?;
-        (fields.next()? == "/").then_some(source)
-    })?;
+/// Kernel name of a mounted device, e.g. "nvme0n1p3" or "dm-0".
+fn device_name(source: &str) -> Option<String> {
     if !source.starts_with("/dev/") {
         return None;
     }
@@ -89,7 +163,10 @@ fn disks_below(sys: &Path, name: &str) -> Option<BTreeSet<String>> {
 /// `/`, its partitions and the volumes on it. Every built-in disk if that one is unknown.
 pub(super) fn own_devices() -> BTreeSet<String> {
     let sys = Path::new("/sys");
-    own_devices_in(sys, root_disk(sys).as_deref())
+    let mounts = mounts();
+    let system = system_mount(&parse_mounts(&mounts), &home());
+    let root = system.and_then(|s| whole_disk(sys, &device_name(s.mount.source)?));
+    own_devices_in(sys, root.as_deref())
 }
 
 fn own_devices_in(sys: &Path, root: Option<&str>) -> BTreeSet<String> {
@@ -165,7 +242,15 @@ fn disk_temp(sys: &Path, block: Option<&str>) -> Option<f64> {
     if nvme.next().is_some() { None } else { read(only) }
 }
 
-fn trim() -> Option<Trim> {
+/// A file system that discards by itself needs no timer.
+fn with_discard(timer: Option<Trim>, discards: bool) -> Option<Trim> {
+    if discards && !timer.as_ref().is_some_and(|t| t.enabled) {
+        return Some(Trim { enabled: true, schedule: None });
+    }
+    timer
+}
+
+fn trim_timer() -> Option<Trim> {
     let out = run(
         &[
             "systemctl",
@@ -334,12 +419,56 @@ mod tests {
         }
     }
 
+    /// The folder that is measured, and the source of its file system.
+    fn measured(mounts: &str) -> Option<(String, String)> {
+        let system = system_mount(&parse_mounts(mounts), Path::new("/var/home/x"))?;
+        Some((system.folder.to_str()?.to_string(), system.mount.source.to_string()))
+    }
+
     #[test]
-    fn root_device_is_the_last_mount_on_slash() {
-        let mounts = "rootfs / rootfs rw 0 0\n/dev/nvme9n9p9 / btrfs rw,subvol=/root 0 0\n";
-        assert_eq!(root_device(mounts).as_deref(), Some("nvme9n9p9"));
-        assert_eq!(root_device("overlay / overlay rw 0 0"), None);
-        assert_eq!(root_device(""), None);
+    fn a_normal_root_is_measured_as_it_is() {
+        for (root, source) in [
+            ("/dev/nvme0n1p3 / ext4 rw,noatime,errors=remount-ro 0 0", "/dev/nvme0n1p3"),
+            ("/dev/nvme0n1p3 / btrfs rw,compress=zstd:1,subvol=/root 0 0", "/dev/nvme0n1p3"),
+            ("/dev/mapper/luks-1 / xfs rw 0 0", "/dev/mapper/luks-1"),
+            ("rpool/ROOT/main / zfs rw,xattr,posixacl 0 0", "rpool/ROOT/main"),
+            // Mounted over an earlier one.
+            ("rootfs / rootfs rw 0 0\n/dev/sda2 / ext4 rw 0 0", "/dev/sda2"),
+            // Turned read-only after an error, a container, and a live system in memory.
+            ("/dev/sda2 / ext4 ro,errors=remount-ro 0 0", "/dev/sda2"),
+            ("overlay / overlay rw,lowerdir=/a 0 0", "overlay"),
+        ] {
+            assert_eq!(measured(root), Some(("/".into(), source.into())), "{root}");
+        }
+        let home_apart = "/dev/sda2 / ext4 rw 0 0\n/dev/sdb1 /var/home ext4 rw 0 0";
+        assert_eq!(measured(home_apart), Some(("/".into(), "/dev/sda2".into())));
+    }
+
+    #[test]
+    fn a_read_only_image_is_not_measured() {
+        let atomic = "\
+composefs / overlay ro,relatime,lowerdir+=/run/ostree/.private/cfsroot-lower 0 0
+/dev/dm-0 /sysroot btrfs ro,discard=async,subvol=/root 0 0
+/dev/dm-0 /var btrfs rw,discard=async,subvol=/var 0 0
+/dev/dm-0 /var/home btrfs rw,discard=async,subvol=/home 0 0
+tmpfs /tmp tmpfs rw 0 0";
+        assert_eq!(measured(atomic), Some(("/var/home/x".into(), "/dev/dm-0".into())));
+        let two_systems =
+            "/dev/sda4 / btrfs ro 0 0\n/dev/sda6 /var ext4 rw 0 0\n/dev/sda8 /var/home ext4 rw 0 0";
+        assert_eq!(measured(two_systems), Some(("/var/home/x".into(), "/dev/sda8".into())));
+        let home_on_a_server = "none / tmpfs rw 0 0\nnas:/h /var/home nfs rw 0 0\n/dev/sda6 /var ext4 rw 0 0";
+        assert_eq!(measured(home_on_a_server), Some(("/var".into(), "/dev/sda6".into())));
+        assert_eq!(measured("/dev/loop0 / squashfs ro 0 0"), None);
+        assert_eq!(measured("composefs / overlay ro 0 0\ntmpfs /var tmpfs rw 0 0"), None);
+        assert_eq!(measured(""), None);
+        assert_eq!(measured("odd line\n\n"), None);
+    }
+
+    #[test]
+    fn device_names() {
+        assert_eq!(device_name("/dev/nvme9n9p9").as_deref(), Some("nvme9n9p9"));
+        assert_eq!(device_name("rpool/ROOT/main"), None);
+        assert_eq!(device_name("overlay"), None);
     }
 
     #[test]
@@ -416,5 +545,20 @@ mod tests {
         assert_eq!(parse_trim(""), None);
         assert_eq!(parse_schedule("{ OnCalendar=*-*-* 00:00:00 ; }").as_deref(), Some("daily"));
         assert_eq!(parse_schedule("{ OnCalendar=*-*-01 03:00:00 ; }").as_deref(), Some("*-*-01 03:00:00"));
+    }
+
+    #[test]
+    fn a_file_system_that_discards_needs_no_timer() {
+        let discards = |options| {
+            let line = format!("/dev/sda2 / btrfs {options} 0 0");
+            parse_mounts(&line)[0].discards()
+        };
+        assert!(discards("rw,discard=async,subvol=/") && discards("rw,discard") && !discards("rw,nodiscard"));
+        let (on, off) = (Trim { enabled: true, schedule: Some("weekly".into()) }, Trim::default());
+        assert_eq!(with_discard(Some(on.clone()), true), Some(on));
+        assert_eq!(with_discard(Some(off.clone()), true), Some(Trim { enabled: true, schedule: None }));
+        assert_eq!(with_discard(None, true), Some(Trim { enabled: true, schedule: None }));
+        assert_eq!(with_discard(Some(off.clone()), false), Some(off));
+        assert_eq!(with_discard(None, false), None);
     }
 }
