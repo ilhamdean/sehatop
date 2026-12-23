@@ -311,12 +311,12 @@ impl Runtime {
 
     fn terminal(&mut self, command: &str) -> io::Result<Event> {
         let lang = self.lang;
-        let ok = self.screen.lend(|| {
-            let ok = run_visibly(command, lang);
+        let result = self.screen.lend(|| {
+            let result = run_visibly(command, lang);
             wait_for_enter(lang);
-            ok
+            result
         })?;
-        Ok(Event::TerminalDone(ok))
+        Ok(Event::TerminalDone(result))
     }
 
     fn clean_in_terminal(&mut self, commands: Vec<(&'static str, String)>) -> io::Result<Event> {

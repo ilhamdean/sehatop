@@ -89,11 +89,11 @@ pub enum Event {
     Saved(Result<Entry, String>),
     Scan(ScanEvent),
     Clean(CleanEvent),
-    CleanedInTerminal(Vec<(&'static str, bool)>),
-    /// `Err` holds a sentence for the user.
+    /// `Err` holds a sentence for the user, also below.
+    CleanedInTerminal(Vec<(&'static str, Result<(), String>)>),
     Applied(Result<(), String>),
-    /// A command in the real terminal ended; `false` when it failed.
-    TerminalDone(bool),
+    /// A command in the real terminal ended.
+    TerminalDone(Result<(), String>),
     SmartRead(Result<Smart, String>),
     StressSample(Sample),
     /// The result and its verdict; `None` when the user stopped it.
@@ -469,7 +469,7 @@ impl App {
             ActionKind::ReadSmart { device } => {
                 let note = lang.t(
                     "Reads what the SSD recorded about itself. It asks for your password.",
-                    "Membaca catatan kondisi dari SSD-nya sendiri. Nanti diminta password.",
+                    "Membaca catatan kondisi dari SSD-nya sendiri. Nanti diminta kata sandi.",
                 );
                 let command = format!("sudo smartctl -j -a {device}");
                 Dialog::new(action.label, note.into(), run, Confirm::ReadSmart(device)).command(command)
@@ -612,17 +612,14 @@ impl App {
                 self.after_cleaning(effects)
             }
             Event::CleanedInTerminal(results) => {
-                self.cleanup.on_terminal(&results, lang);
+                self.cleanup.on_terminal(results, lang);
                 self.after_cleaning(Vec::new())
             }
             Event::Applied(result) => {
                 self.applying = false;
                 self.finished(result)
             }
-            Event::TerminalDone(true) => self.finished(Ok(())),
-            Event::TerminalDone(false) => {
-                self.finished(Err(lang.t("The command did not finish", "Perintahnya tidak selesai").into()))
-            }
+            Event::TerminalDone(result) => self.finished(result),
             Event::SmartRead(Ok(smart)) => {
                 self.say(Tone::Good, lang.t("Done", "Selesai"));
                 save("smart", &smart)
@@ -1039,7 +1036,7 @@ mod tests {
         let page = lines(&render(&mut a, 80, 24));
         assert_eq!(page[22], "   asusctl did not answer");
         a.on_event(Event::ReadingsDone);
-        assert_eq!(a.on_event(Event::TerminalDone(true)), [Effect::Read]);
+        assert_eq!(a.on_event(Event::TerminalDone(Ok(()))), [Effect::Read]);
         assert_eq!(a.message(), Some((Tone::Good, "Done".into())));
 
         assert!(a.on_event(Event::Saved(Err("Permission denied".into()))).is_empty());
@@ -1061,6 +1058,10 @@ mod tests {
             key(&mut a, KeyCode::Char('2'));
             let page = lines(&render(&mut a, 80, 24)).join("\n");
             assert!(page.contains("sudo smartctl -j -a /dev/nvme0"), "{page}");
+            assert!(
+                page.contains(lang.t("It asks for your password.", "Nanti diminta kata sandi.")),
+                "{page}"
+            );
             assert_eq!(key(&mut a, KeyCode::Enter), [Effect::ReadSmart("/dev/nvme0".into())]);
         }
     }

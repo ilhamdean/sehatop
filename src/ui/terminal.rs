@@ -89,14 +89,26 @@ fn restore_on_panic() {
 }
 
 /// Run a command where the user can see it and type a password. Call this inside `Screen::lend`.
-pub fn run_visibly(command: &str, lang: Lang) -> bool {
+/// `Err` holds a sentence for the user.
+pub fn run_visibly(command: &str, lang: Lang) -> Result<(), String> {
     say(&format!("\n$ {command}\n"));
-    let status = Command::new("sh").arg("-c").arg(command).status();
-    let ok = status.is_ok_and(|s| s.success());
-    if !ok {
-        say(&format!("\n{}", lang.t("The command did not finish.", "Perintahnya tidak selesai.")));
+    let result = run_in_shell(command, lang);
+    if let Err(why) = &result {
+        say(&format!("\n{why}."));
     }
-    ok
+    result
+}
+
+fn run_in_shell(command: &str, lang: Lang) -> Result<(), String> {
+    let status = Command::new("sh").arg("-c").arg(command).status();
+    // Without a code it was stopped, for example with Ctrl+C.
+    match status.ok().and_then(|s| s.code()) {
+        Some(0) => Ok(()),
+        Some(_) => {
+            Err(lang.t("The command ended with an error", "Perintahnya berhenti karena kesalahan").into())
+        }
+        None => Err(lang.t("The command did not finish", "Perintahnya tidak selesai").into()),
+    }
 }
 
 /// The same for a command whose output is for the app. What it says to the user stays visible.
@@ -139,5 +151,19 @@ fn read_until_enter() -> io::Result<()> {
         {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lang::Lang::{En, Id};
+
+    #[test]
+    fn an_error_is_not_called_unfinished() {
+        assert_eq!(run_in_shell("true", En), Ok(()));
+        assert_eq!(run_in_shell("exit 3", En), Err("The command ended with an error".into()));
+        assert_eq!(run_in_shell("exit 3", Id), Err("Perintahnya berhenti karena kesalahan".into()));
+        assert_eq!(run_in_shell("kill -INT $$", En), Err("The command did not finish".into()));
     }
 }

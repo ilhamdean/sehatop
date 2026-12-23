@@ -263,9 +263,9 @@ impl CleanUp {
         vec![Effect::CleanInTerminal(commands)]
     }
 
-    pub fn on_terminal(&mut self, results: &[(&'static str, bool)], lang: Lang) {
-        for (key, _) in results.iter().filter(|(_, ok)| *ok) {
-            self.set_state(key, State::Done);
+    pub fn on_terminal(&mut self, results: Vec<(&'static str, Result<(), String>)>, lang: Lang) {
+        for (key, result) in results {
+            self.set_state(key, result.map_or_else(State::Failed, |()| State::Done));
         }
         self.finish(lang);
     }
@@ -661,7 +661,7 @@ mod tests {
         );
         assert!(!key(&mut a, KeyCode::Char('q')).contains(&Effect::Quit));
 
-        assert_eq!(a.on_event(Event::CleanedInTerminal(vec![("journal", true)])), [Effect::Read]);
+        assert_eq!(a.on_event(Event::CleanedInTerminal(vec![("journal", Ok(()))])), [Effect::Read]);
         let shown = page(&mut a);
         // 14.1 + 3.8 + 5.4; the line that failed doesn't count.
         assert!(shown[3].starts_with("   23.3 GB freed"), "{shown:#?}");
@@ -687,13 +687,14 @@ mod tests {
             a.on_event(Event::Clean(CleanEvent::Finished(key, Ok(()))));
         }
         a.on_event(Event::Clean(CleanEvent::AllDone));
-        a.on_event(Event::CleanedInTerminal(vec![("journal", false)]));
+        let error = "The command ended with an error".to_string();
+        a.on_event(Event::CleanedInTerminal(vec![("journal", Err(error))]));
         let mut disk = a.data.disk.clone().unwrap();
         disk.root = Some(Space { total: 493, used: 322_400_000_000, free: 137_600_000_000, pct: 70.0 });
         a.on_event(Event::Reading(Reading::Disk(disk)));
         let shown = page(&mut a);
         assert!(shown[3].starts_with("   28.6 GB freed") && shown[3].ends_with("138 GB free now"));
-        assert!(shown[11].starts_with("   [ ] System logs         The command did not finish"));
+        assert!(shown[11].starts_with("   [ ] System logs         The command ended with an error"));
         // Finished lines can't be ticked again, so Enter has nothing to do.
         key(&mut a, KeyCode::Home);
         key(&mut a, KeyCode::Char(' '));
