@@ -99,7 +99,7 @@ pub fn draw(app: &App, c: &mut Canvas) {
     }
 }
 
-pub fn title(c: &mut Canvas, text: &str, level: Level, urgent: bool) {
+fn title(c: &mut Canvas, text: &str, level: Level, urgent: bool) {
     draw_mark(c, 3, level, urgent);
     c.put_fit(NAME, 3, text, c.right_edge(), Style::new().add_modifier(Modifier::BOLD));
 }

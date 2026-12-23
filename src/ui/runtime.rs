@@ -69,15 +69,48 @@ impl Jobs {
         jobs.push(Job { cancel, thread: thread::spawn(work) });
     }
 
-    /// Ask everything to stop and wait for it, but not forever.
+    /// Ask everything to stop and wait for it, but not forever. Quitting and a signal may do this
+    /// at the same time, and neither may end the process early. So the jobs stay in the list until
+    /// they are really over.
     fn stop(&self) {
-        let jobs = std::mem::take(&mut *self.lock());
-        for job in &jobs {
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while self.still_running() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn still_running(&self) -> bool {
+        let mut jobs = self.lock();
+        jobs.retain(|job| !job.thread.is_finished());
+        for job in jobs.iter() {
             job.cancel.store(true, Relaxed);
         }
-        let deadline = Instant::now() + STOP_TIMEOUT;
-        while jobs.iter().any(|job| !job.thread.is_finished()) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
+        !jobs.is_empty()
+    }
+}
+
+/// The answer of a thread. It is sent when this goes out of scope, so also after a panic: whoever
+/// waits for the work always hears that it is over.
+struct Reply {
+    tx: Sender<Event>,
+    event: Option<Event>,
+}
+
+impl Reply {
+    /// `failed` is sent if the work never gets to `send`.
+    fn new(tx: &Sender<Event>, failed: Event) -> Reply {
+        Reply { tx: tx.clone(), event: Some(failed) }
+    }
+
+    fn send(mut self, event: Event) {
+        self.event = Some(event);
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if let Some(event) = self.event.take() {
+            let _ = self.tx.send(event);
         }
     }
 }
@@ -211,10 +244,10 @@ impl Runtime {
             Effect::Scan => self.scan(),
             Effect::Clean(items) => self.clean(items),
             Effect::Apply(commands) => {
-                let (tx, lang) = (self.tx.clone(), self.lang);
-                thread::spawn(move || {
-                    let _ = tx.send(Event::Applied(apply(&commands, lang)));
-                });
+                let lang = self.lang;
+                let failed = lang.t("This did not work, please try again", "Ini tidak berhasil, coba lagi");
+                let reply = Reply::new(&self.tx, Event::Applied(Err(failed.into())));
+                thread::spawn(move || reply.send(Event::Applied(apply(&commands, lang))));
             }
             Effect::StressTest => self.stress_test(),
             Effect::DiskTest => self.disk_test(),
@@ -281,7 +314,7 @@ impl Runtime {
     }
 
     fn stress_test(&mut self) {
-        let cancel = self.new_test();
+        let (cancel, reply) = self.new_test();
         let (tx, lang, stop) = (self.tx.clone(), self.lang, cancel.clone());
         self.jobs.start(cancel, move || {
             let result = bench::cpu_stress(STRESS_SECONDS, COOLDOWN_SECONDS, &stop, |sample| {
@@ -289,24 +322,30 @@ impl Runtime {
             });
             let stopped = result.cancelled || stop.load(Relaxed);
             let verdict = bench::verdict(&result, lang);
-            let _ = tx.send(Event::StressDone((!stopped).then_some((result, verdict))));
+            reply.send(Event::StressDone((!stopped).then_some((result, verdict))));
         });
     }
 
     fn disk_test(&mut self) {
-        let cancel = self.new_test();
+        let (cancel, reply) = self.new_test();
         let (tx, lang, stop) = (self.tx.clone(), self.lang, cancel.clone());
         self.jobs.start(cancel, move || {
             let result = bench::disk_speed(&stop, lang, |index, speed| {
                 let _ = tx.send(Event::DiskResult(index, speed));
             });
-            let _ = tx.send(Event::DiskDone((!stop.load(Relaxed)).then_some(result)));
+            reply.send(match result {
+                _ if stop.load(Relaxed) => Event::DiskDone(None),
+                Ok(data) => Event::DiskDone(Some(data)),
+                Err(why) => Event::TestFailed(why),
+            });
         });
     }
 
-    fn new_test(&mut self) -> Arc<AtomicBool> {
+    /// The flag that stops this test, and its answer.
+    fn new_test(&mut self) -> (Arc<AtomicBool>, Reply) {
         self.test = Arc::default();
-        self.test.clone()
+        let failed = self.lang.t("The test ended with an error.", "Tesnya berhenti karena kesalahan.");
+        (self.test.clone(), Reply::new(&self.tx, Event::TestFailed(failed.into())))
     }
 
     fn terminal(&mut self, command: &str) -> io::Result<Event> {
@@ -421,7 +460,7 @@ mod tests {
         let jobs = Jobs::default();
         let cleaned = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
-        let (stop, flag) = (cancel.clone(), cleaned.clone());
+        let (stop, flag, cancel_seen) = (cancel.clone(), cleaned.clone(), cancel.clone());
         jobs.start(cancel, move || {
             while !stop.load(Relaxed) {
                 thread::sleep(Duration::from_millis(1));
@@ -429,7 +468,30 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
             flag.store(true, Relaxed);
         });
+        // Quitting and a signal at the same time: both have to wait.
+        let first = jobs.clone();
+        let first = thread::spawn(move || first.stop());
+        while !cancel_seen.load(Relaxed) {
+            thread::sleep(Duration::from_millis(1));
+        }
         drop(StopOnDrop(jobs));
         assert!(cleaned.load(Relaxed));
+        assert!(first.join().is_ok());
+    }
+
+    #[test]
+    fn a_page_that_waits_gets_an_answer_even_after_a_panic() {
+        let (tx, rx) = channel();
+        let failed = || Event::Applied(Err("failed".into()));
+        let reply = Reply::new(&tx, failed());
+        let thread = thread::spawn(move || {
+            let _reply = reply;
+            panic!("a test of a broken thread");
+        });
+        assert!(thread.join().is_err());
+        assert_eq!(rx.try_recv(), Ok(failed()));
+
+        Reply::new(&tx, failed()).send(Event::Applied(Ok(())));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Event::Applied(Ok(()))], "exactly one");
     }
 }

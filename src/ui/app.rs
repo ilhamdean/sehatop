@@ -100,7 +100,9 @@ pub enum Event {
     StressDone(Option<(StressResult, String)>),
     DiskResult(usize, Option<Speed>),
     /// `None` when the user stopped it.
-    DiskDone(Option<Result<Value, String>>),
+    DiskDone(Option<Value>),
+    /// The running test ended without a result; the sentence tells the user why.
+    TestFailed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -547,13 +549,15 @@ impl App {
             }
             Confirm::Terminal(command) => vec![Effect::Terminal(command)],
             Confirm::ReadSmart(device) => vec![Effect::ReadSmart(device)],
-            Confirm::StressTest => self.start_test(TestRun::stress, Effect::StressTest),
-            Confirm::DiskTest => self.start_test(TestRun::disk, Effect::DiskTest),
+            Confirm::StressTest => {
+                let limit = self.open_check().and_then(|check| check.detail.temperature_limit);
+                self.start_test(TestRun::stress(limit), Effect::StressTest)
+            }
+            Confirm::DiskTest => self.start_test(TestRun::disk(), Effect::DiskTest),
         }
     }
 
-    fn start_test(&mut self, make: fn(&Check) -> TestRun, effect: Effect) -> Vec<Effect> {
-        let Some(test) = self.open_check().map(make) else { return Vec::new() };
+    fn start_test(&mut self, test: TestRun, effect: Effect) -> Vec<Effect> {
         self.test = Some(test);
         self.work_begins();
         vec![effect]
@@ -591,6 +595,10 @@ impl App {
                 Vec::new()
             }
             Event::Saved(Ok(entry)) => {
+                // Today's numbers are saved without anybody asking, so nobody waits to hear it.
+                if matches!(entry.kind.as_str(), "stress" | "disk") {
+                    self.say(Tone::Good, lang.t("Saved to the history", "Tersimpan di riwayat"));
+                }
                 self.entries.push(entry);
                 vec![Effect::Refresh]
             }
@@ -654,16 +662,13 @@ impl App {
                 effects.extend(self.finish_test(verdict));
                 effects
             }
-            Event::DiskDone(Some(Ok(data))) => {
-                let text = lang.t(
-                    "The test is finished and saved to the history.",
-                    "Tes selesai dan disimpan di riwayat.",
-                );
+            Event::DiskDone(Some(data)) => {
+                let text = lang.t("The test is finished.", "Tesnya sudah selesai.");
                 let mut effects = vec![Effect::Save { kind: "disk", data }];
                 effects.extend(self.finish_test(text.into()));
                 effects
             }
-            Event::DiskDone(Some(Err(why))) => self.finish_test(why),
+            Event::TestFailed(why) => self.finish_test(why),
         }
     }
 
