@@ -38,7 +38,7 @@ Tampilannya berbahasa Inggris. Untuk bahasa Indonesia, jalankan `sehatop --lang 
 |---|---|
 | Pendinginan | CPU melambat karena panas saat tes beban 30 detik, yang kamu mulai sendiri |
 | Baterai | kapasitasnya di bawah 60% dari saat baru |
-| Memori | sisa di bawah 10%, lebih dari separuh swap terpakai, atau Linux terpaksa mematikan program karena memori habis |
+| Memori | sisa di bawah 10%, lebih dari 90% swap terpakai, atau Linux terpaksa mematikan program karena memori habis |
 | Disk | terisi 80% |
 | SSD | keausannya 70%, atau melaporkan error |
 | WiFi | adapternya crash 10 kali atau lebih dalam 7 hari |

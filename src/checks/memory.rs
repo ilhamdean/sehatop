@@ -7,8 +7,9 @@ const LOW: f64 = 0.10;
 /// Percent of the last 5 minutes in which something waited for memory. Zero is normal, and from
 /// 5 on it can be felt.
 const WAITING: f64 = 5.0;
-/// Swap is the overflow. Half of it in use means that memory was short for a while.
-const SWAP_USED: f64 = 50.0;
+/// Swap is the overflow. Linux leaves unused things there for days, so a well filled swap alone is
+/// no problem. From 90% on systemd starts to close programs.
+const SWAP_USED: f64 = 90.0;
 
 pub(super) fn memory(input: &Input) -> Option<Check> {
     let lang = input.lang;
@@ -63,10 +64,10 @@ pub(super) fn memory(input: &Input) -> Option<Check> {
     }
     if is_swapping {
         problems.push((
-            lang.t("Swap is more than half full", "Swap terisi lebih dari separuh").to_string(),
+            lang.t("Swap is almost full", "Swap hampir penuh").to_string(),
             lang.t(
-                "Swap is the slow overflow for when memory is full, and more than half of it is in use.",
-                "Swap adalah cadangan yang lambat saat memori penuh, dan lebih dari separuhnya terpakai.",
+                "Swap is the slow overflow for when memory is full. Once it is full too, programs get closed.",
+                "Swap adalah cadangan yang lambat saat memori penuh. Kalau ikut penuh, program akan ditutup.",
             )
             .to_string(),
         ));
@@ -149,8 +150,8 @@ mod tests {
         assert_eq!(result(&with(|m| m.available = Some(1_599_999_999))), bad("Almost full, 1.6 GB free"));
         assert_eq!(result(&with(|m| m.psi_mem_avg300 = Some(5.0))), good("8.0 GB"));
         assert_eq!(result(&with(|m| m.psi_mem_avg300 = Some(5.1))), bad("Programs wait for memory"));
-        assert_eq!(result(&with(|m| m.swap_free = Some(500))), good("8.0 GB"));
-        assert_eq!(result(&with(|m| m.swap_free = Some(499))), bad("Swap is more than half full"));
+        assert_eq!(result(&with(|m| m.swap_free = Some(100))), good("8.0 GB"));
+        assert_eq!(result(&with(|m| m.swap_free = Some(99))), bad("Swap is almost full"));
     }
 
     #[test]

@@ -36,7 +36,7 @@ SSD wear needs `smartmontools`, and the disk speed test needs `fio`. Everything 
 |---|---|
 | Cooling | the CPU slows down from heat during a 30-second load test, which you start yourself |
 | Battery | it holds less than 60% of what it held when new |
-| Memory | less than 10% is free, more than half of the swap is in use, or Linux had to kill a program to free memory |
+| Memory | less than 10% is free, more than 90% of the swap is in use, or Linux had to kill a program to free memory |
 | Disk | it is 80% full |
 | SSD | it is 70% worn, or reports errors |
 | WiFi | the adapter crashed 10 times or more in 7 days |
