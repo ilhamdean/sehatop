@@ -77,7 +77,8 @@ fn my_place() -> Place {
 /// Start with a copy of the older tool's history when there is none yet.
 fn adopt(place: &Place) -> std::io::Result<()> {
     let Some(older) = place.older.as_ref().filter(|p| p.is_file()) else { return Ok(()) };
-    if place.file.exists() {
+    // Not `exists`: a link counts too, even when the drive it points to is not there right now.
+    if place.file.symlink_metadata().is_ok() {
         return Ok(());
     }
     if let Some(dir) = place.file.parent() {
@@ -87,11 +88,25 @@ fn adopt(place: &Place) -> std::io::Result<()> {
     let copy = place.file.with_extension(format!("{}.tmp", std::process::id()));
     let copied = fs::copy(older, &copy)
         .and_then(|_| File::open(&copy)?.sync_all())
-        .and_then(|()| fs::rename(&copy, &place.file));
-    if copied.is_err() {
-        let _ = fs::remove_file(&copy);
-    }
+        .and_then(|()| put_in_place(&copy, &place.file));
+    // Still there when something went wrong or when somebody else was faster.
+    let _ = fs::remove_file(&copy);
     copied
+}
+
+/// Give the copy its real name, but never in the place of a history that another first start has
+/// put there in the meantime.
+fn put_in_place(copy: &Path, file: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    if renameat_with(CWD, copy, CWD, file, RenameFlags::NOREPLACE).is_ok() {
+        return Ok(());
+    }
+    // Either the name is taken, or this file system (NFS, for one) doesn't know the flag. A hard
+    // link never replaces anything either, and it tells which of the two it was.
+    match fs::hard_link(copy, file) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        linked => linked,
+    }
 }
 
 /// All entries, oldest first. Lines that can't be read are skipped, and so are entries from the
@@ -647,6 +662,36 @@ mod tests {
         append_to(&place, "snapshot", json!({})).unwrap();
         let kinds: Vec<String> = load_from(&place).into_iter().map(|e| e.kind).collect();
         assert_eq!(kinds, ["smart", "snapshot"]);
+    }
+
+    /// Two first starts at once: the slower one must not take away what the faster one has saved.
+    #[test]
+    fn a_copy_never_replaces_a_history() {
+        let home = tempfile::tempdir().unwrap();
+        let (copy, file) = (home.path().join("copy"), home.path().join("history.jsonl"));
+        write(&copy, "older");
+        put_in_place(&copy, &file).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "older");
+        write(&file, "older and newer");
+        write(&copy, "older");
+        put_in_place(&copy, &file).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "older and newer");
+    }
+
+    #[test]
+    fn a_link_to_a_history_elsewhere_stays_a_link() {
+        let home = tempfile::tempdir().unwrap();
+        let place = place(None, home.path());
+        write(place.older.as_ref().unwrap(), OLD_LINE);
+        // Points to a drive that is not there right now.
+        let elsewhere = home.path().join("drive.jsonl");
+        fs::create_dir_all(place.file.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &place.file).unwrap();
+        assert_eq!(load_from(&place), []);
+        assert_eq!(fs::read_link(&place.file).unwrap(), elsewhere);
+        append_to(&place, "snapshot", json!({})).unwrap();
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap().lines().count(), 1);
+        assert_eq!(fs::read_dir(place.file.parent().unwrap()).unwrap().count(), 1, "no copy is left");
     }
 
     #[test]
