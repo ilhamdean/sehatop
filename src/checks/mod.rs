@@ -404,11 +404,15 @@ mod tests {
             (92.0, Some(4100), Some(3000), Some(0)),
             (99.0, Some(4100), Some(3000), None),
             (92.0, None, None, None),
+            (97.0, None, Some(3000), Some(50)),
         ] {
             let data = json!({"max_temp_c": max, "start_mhz": start, "avg_mhz_late": late,
                 "throttle_events": events, "avg_w": 128.4});
             all.push((sample(), vec![entry("2026-12-20", "stress", data)]));
         }
+        // Without the key, as the older tool wrote it.
+        let old = json!({"max_temp_c": 92, "avg_mhz_late": 3000, "avg_w": 80});
+        all.push((sample(), vec![entry("2026-12-20", "stress", old)]));
         for smart in [
             json!({"percentage_used": 4, "tb_written": 1234.5, "unsafe_shutdowns": 12345}),
             json!({"percentage_used": 45, "available_spare": 15}),

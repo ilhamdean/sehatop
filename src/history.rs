@@ -239,12 +239,18 @@ fn snapshot_due_at(entries: &[Entry], now: DateTime<FixedOffset>) -> bool {
 
 // ---------------------------------------------------------------- picking entries
 
-/// Load tests that ran to the end and measured a temperature, with their highest one.
+/// Below this many seconds a load test can end before the heatsink is warm, and then even a laptop
+/// with blocked fans looks cool. `sehatop stress -s 5` stores such a test.
+const FULL_TEST_S: f64 = 20.0;
+
+/// Load tests that ran long enough and measured a temperature, with their highest one. An entry
+/// that doesn't say how long it took counts as a full one.
 pub(crate) fn load_tests(entries: &[Entry]) -> Vec<(&Entry, f64)> {
     entries
         .iter()
         .filter(|e| e.kind == "stress")
         .filter(|e| e.data.get("cancelled").and_then(Value::as_bool) != Some(true))
+        .filter(|e| e.num("seconds").is_none_or(|s| s >= FULL_TEST_S))
         .filter_map(|e| Some((e, e.num("max_temp_c")?)))
         .collect()
 }
@@ -948,6 +954,8 @@ mod tests {
             .map(|day| entry(&format!("2026-12-{day:02}"), "stress", json!({"max_temp_c": 70 + day})))
             .collect();
         entries.push(entry("2026-12-21", "stress", json!({"max_temp_c": 99, "cancelled": true})));
+        // Too short to get hot, so it would look like a big improvement.
+        entries.push(entry("2026-12-22", "stress", json!({"max_temp_c": 60, "seconds": 5})));
         let heat = trend(&entries, Topic::Heat);
         assert_eq!((heat.before, heat.now.as_deref()), (pair("89°C", "19 Dec"), Some("90°C")));
         assert_eq!((heat.bars.len(), heat.bars[0].0.as_str()), (14, "7"));
