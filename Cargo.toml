@@ -1,0 +1,37 @@
+[package]
+name = "sehatop"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Checks the health of a Linux laptop from the terminal"
+license = "MIT"
+repository = "https://github.com/ilhamdean/sehatop"
+keywords = ["laptop", "battery", "thermal", "tui", "linux"]
+categories = ["command-line-utilities", "hardware-support"]
+include = ["src/**", "LICENSE", "README.md", "CHANGELOG.md"]
+
+[dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+clap = { version = "4.6", features = ["derive"] }
+ratatui = "0.30.2"
+regex-lite = "0.1.9"
+rustix = { version = "1.1", features = ["fs", "process"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+signal-hook = "0.3"
+terminal-colorsaurus = "1.0"
+
+[dev-dependencies]
+insta = "1.49"
+tempfile = "3"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
