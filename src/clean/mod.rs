@@ -1,8 +1,8 @@
 //! What takes up space, and how to get it back.
 //!
-//! Only things that can be rebuilt or downloaded again can be cleaned from here, plus old system
-//! logs and the trash, which are never ticked for the user. Docker volumes, stopped containers,
-//! AI models, Flatpak and Steam are listed so the user knows, and never deleted.
+//! Only things that can be rebuilt or downloaded again can be cleaned from here, plus unused Docker
+//! images, old system logs and the trash, which are never ticked for the user. Docker volumes,
+//! stopped containers, AI models, Flatpak and Steam are listed so the user knows, and never deleted.
 
 mod cargo;
 mod remove;
@@ -99,14 +99,23 @@ fn item(key: &'static str, lang: Lang, job: Option<Job>) -> Item {
     let (name, note) = match key {
         "rust" => (("Rust build output", "Hasil build Rust"), NEXT_BUILD),
         "docker-build" => (("Docker build cache", "Cache Docker"), NEXT_BUILD),
-        "docker-images" => (("Docker images", "Image Docker"), AGAIN),
+        // Not `AGAIN`: images that were built, saved or loaded here can't simply be downloaded.
+        "docker-images" => (
+            ("Docker images", "Image Docker"),
+            ("Gone until downloaded or built again", "Hilang sampai diunduh atau dibuat lagi"),
+        ),
         "go" => (("Go build cache", "Cache Go"), REBUILT),
         "npm" => (("npm cache", "Cache npm"), AGAIN),
         "pnpm" => (("pnpm cache", "Cache pnpm"), AGAIN),
         "pip" => (("pip cache", "Cache pip"), AGAIN),
         "conda" => (("conda cache", "Cache conda"), AGAIN),
         "thumbnails" => (("Thumbnails", "Thumbnail gambar"), REBUILT),
-        "trash" => (("Trash", "Tempat sampah"), ("Gone for good", "Hilang permanen")),
+        // `gio` empties the trash of every connected drive. The size is that of the home folder
+        // only, because the others don't free anything on this disk.
+        "trash" => (
+            ("Trash", "Tempat sampah"),
+            ("Gone for good, also on connected drives", "Hilang permanen, juga di drive lain"),
+        ),
         "journal" => {
             (("System logs", "Log sistem"), ("Old logs are gone for good", "Log lama hilang permanen"))
         }
