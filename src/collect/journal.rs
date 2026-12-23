@@ -19,6 +19,7 @@ const DAYS: u32 = 7;
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// One crash prints many lines, while the driver tries again for up to a few minutes.
 const SAME_CRASH_S: i64 = 5 * 60;
+const ENDLESS_CRASH_S: i64 = 60 * 60;
 
 const NVME_ERRORS: &str = r"nvme\S* .*(timeout|i/o error|reset controller|controller is down)";
 /// ext4, any disk ("critical medium error" is a bad sector), btrfs and XFS.
@@ -83,7 +84,8 @@ pub(super) fn logs() -> Option<Logs> {
 
         let text =
             |h: std::thread::ScopedJoinHandle<'_, Output>| h.join().map(|out| out.stdout).unwrap_or_default();
-        let (readable, kernel) = kernel_log(&text(probe), kernel.join().ok()?)?;
+        let (access, kernel) = kernel_log(&text(probe), kernel.join().ok()?);
+        let readable = access == Access::Yes;
         let counts = parse_kernel(&kernel, &own_devices());
         let (journal_since, unclean) = boots.join().unwrap_or_default();
         let mut failed = system_units.join().unwrap_or_default();
@@ -94,6 +96,7 @@ pub(super) fn logs() -> Option<Logs> {
             days: DAYS,
             journal_since: journal_since.filter(|_| readable),
             readable,
+            too_slow: access == Access::TooSlow,
             oom_kills: counts.oom_kills + count_oomd(&text(oomd)),
             nvme_errors: counts.nvme_errors,
             fs_errors: counts.fs_errors,
@@ -116,13 +119,24 @@ fn journal(args: &[&str]) -> Output {
     run(&cmd, TIMEOUT)
 }
 
-/// Whether this user may read the kernel log, and what was found in it. Without the right to
-/// read the system journal there are no kernel entries at all, so the probe is empty.
-fn kernel_log(probe: &str, found: Output) -> Option<(bool, String)> {
-    let readable = !probe.trim().is_empty();
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Access {
+    Yes,
+    No,
+    TooSlow,
+}
+
+/// Whether the kernel log could be searched, and what was found in it. Without the right to read
+/// the system journal there are no kernel entries at all, so the probe is empty.
+fn kernel_log(probe: &str, found: Output) -> (Access, String) {
     // `journalctl -g` exits with 1 when nothing matches.
     let answered = matches!(found.code, 0 | 1);
-    (answered || !readable).then_some((readable, found.stdout))
+    match (probe.trim().is_empty(), answered) {
+        (true, _) => (Access::No, String::new()),
+        (false, true) => (Access::Yes, found.stdout),
+        // Half an answer would look like a quiet week.
+        (false, false) => (Access::TooSlow, String::new()),
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -209,14 +223,18 @@ fn count_oomd(log: &str) -> u32 {
 fn wifi_crashes(watchdog: &str, kernel: &[DateTime<FixedOffset>]) -> BTreeMap<String, u32> {
     let days: Vec<String> = if watchdog.trim().is_empty() {
         let mut days = Vec::new();
-        let mut last: Option<DateTime<FixedOffset>> = None;
+        let since = |at: DateTime<FixedOffset>, last: Option<DateTime<FixedOffset>>| {
+            last.map_or(i64::MAX, |last| (at - last).num_seconds())
+        };
+        let (mut counted, mut previous) = (None, None);
         for &at in kernel {
-            // Measured from the first message, or an adapter that crashes every few minutes all
-            // day would count as one crash.
-            if last.is_none_or(|last| (at - last).num_seconds() >= SAME_CRASH_S) {
+            // Without a quiet moment in between it is either one dead adapter that repeats itself
+            // or a new crash every few minutes. One an hour is fair to both.
+            if since(at, previous) >= SAME_CRASH_S || since(at, counted) >= ENDLESS_CRASH_S {
                 days.push(at.date_naive().to_string());
-                last = Some(at);
+                counted = Some(at);
             }
+            previous = Some(at);
         }
         days
     } else {
@@ -535,8 +553,8 @@ mod tests {
         let log: Vec<String> =
             (0..60).map(|i| at(&format!("08T{:02}:{:02}:00", 8 + i * 4 / 60, i * 4 % 60))).collect();
         let times = parse_kernel(&log.join("\n"), &own()).wifi_times;
-        // Every 4 minutes for 4 hours. The next one that counts is the one after 8 minutes.
-        assert_eq!(wifi_crashes("", &times), BTreeMap::from([("2026-12-08".into(), 30)]));
+        // Every 4 minutes for 4 hours, so never quiet: once an hour.
+        assert_eq!(wifi_crashes("", &times), BTreeMap::from([("2026-12-08".into(), 4)]));
     }
 
     #[test]
@@ -613,11 +631,15 @@ Stopping plymouth-start.service - Show Plymouth Boot Screen...";
     #[test]
     fn a_failed_search_is_neither_no_access_nor_no_errors() {
         let found = |code| Output { code, stdout: String::new() };
-        assert_eq!(kernel_log("Linux version 6.8", found(124)), None);
-        assert_eq!(kernel_log("Linux version 6.8", found(1)), Some((true, String::new())));
-        assert_eq!(kernel_log("Linux version 6.8", found(0)), Some((true, String::new())));
-        assert_eq!(kernel_log("", found(1)), Some((false, String::new())));
-        assert_eq!(kernel_log("", found(127)), Some((false, String::new())));
+        for (probe, code, access) in [
+            ("Linux version 6.8", 124, Access::TooSlow),
+            ("Linux version 6.8", 1, Access::Yes),
+            ("Linux version 6.8", 0, Access::Yes),
+            ("", 1, Access::No),
+            ("", 127, Access::No),
+        ] {
+            assert_eq!(kernel_log(probe, found(code)).0, access, "{probe:?}, {code}");
+        }
     }
 
     #[test]

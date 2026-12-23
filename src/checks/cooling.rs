@@ -172,7 +172,7 @@ fn explain(test: &Entry, max: &str, verdict: Verdict, input: &Input) -> String {
             format!("The CPU reaches {max} in the test, but it never had to slow down because of the heat."),
             format!("CPU mencapai {max} saat dites, tapi tidak pernah sampai melambat karena panas."),
         ),
-        Verdict::SpeedUnknown if no_start_to_trust(test) => lang.t(
+        Verdict::SpeedUnknown if test.num("start_temp_c").is_some_and(|t| t >= HOT) => lang.t(
             format!(
                 "The CPU reached {max} in the last test. It was already hot at the start, so the test \
                  can't tell if the heat makes it slower. Let it cool down first, then test again."
@@ -180,6 +180,16 @@ fn explain(test: &Entry, max: &str, verdict: Verdict, input: &Input) -> String {
             format!(
                 "CPU mencapai {max} di tes terakhir. CPU sudah panas sejak awal, jadi belum \
                  ketahuan apakah panas membuatnya lebih lambat. Tunggu dingin dulu, lalu tes ulang."
+            ),
+        ),
+        Verdict::SpeedUnknown if no_start_to_trust(test) => lang.t(
+            format!(
+                "The CPU reached {max} in the last test. The test can't tell if the heat makes it slower: \
+                 it got hot too quickly, or the laptop doesn't report the CPU speed."
+            ),
+            format!(
+                "CPU mencapai {max} di tes terakhir. Belum ketahuan apakah panas membuatnya lebih \
+                 lambat: panasnya naik terlalu cepat, atau laptop ini tidak melaporkan kecepatan CPU."
             ),
         ),
         Verdict::SpeedUnknown => lang.t(
@@ -372,8 +382,13 @@ mod tests {
                 assert_eq!(line, (Level::Attention, "Gets hot under heavy work"), "{max}°C, {watts} W");
             }
         }
-        // No counter, as on AMD, and too hot at the start to know the full speed: a cool start tells.
-        let check = test(95.0, None, 46.0);
+        // No counter, as on AMD. A cool start only helps a laptop that was hot when the test began.
+        let started_at = |temp: f64| {
+            after_test(json!({"seconds": 30, "max_temp_c": 95, "start_mhz": null, "avg_mhz_late": 3400,
+                "start_temp_c": temp, "avg_w": 46}))
+        };
+        assert!(!started_at(55.0).detail.text.contains("test again"));
+        let check = started_at(92.0);
         assert_eq!((check.level, check.sentence.as_str()), (Level::Good, "Hot, unclear if it gets slower"));
         assert!(
             check.detail.text.contains("Let it cool down first, then test again."),

@@ -394,7 +394,6 @@ mod tests {
         assert_eq!(counted(1000, "crashes", En), "1,000");
     }
 
-    /// Laptops in all kinds of trouble, so that every sentence is on screen once.
     /// The collector leaves the log out when it could not be read in time, and calls an adapter
     /// that crashes without a known message "no WiFi". Then the lines are missing, and nothing else
     /// may claim to know what is in there.
@@ -420,6 +419,7 @@ mod tests {
         }
     }
 
+    /// Laptops in all kinds of trouble, so that every sentence is on screen once.
     fn situations() -> Vec<Situation> {
         let mut all: Vec<Situation> = vec![(sample(), vec![]), (sample(), vec![old_stress()])];
         for (max, start, late, events) in [
@@ -540,7 +540,7 @@ mod tests {
         ] {
             change(&|d| {
                 let packages_command = Some("sudo apt upgrade".into());
-                d.updates = Some(Updates { packages, packages_command, flatpak });
+                d.updates = Some(Updates { packages, packages_command, flatpak, held_back: Some(3) });
             });
         }
         all

@@ -98,8 +98,9 @@ pub(super) fn system(input: &Input) -> Option<Check> {
     let lang = input.lang;
     let logs = input.data.logs.as_ref()?;
     let name = lang.t("System", "Sistem");
-    if !logs.readable {
-        return Some(unreadable(name, lang));
+    // Failed services are known even without the log.
+    if !logs.readable && logs.failed_units.is_empty() {
+        return Some(if logs.too_slow { too_slow(name, lang) } else { unreadable(name, lang) });
     }
     let disk_errors = logs.nvme_errors.saturating_add(logs.fs_errors);
     let failed = u32::try_from(logs.failed_units.len()).unwrap_or(u32::MAX);
@@ -144,6 +145,25 @@ pub(super) fn system(input: &Input) -> Option<Check> {
     }
     check.detail.measurements = system_measurements(logs, disk_errors, input);
     Some(check)
+}
+
+/// The log could be read, but not in time. A failing disk is one of the reasons, so this must not
+/// look like good news.
+fn too_slow(name: &str, lang: Lang) -> Check {
+    let sentence = lang.t("The system log took too long", "Log sistem terlalu lama dibaca");
+    let mut check =
+        Check::new("system", Level::NotChecked, name, sentence, lang.t("not read", "belum dibaca"));
+    check.detail.text = lang
+        .t(
+            "Crashes, disk errors and sudden shutdowns are in that log, but reading it took more than a \
+             minute. Try again when the laptop has less to do. If it stays this slow, the disk may be \
+             failing: save a copy of your files.",
+            "Crash, error disk, dan mati mendadak tercatat di log itu, tapi membacanya lebih dari satu \
+             menit. Coba lagi saat laptop tidak sibuk. Kalau tetap selambat ini, disknya mungkin mulai \
+             rusak: salin dulu file-file pentingmu.",
+        )
+        .to_string();
+    check
 }
 
 fn unreadable(name: &str, lang: Lang) -> Check {
@@ -388,6 +408,24 @@ mod tests {
         assert_eq!((check.level, check.sentence.as_str()), (Level::NotChecked, "Can't read the system log"));
         assert_eq!(terminal(&check), Some("sudo usermod -aG systemd-journal \"$USER\""));
         assert_eq!(find(&data, &[], Id, "system").unwrap().sentence, "Log sistem tidak bisa dibaca");
+
+        // Asking for the right to read it would not help here.
+        let slow = with(|l| (l.readable, l.too_slow) = (false, true));
+        let check = line(&slow, &[], "system");
+        assert_eq!(
+            (check.level, check.sentence.as_str()),
+            (Level::NotChecked, "The system log took too long")
+        );
+        assert_eq!(terminal(&check), None);
+
+        for too_slow in [false, true] {
+            let failed = with(|l| {
+                (l.readable, l.too_slow, l.failed_units) = (false, too_slow, vec!["a.service".into()]);
+            });
+            let check = line(&failed, &[], "system");
+            assert_eq!((check.level, check.sentence.as_str()), (Level::Attention, "A service has failed"));
+            assert!(!check.detail.text.contains("no disk errors"), "{}", check.detail.text);
+        }
     }
 
     #[test]

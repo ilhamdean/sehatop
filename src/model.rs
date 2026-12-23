@@ -155,8 +155,11 @@ pub struct Logs {
     pub days: u32,
     /// Local time of the oldest entry, "2026-12-18 17:24:33".
     pub journal_since: Option<String>,
-    /// `false` when this user may not read the system journal; the counts below mean nothing then.
+    /// `false` when the system journal could not be read; the counts below mean nothing then.
+    /// Failed units don't come from the journal and are always right.
     pub readable: bool,
+    /// Why it could not: this user may read it, but searching it took too long.
+    pub too_slow: bool,
     /// Programs killed because memory ran out (kernel or systemd-oomd). Driver messages that
     /// only mention "out of memory" and container limits do not count.
     pub oom_kills: u32,
@@ -182,6 +185,8 @@ pub struct Updates {
     /// Command that installs them, e.g. "sudo apt upgrade".
     pub packages_command: Option<String>,
     pub flatpak: Option<u32>,
+    /// System packages with a newer version that the command above leaves alone (apt only).
+    pub held_back: Option<u32>,
 }
 
 /// One reading of the SSD's own health log (`smartctl`, needs root).
@@ -350,6 +355,7 @@ pub fn sample() -> Data {
             ..Logs::default()
         }),
         updates: Some(Updates {
+            held_back: None,
             packages: Some(0),
             packages_command: some("sudo apt upgrade"),
             flatpak: Some(5),

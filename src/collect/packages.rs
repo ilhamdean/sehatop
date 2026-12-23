@@ -15,8 +15,9 @@ const RPM_ARCHES: [&str; 7] = ["x86_64", "noarch", "i686", "i386", "aarch64", "a
 pub(super) fn updates(busy: Sender<()>, network_limit: Duration) -> Updates {
     std::thread::scope(|scope| {
         let flatpak = scope.spawn(move || flatpak(network_limit));
-        let (packages, command) = packages(busy, network_limit);
+        let (packages, held_back, command) = packages(busy, network_limit);
         Updates {
+            held_back,
             packages,
             packages_command: command.map(str::to_string),
             flatpak: flatpak.join().unwrap_or_default(),
@@ -24,25 +25,27 @@ pub(super) fn updates(busy: Sender<()>, network_limit: Duration) -> Updates {
     })
 }
 
-fn packages(busy: Sender<()>, network_limit: Duration) -> (Option<u32>, Option<&'static str>) {
+/// How many wait, how many are held back (only apt tells), and the command that installs them.
+fn packages(busy: Sender<()>, network_limit: Duration) -> (Option<u32>, Option<u32>, Option<&'static str>) {
     if util::has("apt-get") {
         // Only simulated. `apt list --upgradable` would also name what `apt upgrade` holds back,
         // such as updates that Ubuntu gives to a few people first.
         let upgrade = ["apt-get", "-s", "-o", "Debug::NoLocking=1", "--with-new-pkgs", "upgrade"];
         let out = run(&upgrade, LOCAL_LIMIT);
-        (out.ok().then(|| count_apt(&out.stdout)), Some("sudo apt upgrade"))
+        let count = out.ok().then(|| count_apt(&out.stdout));
+        (count, count.and_then(|_| held_back(&out.stdout)), Some("sudo apt upgrade"))
     } else if util::has("dnf") {
         let out = run(&["dnf", "-q", "check-update", "--cacheonly"], LOCAL_LIMIT);
-        (dnf_updates(&out), Some("sudo dnf upgrade"))
+        (dnf_updates(&out), None, Some("sudo dnf upgrade"))
     } else if util::has("pacman") {
         // checkupdates downloads the package lists.
         drop(busy);
         let count = util::has("checkupdates")
             .then(|| run(&["checkupdates"], network_limit))
             .and_then(|out| pacman_updates(&out));
-        (count, Some("sudo pacman -Syu"))
+        (count, None, Some("sudo pacman -Syu"))
     } else {
-        (None, None)
+        (None, None, None)
     }
 }
 
@@ -54,6 +57,12 @@ fn count_apt(output: &str) -> u32 {
         words.next() == Some("Inst") && words.nth(1).is_some_and(|word| word.starts_with('['))
     };
     output.lines().filter(is_update).count() as u32
+}
+
+/// "0 upgraded, 0 newly installed, 0 to remove and 2 not upgraded."
+fn held_back(output: &str) -> Option<u32> {
+    let summary = output.lines().find_map(|line| line.trim_end().strip_suffix(" not upgraded."))?;
+    summary.rsplit(' ').next()?.parse().ok()
 }
 
 /// Exit code 100 means "there are updates", 0 means none; anything else is a failure.
@@ -105,6 +114,15 @@ mod tests {
 
     fn output(code: i32, stdout: &str) -> Output {
         Output { code, stdout: stdout.to_string() }
+    }
+
+    #[test]
+    fn apt_tells_what_it_holds_back() {
+        let log = "Calculating upgrade...\nThe following packages have been kept back:\n  a b\n\
+                   0 upgraded, 0 newly installed, 0 to remove and 2 not upgraded.\n";
+        assert_eq!((count_apt(log), held_back(log)), (0, Some(2)));
+        assert_eq!(held_back("3 upgraded, 1 newly installed, 0 to remove and 0 not upgraded."), Some(0));
+        assert_eq!(held_back(""), None);
     }
 
     #[test]

@@ -59,10 +59,11 @@ pub(super) fn disk(input: &Input) -> Option<Check> {
 }
 
 fn disk_text(full: bool, urgent: bool, ssd: bool, lang: Lang) -> String {
-    let mut parts = vec![lang.t(
-        "This is the part of the disk that holds the system and your files.",
-        "Ini bagian disk tempat sistem dan file-mu berada.",
-    )];
+    let mut parts =
+        vec![lang.t(
+            "This is the part of the disk that holds the system.",
+            "Ini bagian disk tempat sistem berada.",
+        )];
     if urgent {
         parts.push(lang.t(
             "When it is full, updates fail and programs can't save their work.",

@@ -104,7 +104,7 @@ impl CleanUp {
 
     /// The search or the cleaning is running now.
     pub fn working(&self) -> bool {
-        self.busy() && !self.waiting()
+        self.scanning || (self.cleaning() && !self.waiting())
     }
 
     /// Everything is cleaned that doesn't need a password.
@@ -183,8 +183,15 @@ impl CleanUp {
         self.lines.iter().find(|l| l.item.key == key)
     }
 
-    /// Tick or untick the selected line. `false` when its size isn't known yet.
-    pub fn toggle(&mut self) -> bool {
+    /// Tick or untick the selected line. `false` when its size isn't known yet. A line that is out
+    /// of view is shown first: nothing may change where nobody sees it.
+    pub fn toggle(&mut self, height: u16) -> bool {
+        let line = self.selected.index(&self.keys());
+        let list = list(&self.rows(Lang::En), height);
+        if !list.shows((line, self.extra)) {
+            self.extra = list.reveal(line).1;
+            return true;
+        }
         let Some(key) = self.selected_line().map(|l| l.item.key) else { return true };
         // From now on this is the user's line, so it stays selected when lines arrive above it.
         let keys = self.keys();
@@ -818,14 +825,14 @@ mod tests {
             a.on_event(Event::Clean(CleanEvent::Finished(key, Ok(()))));
         }
         a.on_event(Event::Clean(CleanEvent::AllDone));
-        let error = "The command ended with an error".to_string();
+        let error = "Stopped, or ended with an error".to_string();
         a.on_event(Event::CleanedInTerminal(vec![("journal", Err(error))]));
         let mut disk = a.data.disk.clone().unwrap();
         disk.root = Some(Space { total: 493, used: 322_400_000_000, free: 137_600_000_000, pct: 70.0 });
         a.on_event(Event::Reading(Reading::Disk(disk)));
         let shown = page(&mut a);
         assert!(shown[3].starts_with("   28.6 GB freed") && shown[3].ends_with("138 GB free now"));
-        assert!(shown[11].starts_with("   [ ] System logs         The command ended with an error"));
+        assert!(shown[11].starts_with("   [ ] System logs         Stopped, or ended with an error"));
         // Finished lines can't be selected again: the first line that is left are the images.
         key(&mut a, KeyCode::Home);
         key(&mut a, KeyCode::Char(' '));
@@ -865,6 +872,22 @@ mod tests {
             a.on_event(Event::Scan(ScanEvent::Item(Item { job: None, ..item(key, Some(9), false) })));
         }
         assert_eq!(lines(&render(&mut a, 60, 16))[15], "   ↑↓ scroll    Tab next page    q quit");
+    }
+
+    #[test]
+    fn a_search_counts_as_work_also_while_a_password_is_awaited() {
+        let mut a = opened(En, vec![item("rust", Some(1_500_000_000), true)]);
+        let mut logs = items().into_iter().find(|i| i.key == "journal").unwrap();
+        logs.ticked = true;
+        a.on_event(Event::Scan(ScanEvent::Item(logs)));
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Tab);
+        a.on_event(Event::Clean(CleanEvent::Finished("rust", Ok(()))));
+        a.on_event(Event::Clean(CleanEvent::AllDone));
+        assert!(a.cleanup.waiting() && a.cleanup.working());
+        a.on_event(Event::Scan(ScanEvent::Done));
+        assert!(a.cleanup.waiting() && !a.cleanup.working());
     }
 
     #[test]
@@ -914,6 +937,29 @@ mod tests {
         let shown = lines(&render(&mut a, 80, 24));
         assert!(shown[8].contains("…  9 B"), "{shown:#?}");
         assert!(shown[22].starts_with("   The folder is still in use by a program that is running"));
+    }
+
+    #[test]
+    fn space_never_ticks_a_line_that_is_out_of_view() {
+        // In the smallest window six finished lines hide the first one that is left.
+        let keys = ["rust", "docker-build", "go", "npm", "pnpm", "pip", "thumbnails"];
+        let mut a = opened(En, keys.map(|k| item(k, Some(1_500_000_000), k != "thumbnails")).to_vec());
+        a.on_event(Event::Scan(ScanEvent::Done));
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Enter);
+        for k in &keys[..6] {
+            a.on_event(Event::Clean(CleanEvent::Finished(k, Ok(()))));
+        }
+        a.on_event(Event::Clean(CleanEvent::AllDone));
+        let ticks = |a: &mut App| {
+            let shown = lines(&render(a, 60, 16));
+            shown.iter().find(|l| l.contains("thumbnails")).map(|l| l.contains("[x]"))
+        };
+        assert_eq!(ticks(&mut a), None);
+        key(&mut a, KeyCode::Char(' '));
+        assert_eq!(ticks(&mut a), Some(false), "shown first");
+        key(&mut a, KeyCode::Char(' '));
+        assert_eq!(ticks(&mut a), Some(true));
     }
 
     #[test]

@@ -529,7 +529,7 @@ impl App {
         let lang = self.lang;
         match code {
             KeyCode::Char(' ') => {
-                if !self.cleanup.toggle() {
+                if !self.cleanup.toggle(self.height) {
                     self.say(Tone::Plain, lang.t("Still measuring this one", "Yang ini masih dihitung"));
                 }
             }

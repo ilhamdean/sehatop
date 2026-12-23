@@ -123,9 +123,8 @@ fn run_in_shell(command: &str, lang: Lang) -> Result<(), String> {
     // Without a code it was stopped, for example with Ctrl+C.
     match status.ok().and_then(|s| s.code()) {
         Some(0) => Ok(()),
-        Some(_) => {
-            Err(lang.t("The command ended with an error", "Perintahnya berhenti karena kesalahan").into())
-        }
+        // Saying no to apt's question ends with a code too.
+        Some(_) => Err(lang.t("Stopped, or ended with an error", "Dibatalkan, atau ada kesalahan").into()),
         None => Err(lang.t("The command did not finish", "Perintahnya tidak selesai").into()),
     }
 }
@@ -186,8 +185,8 @@ mod tests {
     #[test]
     fn an_error_is_not_called_unfinished() {
         assert_eq!(run_in_shell("true", En), Ok(()));
-        assert_eq!(run_in_shell("exit 3", En), Err("The command ended with an error".into()));
-        assert_eq!(run_in_shell("exit 3", Id), Err("Perintahnya berhenti karena kesalahan".into()));
-        assert_eq!(run_in_shell("kill -INT $$", En), Err("The command did not finish".into()));
+        assert_eq!(run_in_shell("exit 3", En), Err("Stopped, or ended with an error".into()));
+        assert_eq!(run_in_shell("exit 3", Id), Err("Dibatalkan, atau ada kesalahan".into()));
+        assert_eq!(run_in_shell("kill -KILL $$", En), Err("The command did not finish".into()));
     }
 }

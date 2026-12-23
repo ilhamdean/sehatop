@@ -11,6 +11,7 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
         (None, None) => return None,
         (packages, flatpak) => packages.unwrap_or(0).saturating_add(flatpak.unwrap_or(0)),
     };
+    let held_back = updates.held_back.unwrap_or(0);
     let name = lang.t("Updates", "Pembaruan");
     let word = if total == 1 { "update" } else { "updates" };
     let value = counted(total, lang.t(word, "update"), lang);
@@ -20,6 +21,14 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
             "Pembaruan memperbaiki bug dan celah keamanan, jadi jangan ditunda terlalu lama.",
         );
         (Level::Suggestion, waiting(updates, lang), text)
+    } else if held_back > 0 {
+        let text = lang.t(
+            "Some packages have a newer version that the normal update doesn't install yet. Often it is \
+             given out in steps and comes by itself in the next days.",
+            "Beberapa paket punya versi baru yang belum dipasang oleh pembaruan biasa. Sering kali \
+             versi itu dibagikan bertahap dan datang sendiri dalam beberapa hari.",
+        );
+        (Level::Good, lang.t("Nothing to install now", "Belum ada yang perlu dipasang"), text)
     } else {
         let text = lang.t(
             "Nothing new was waiting when the system last looked for updates.",
@@ -38,6 +47,10 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
         Measurement::new(lang.t("System packages", "Paket sistem"), count(updates.packages), ""),
         Measurement::new(lang.t("Flatpak apps", "Aplikasi Flatpak"), count(updates.flatpak), ""),
     ];
+    if held_back > 0 {
+        let name = lang.t("Held back", "Ditahan");
+        check.detail.measurements.push(Measurement::new(name, count(Some(held_back)), ""));
+    }
     Some(check)
 }
 
@@ -87,7 +100,19 @@ mod tests {
 
     fn waiting(packages: Option<u32>, flatpak: Option<u32>) -> Data {
         let packages_command = Some("sudo dnf upgrade".to_string());
-        Data { updates: Some(Updates { packages, packages_command, flatpak }), ..sample() }
+        Data { updates: Some(Updates { packages, packages_command, flatpak, held_back: None }), ..sample() }
+    }
+
+    #[test]
+    fn held_back_packages_are_not_called_up_to_date() {
+        let mut data = waiting(Some(0), Some(0));
+        data.updates.as_mut().unwrap().held_back = Some(2);
+        let check = line(&data, &[], "updates");
+        assert_eq!((check.level, check.sentence.as_str()), (Level::Good, "Nothing to install now"));
+        assert_eq!(measured(&check, "Held back").unwrap().value, "2");
+        assert!(check.detail.actions.is_empty());
+        data.updates.as_mut().unwrap().held_back = Some(0);
+        assert_eq!(line(&data, &[], "updates").sentence, "Everything is up to date");
     }
 
     #[test]

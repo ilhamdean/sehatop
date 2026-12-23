@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn a_finished_group_leaves_its_background_processes_alone() {
-        let (group, id) = group("sleep 2 & echo $!; exit 3");
+        let (group, id) = group("sleep 20 & echo $!; exit 3");
         assert_eq!(group.finish().and_then(|s| s.code()), Some(3));
         assert!(Path::new("/proc").join(&id).exists());
     }
@@ -241,7 +241,7 @@ mod tests {
         let file = dir.path().join("id");
         // The shell ends at once. Its child keeps the pipe open.
         let script = "sleep 60 & echo $! > \"$0\"; exit 0";
-        let out = run(&["sh", "-c", script, file.to_str().unwrap()], Duration::from_millis(500));
+        let out = run(&["sh", "-c", script, file.to_str().unwrap()], Duration::from_secs(2));
         assert_eq!(out.code, 124);
         assert!(gone(&read(&file).unwrap()));
     }
