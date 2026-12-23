@@ -94,7 +94,8 @@ fn adopt(place: &Place) -> std::io::Result<()> {
     copied
 }
 
-/// All entries, oldest first. Lines that can't be read are skipped.
+/// All entries, oldest first. Lines that can't be read are skipped, and so are entries from the
+/// future.
 pub fn load() -> Vec<Entry> {
     load_from(&my_place())
 }
@@ -105,15 +106,19 @@ fn load_from(place: &Place) -> Vec<Entry> {
         (Err(_), Some(older)) => older,
         _ => &place.file,
     };
-    parse(&fs::read(file).unwrap_or_default())
+    parse(&fs::read(file).unwrap_or_default(), Local::now().fixed_offset())
 }
 
-fn parse(bytes: &[u8]) -> Vec<Entry> {
+/// An entry more than a day ahead was saved while the clock was wrong. It would count as the
+/// latest one until that day comes and hide every test in between. A small difference between two
+/// clocks does no harm.
+fn parse(bytes: &[u8], now: DateTime<FixedOffset>) -> Vec<Entry> {
     let mut entries: Vec<(DateTime<FixedOffset>, Entry)> = String::from_utf8_lossy(bytes)
         .lines()
         .filter_map(|line| {
             let entry: Entry = serde_json::from_str(line).ok()?;
-            Some((entry.time()?, entry))
+            let time = entry.time().filter(|time| *time - now <= TimeDelta::days(1))?;
+            Some((time, entry))
         })
         .collect();
     // Compared as points in time: the text order is wrong after travelling to another time zone.
@@ -691,14 +696,47 @@ mod tests {
             "[1, 2]",
             r#"{"ts": "2026-12-09T10:00:00+08:00", "kind": "third"}"#,
         ];
-        let entries = parse(text.join("\n").as_bytes());
+        let now = DateTime::parse_from_rfc3339("2026-12-24T10:00:00+08:00").unwrap();
+        let entries = parse(text.join("\n").as_bytes(), now);
         let kinds: Vec<&str> = entries.iter().map(|e| e.kind.as_str()).collect();
         assert_eq!(kinds, ["first", "second", "third"]);
         assert_eq!((entries[0].num("n"), entries[2].num("n")), (Some(4.0), None));
         // A cut-off character must not take the other lines with it.
         let mut bytes = text[0].as_bytes().to_vec();
         bytes.extend(b"\n{\"ts\": \"\xc3\n");
-        assert_eq!(parse(&bytes).len(), 1);
+        assert_eq!(parse(&bytes, now).len(), 1);
+    }
+
+    /// Saved while the clock was years ahead. Without care it would be the latest one until 2999.
+    #[test]
+    fn entries_from_a_wrong_clock_do_not_hide_later_ones() {
+        let home = tempfile::tempdir().unwrap();
+        let place = place(Some(home.path().as_os_str()), home.path());
+        let lines = [
+            r#"{"ts": "2999-01-01T10:00:00+08:00", "kind": "stress", "data": {"max_temp_c": 60}}"#,
+            r#"{"ts": "2999-01-01T10:00:00+08:00", "kind": "smart", "data": {"percentage_used": 1}}"#,
+            r#"{"ts": "2999-01-01T10:00:00+08:00", "kind": "snapshot", "data": {}}"#,
+            r#"{"ts": "2026-12-09T10:00:00+08:00", "kind": "stress", "data": {"max_temp_c": 95}}"#,
+            r#"{"ts": "2026-12-10T10:00:00+08:00", "kind": "smart", "data": {"percentage_used": 23}}"#,
+        ];
+        write(&place.file, &(lines.join("\n") + "\n"));
+        let entries = load_from(&place);
+        assert_eq!(latest(&entries, "smart").unwrap().num("percentage_used"), Some(23.0));
+        assert_eq!(load_tests(&entries).last().unwrap().1, 95.0);
+        assert_eq!(notes(&entries, En)[0], ("10 Dec".to_string(), "SSD check: 23% worn".to_string()));
+        let heat = trend(&entries, Topic::Heat);
+        assert_eq!((heat.before, heat.now), (pair("95°C", "9 Dec"), None));
+        assert_eq!(fs::read_to_string(&place.file).unwrap().lines().count(), 5, "the file keeps them");
+    }
+
+    #[test]
+    fn a_clock_that_is_a_little_ahead_is_fine() {
+        let now = DateTime::parse_from_rfc3339("2026-12-24T10:00:00+08:00").unwrap();
+        let count = |ts: &str| parse(format!(r#"{{"ts": "{ts}", "kind": "smart"}}"#).as_bytes(), now).len();
+        assert_eq!(count("2026-12-25T10:00:00+08:00"), 1);
+        assert_eq!(count("2026-12-25T10:00:01+08:00"), 0);
+        // The same moment, written in another time zone.
+        assert_eq!(count("2026-12-25T02:00:00+00:00"), 1);
     }
 
     #[test]
