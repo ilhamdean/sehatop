@@ -1,15 +1,15 @@
-name: Usulan fitur
-description: Cek baru, dukungan hardware lain, atau ide tampilan
+name: Idea
+description: Another check, support for other hardware, or a change
 labels: [enhancement]
 body:
   - type: textarea
     id: problem
     attributes:
-      label: Masalah apa yang mau diselesaikan?
+      label: What problem would it solve?
     validations:
       required: true
   - type: textarea
     id: idea
     attributes:
-      label: Usulan
-      description: Kalau tahu sumber datanya (file di /sys, perintah, log), sebutkan.
+      label: Your idea
+      description: If you know where the data comes from (a file in /sys, a command, a log), please say so.

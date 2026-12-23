@@ -1,39 +1,31 @@
-name: Laporan bug
-description: Ada yang error, salah hitung, atau temuan yang keliru
+name: Bug report
+description: Something fails, or a result is wrong
 labels: [bug]
 body:
   - type: textarea
     id: what
     attributes:
-      label: Apa yang terjadi?
-      description: Ceritakan yang terjadi dan apa yang seharusnya terjadi.
+      label: What happened?
+      description: What you saw, and what you expected instead.
     validations:
       required: true
-  - type: textarea
-    id: steps
-    attributes:
-      label: Cara mengulanginya
-      placeholder: |
-        1. Jalankan `sehat`
-        2. Buka tab 3
-        3. ...
   - type: input
     id: laptop
     attributes:
-      label: Laptop dan distro
-      placeholder: "contoh: Lenovo ThinkPad T14 Gen 3 (AMD), Ubuntu 24.04"
+      label: Laptop and distro
+      placeholder: "Lenovo ThinkPad T14 Gen 3 (AMD), Fedora 43"
     validations:
       required: true
   - type: input
     id: version
     attributes:
-      label: Versi sehat
-      description: Output `sehat --version`
+      label: Version
+      description: Output of `sehatop --version`
     validations:
       required: true
   - type: textarea
     id: output
     attributes:
-      label: Output atau traceback
-      description: Tempel bagian yang relevan saja. Output `sehat json` bisa berisi nama folder dan aplikasi di laptopmu, jadi periksa dulu sebelum menempel.
+      label: Output
+      description: The part that matters, for example from `sehatop report`. `sehatop json` can contain names of programs on your laptop, so read it before you paste it.
       render: text

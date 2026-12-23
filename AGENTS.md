@@ -1,30 +1,30 @@
-# sehat — agent notes
+# sehatop: notes for agents
 
-Laptop health and performance checker for Linux, built and tested on an ASUS TUF F15 (Intel + NVIDIA, Pop!_OS 24.04). Python 3.11+, Textual TUI + argparse CLI. All user-facing text is Indonesian; code, comments and AGENTS.md are English. Public repo: README.md (Indonesian) and README.en.md must stay in sync.
+Checks the health of a Linux laptop from the terminal. Rust, Ratatui, one binary. English by default, Indonesian with `--lang id`. Public repo: `README.md` (English) and `README.id.md` stay in sync.
 
 ## Layout
-- `sehat/util.py`: `run()` never raises (127 missing, 124 timeout), size/duration formatting.
-- `sehat/collect.py`: read-only collectors. Pure `parse_*` functions are unit-tested; `Probe` groups the collectors so tests inject `tests/fixtures.FakeProbe`.
-- `sehat/insights.py`: `analyze()` turns a snapshot (+ logs, docker, history) into sorted `Finding`s. Every rule lives here, not in the UI.
-- `sehat/bench.py`: CPU stress (openssl in its own process group, killed with `os.killpg`) and fio disk test.
-- `sehat/clean.py`: cleanup scan. Only regenerable data is actionable.
-- `sehat/history.py`: JSONL at `$SEHAT_HOME` or `~/.local/share/sehat/history.jsonl`; kinds `snapshot`, `stress`, `disk`, `smart`.
-- `sehat/report.py`, `sehat/cli.py`, `sehat/app.py`: text report, CLI entry point, TUI.
+- `src/model.rs`: everything that was read, as plain data. What a laptop may lack is an `Option`. Field names are the JSON names of `sehatop json`.
+- `src/collect/`: read-only collectors, one thread each. Parsers are pure functions; sysfs roots can be injected.
+- `src/checks/`: turns readings into the lines of the Health page. Every rule and every sentence about health lives here, none in the UI.
+- `src/clean.rs`: finds and deletes things that take up space. The only code that deletes files.
+- `src/bench.rs`: CPU load test and `fio` disk test.
+- `src/history.rs`: append-only `history.jsonl`, trends and notes.
+- `src/ui/`: app state, drawing, and a small runtime that owns the terminal. `src/report.rs`: the same lines as plain text.
+- `src/lang.rs`: `lang.t("English", "Indonesia")` keeps both texts side by side.
 
 ## Rules
-- Collectors only read. Never wake the NVIDIA GPU: query `nvidia-smi` only when `runtime_status` is already `active`.
-- Cleanup actions touch regenerable data only (build caches, package caches, Rust `target/`, unused Docker images and build cache). Docker volumes, stopped containers, models, Flatpak and Steam stay `info` rows: list them, never delete them. Refuse to delete a path a running process has as cwd.
-- Anything needing root goes through `App.suspend()` + `sudo` in the real terminal (`run_sudo`). Never store or pipe a password.
-- Stress test, disk test, graphics mode, cleanup and every sudo action go through `ConfirmScreen` first. Power profile and charge limit apply directly, because one more click reverts them.
-- Disk test writes ~3.5 GB (QLC SSD): keep `--io_size` caps on write tests and unlink the test file in `finally`.
-- Idle-temperature findings use a median (`cpu.temp_idle_c`), never one reading.
-- Hardware lookups must degrade to `None`, never raise: CPU temperature tries `CPU_TEMP_DRIVERS` in order, fans try `FAN_DRIVERS` then any non-GPU hwmon with `fan1_input`. A missing tool means a skipped section, not an error.
-- No personal paths or project names in code, tests, screenshots or the demo GIF. Cleanup roots come from `clean.dev_roots()` (`$SEHAT_DEV_ROOTS`).
-- History entries are append-only. Entries with `source` were measured by hand and are kept as baselines.
-- Do not invent thresholds without a reason in a comment; laptop-specific facts (48 W thermal limit, asusd EPP override) come from measurements on this machine.
+- Collectors only read. Never wake the NVIDIA GPU: ask `nvidia-smi` only when `runtime_status` is already `active`.
+- Missing hardware, tools and permissions are normal. They become `None` and the line is left out, never an error and never a made-up zero.
+- Every threshold has its reason in a comment. "Out of memory" in the kernel log counts only when a program was killed: the NVIDIA driver and container limits print similar lines.
+- SSD life is estimated from the difference between two SMART readings, never from one boot's write rate.
+- Cleaning touches only what can be rebuilt or downloaded again, plus old logs and the trash, which are never ticked for the user. Docker volumes, stopped containers, models, Flatpak and Steam are listed, never deleted. A path is checked again right before it is deleted, and symlinks are never followed.
+- Root goes through `sudo` in the real terminal, after a dialog that shows the command. Never store, pipe or ask for a password.
+- Tests that heat the CPU or write to the disk ask first, and leave no process or file behind, also after a panic.
+- History lines are never rewritten. Lines with `source` were measured by hand and are baselines.
+- UI: one column grid on every page, plain sentences, few keys, the terminal's own colours. No illustrations, gauges or decoration. Everything fits 80x24; charts are dropped first when the terminal is short.
+- No personal paths or project names in code, tests, screenshots or the demo GIF.
 
 ## Commands
-- Tests: `.venv/bin/python -m pytest -q` (no hardware, no sudo; the app tests run Textual's Pilot headless).
-- Installed globally with `pipx install --editable .`, so source edits apply right away.
-- Headless TUI smoke run against the real machine: `app.run_test()` with `collect.Probe()`, then press `1`–`7`.
-- README visuals live in `docs/` (banner, social preview, demo GIF, per-tab screenshots). Re-shoot them from real data with `export_screenshot()` frames, filtering `build` cleanup rows out.
+- `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`. Tests need no hardware, root or network, and only touch temporary folders.
+- `cargo run -- report` reads the real machine. `stress` heats it and `disk` writes about 3.5 GB, so ask first.
+- A `v*` tag builds the static binary and publishes it as the release asset `sehatop`.

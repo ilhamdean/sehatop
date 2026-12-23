@@ -1,0 +1,28 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag matches the version in Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
+      - run: cargo test --locked
+      # musl makes a static binary, so it runs on any distro whatever its glibc.
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Publish
+        run: |
+          cp target/x86_64-unknown-linux-musl/release/sehatop sehatop
+          ./sehatop --version
+          sha256sum sehatop > sehatop.sha256
+          gh release create "$GITHUB_REF_NAME" sehatop sehatop.sha256 --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

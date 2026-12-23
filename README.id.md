@@ -1,0 +1,75 @@
+# sehatop
+
+Mengecek kesehatan laptop Linux dari terminal.
+
+[English](README.md) · Bahasa Indonesia
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/demo-dark.gif">
+    <img src="docs/demo-light.gif" width="100%" alt="sehatop menampilkan dua masalah, membuka masalah pendinginan, mengosongkan 37 GB di halaman Bersihkan, lalu menampilkan pemakaian disk dua minggu di halaman Riwayat">
+  </picture>
+</p>
+
+Masalah ada di bagian atas halaman pertama. Tekan Enter di salah satunya untuk melihat hasil pengukuran dan apa yang bisa dilakukan. Halaman Bersihkan menghapus hasil build dan cache, dan halaman Riwayat membandingkan hari ini dengan hari-hari sebelumnya.
+
+## Pasang
+
+```sh
+mkdir -p ~/.local/bin
+curl -Lo ~/.local/bin/sehatop \
+  https://github.com/ilhamdean/sehatop/releases/latest/download/sehatop
+chmod +x ~/.local/bin/sehatop
+```
+
+Unduhannya satu file untuk x86_64. Kalau mau build sendiri:
+
+```sh
+cargo install --git https://github.com/ilhamdean/sehatop
+```
+
+Keausan SSD butuh `smartmontools`, dan tes kecepatan disk butuh `fio`. Selain itu tidak perlu paket tambahan.
+
+Tampilannya berbahasa Inggris. Untuk bahasa Indonesia, jalankan `sehatop --lang id`.
+
+## Apa yang dianggap masalah
+
+| Pemeriksaan | Perlu perhatian kalau |
+|---|---|
+| Pendinginan | CPU melambat karena panas saat tes beban 30 detik, yang kamu mulai sendiri |
+| Baterai | kapasitasnya di bawah 60% dari saat baru |
+| Memori | sisa di bawah 10%, lebih dari separuh swap terpakai, atau Linux terpaksa mematikan program karena memori habis |
+| Disk | terisi 80% |
+| SSD | keausannya 70%, atau melaporkan error |
+| WiFi | adapternya crash 10 kali atau lebih dalam 7 hari |
+| Sistem | ada layanan yang gagal, atau laptop pernah mati tidak normal |
+
+Kalau laptopmu tidak punya perangkat atau sensor untuk satu pemeriksaan, pemeriksaan itu tidak ditampilkan.
+
+## Pembersihan dan perbaikan
+
+- sehatop menampilkan perintahnya dan bertanya dulu sebelum membersihkan atau memperbaiki apa pun.
+- Yang tercentang dari awal hanya yang bisa dibuat ulang. Log sistem lama tidak bisa, jadi awalnya tidak tercentang.
+- Volume Docker, aplikasi Flatpak, dan game Steam ditampilkan ukurannya. sehatop tidak pernah menghapusnya.
+- Perintah yang butuh `sudo` meminta password di terminal seperti biasa. sehatop tidak membacanya.
+
+## Perintah
+
+```sh
+sehatop             # buka aplikasinya
+sehatop report      # tampilkan hasil lalu selesai
+sehatop json        # hasil yang sama sebagai JSON
+sehatop stress      # tes beban CPU 30 detik
+sehatop disk        # tes kecepatan disk, menulis sekitar 3,5 GB
+sehatop --lang id   # Bahasa Indonesia
+```
+
+Supaya selalu berbahasa Indonesia, atur `SEHATOP_LANG=id`. Riwayat disimpan di satu file teks, `~/.local/share/sehatop/history.jsonl`.
+
+## Laptop yang didukung
+
+sehatop butuh Linux dengan systemd. Aku memakainya di ASUS TUF F15 dengan Pop!_OS 24.04. CPU AMD serta kipas laptop ThinkPad, Dell, dan HP juga didukung, tapi belum ada yang mencobanya. Kalau kamu punya salah satunya, [buka issue](https://github.com/ilhamdean/sehatop/issues) dan ceritakan jalan atau tidak.
+
+## Lisensi
+
+[MIT](LICENSE)
