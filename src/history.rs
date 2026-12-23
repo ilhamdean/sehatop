@@ -77,7 +77,8 @@ fn my_place() -> Place {
 /// Start with a copy of the older tool's history when there is none yet.
 fn adopt(place: &Place) -> std::io::Result<()> {
     let Some(older) = place.older.as_ref().filter(|p| p.is_file()) else { return Ok(()) };
-    if place.file.exists() {
+    // Not `exists`: a link counts too, even when the drive it points to is not there right now.
+    if place.file.symlink_metadata().is_ok() {
         return Ok(());
     }
     if let Some(dir) = place.file.parent() {
@@ -87,14 +88,29 @@ fn adopt(place: &Place) -> std::io::Result<()> {
     let copy = place.file.with_extension(format!("{}.tmp", std::process::id()));
     let copied = fs::copy(older, &copy)
         .and_then(|_| File::open(&copy)?.sync_all())
-        .and_then(|()| fs::rename(&copy, &place.file));
-    if copied.is_err() {
-        let _ = fs::remove_file(&copy);
-    }
+        .and_then(|()| put_in_place(&copy, &place.file));
+    // Still there when something went wrong or when somebody else was faster.
+    let _ = fs::remove_file(&copy);
     copied
 }
 
-/// All entries, oldest first. Lines that can't be read are skipped.
+/// Give the copy its real name, but never in the place of a history that another first start has
+/// put there in the meantime.
+fn put_in_place(copy: &Path, file: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    if renameat_with(CWD, copy, CWD, file, RenameFlags::NOREPLACE).is_ok() {
+        return Ok(());
+    }
+    // Either the name is taken, or this file system (NFS, for one) doesn't know the flag. A hard
+    // link never replaces anything either, and it tells which of the two it was.
+    match fs::hard_link(copy, file) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        linked => linked,
+    }
+}
+
+/// All entries, oldest first. Lines that can't be read are skipped, and so are entries from the
+/// future.
 pub fn load() -> Vec<Entry> {
     load_from(&my_place())
 }
@@ -105,15 +121,19 @@ fn load_from(place: &Place) -> Vec<Entry> {
         (Err(_), Some(older)) => older,
         _ => &place.file,
     };
-    parse(&fs::read(file).unwrap_or_default())
+    parse(&fs::read(file).unwrap_or_default(), Local::now().fixed_offset())
 }
 
-fn parse(bytes: &[u8]) -> Vec<Entry> {
+/// An entry more than a day ahead was saved while the clock was wrong. It would count as the
+/// latest one until that day comes and hide every test in between. A small difference between two
+/// clocks does no harm.
+fn parse(bytes: &[u8], now: DateTime<FixedOffset>) -> Vec<Entry> {
     let mut entries: Vec<(DateTime<FixedOffset>, Entry)> = String::from_utf8_lossy(bytes)
         .lines()
         .filter_map(|line| {
             let entry: Entry = serde_json::from_str(line).ok()?;
-            Some((entry.time()?, entry))
+            let time = entry.time().filter(|time| *time - now <= TimeDelta::days(1))?;
+            Some((time, entry))
         })
         .collect();
     // Compared as points in time: the text order is wrong after travelling to another time zone.
@@ -219,12 +239,18 @@ fn snapshot_due_at(entries: &[Entry], now: DateTime<FixedOffset>) -> bool {
 
 // ---------------------------------------------------------------- picking entries
 
-/// Load tests that ran to the end and measured a temperature, with their highest one.
+/// Below this many seconds a load test can end before the heatsink is warm, and then even a laptop
+/// with blocked fans looks cool. `sehatop stress -s 5` stores such a test.
+const FULL_TEST_S: f64 = 20.0;
+
+/// Load tests that ran long enough and measured a temperature, with their highest one. An entry
+/// that doesn't say how long it took counts as a full one.
 pub(crate) fn load_tests(entries: &[Entry]) -> Vec<(&Entry, f64)> {
     entries
         .iter()
         .filter(|e| e.kind == "stress")
         .filter(|e| e.data.get("cancelled").and_then(Value::as_bool) != Some(true))
+        .filter(|e| e.num("seconds").is_none_or(|s| s >= FULL_TEST_S))
         .filter_map(|e| Some((e, e.num("max_temp_c")?)))
         .collect()
 }
@@ -644,6 +670,36 @@ mod tests {
         assert_eq!(kinds, ["smart", "snapshot"]);
     }
 
+    /// Two first starts at once: the slower one must not take away what the faster one has saved.
+    #[test]
+    fn a_copy_never_replaces_a_history() {
+        let home = tempfile::tempdir().unwrap();
+        let (copy, file) = (home.path().join("copy"), home.path().join("history.jsonl"));
+        write(&copy, "older");
+        put_in_place(&copy, &file).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "older");
+        write(&file, "older and newer");
+        write(&copy, "older");
+        put_in_place(&copy, &file).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "older and newer");
+    }
+
+    #[test]
+    fn a_link_to_a_history_elsewhere_stays_a_link() {
+        let home = tempfile::tempdir().unwrap();
+        let place = place(None, home.path());
+        write(place.older.as_ref().unwrap(), OLD_LINE);
+        // Points to a drive that is not there right now.
+        let elsewhere = home.path().join("drive.jsonl");
+        fs::create_dir_all(place.file.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &place.file).unwrap();
+        assert_eq!(load_from(&place), []);
+        assert_eq!(fs::read_link(&place.file).unwrap(), elsewhere);
+        append_to(&place, "snapshot", json!({})).unwrap();
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap().lines().count(), 1);
+        assert_eq!(fs::read_dir(place.file.parent().unwrap()).unwrap().count(), 1, "no copy is left");
+    }
+
     #[test]
     fn a_failed_copy_still_shows_the_older_history() {
         let home = tempfile::tempdir().unwrap();
@@ -691,14 +747,47 @@ mod tests {
             "[1, 2]",
             r#"{"ts": "2026-12-09T10:00:00+08:00", "kind": "third"}"#,
         ];
-        let entries = parse(text.join("\n").as_bytes());
+        let now = DateTime::parse_from_rfc3339("2026-12-24T10:00:00+08:00").unwrap();
+        let entries = parse(text.join("\n").as_bytes(), now);
         let kinds: Vec<&str> = entries.iter().map(|e| e.kind.as_str()).collect();
         assert_eq!(kinds, ["first", "second", "third"]);
         assert_eq!((entries[0].num("n"), entries[2].num("n")), (Some(4.0), None));
         // A cut-off character must not take the other lines with it.
         let mut bytes = text[0].as_bytes().to_vec();
         bytes.extend(b"\n{\"ts\": \"\xc3\n");
-        assert_eq!(parse(&bytes).len(), 1);
+        assert_eq!(parse(&bytes, now).len(), 1);
+    }
+
+    /// Saved while the clock was years ahead. Without care it would be the latest one until 2999.
+    #[test]
+    fn entries_from_a_wrong_clock_do_not_hide_later_ones() {
+        let home = tempfile::tempdir().unwrap();
+        let place = place(Some(home.path().as_os_str()), home.path());
+        let lines = [
+            r#"{"ts": "2999-01-01T10:00:00+08:00", "kind": "stress", "data": {"max_temp_c": 60}}"#,
+            r#"{"ts": "2999-01-01T10:00:00+08:00", "kind": "smart", "data": {"percentage_used": 1}}"#,
+            r#"{"ts": "2999-01-01T10:00:00+08:00", "kind": "snapshot", "data": {}}"#,
+            r#"{"ts": "2026-12-09T10:00:00+08:00", "kind": "stress", "data": {"max_temp_c": 95}}"#,
+            r#"{"ts": "2026-12-10T10:00:00+08:00", "kind": "smart", "data": {"percentage_used": 23}}"#,
+        ];
+        write(&place.file, &(lines.join("\n") + "\n"));
+        let entries = load_from(&place);
+        assert_eq!(latest(&entries, "smart").unwrap().num("percentage_used"), Some(23.0));
+        assert_eq!(load_tests(&entries).last().unwrap().1, 95.0);
+        assert_eq!(notes(&entries, En)[0], ("10 Dec".to_string(), "SSD check: 23% worn".to_string()));
+        let heat = trend(&entries, Topic::Heat);
+        assert_eq!((heat.before, heat.now), (pair("95°C", "9 Dec"), None));
+        assert_eq!(fs::read_to_string(&place.file).unwrap().lines().count(), 5, "the file keeps them");
+    }
+
+    #[test]
+    fn a_clock_that_is_a_little_ahead_is_fine() {
+        let now = DateTime::parse_from_rfc3339("2026-12-24T10:00:00+08:00").unwrap();
+        let count = |ts: &str| parse(format!(r#"{{"ts": "{ts}", "kind": "smart"}}"#).as_bytes(), now).len();
+        assert_eq!(count("2026-12-25T10:00:00+08:00"), 1);
+        assert_eq!(count("2026-12-25T10:00:01+08:00"), 0);
+        // The same moment, written in another time zone.
+        assert_eq!(count("2026-12-25T02:00:00+00:00"), 1);
     }
 
     #[test]
@@ -865,6 +954,8 @@ mod tests {
             .map(|day| entry(&format!("2026-12-{day:02}"), "stress", json!({"max_temp_c": 70 + day})))
             .collect();
         entries.push(entry("2026-12-21", "stress", json!({"max_temp_c": 99, "cancelled": true})));
+        // Too short to get hot, so it would look like a big improvement.
+        entries.push(entry("2026-12-22", "stress", json!({"max_temp_c": 60, "seconds": 5})));
         let heat = trend(&entries, Topic::Heat);
         assert_eq!((heat.before, heat.now.as_deref()), (pair("89°C", "19 Dec"), Some("90°C")));
         assert_eq!((heat.bars.len(), heat.bars[0].0.as_str()), (14, "7"));

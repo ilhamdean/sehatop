@@ -49,7 +49,7 @@ pub(super) fn wifi(input: &Input) -> Option<Check> {
         _ => (Level::Attention, lang.t("The adapter keeps crashing", "Adapternya sering macet").to_string()),
     };
     let word = if crashes == 1 { "crash" } else { "crashes" };
-    let value = counted(crashes, lang.t(word, "putus"), lang);
+    let value = counted(crashes, lang.t(word, "macet"), lang);
     let mut check = Check::new("wifi", level, "WiFi", sentence, value);
     if crashes == 0 {
         check.detail.text = lang
@@ -76,7 +76,7 @@ pub(super) fn wifi(input: &Input) -> Option<Check> {
         .rev()
         .map(|(day, n)| {
             let word = if *n == 1 { "crash" } else { "crashes" };
-            let value = counted(*n, lang.t(word, "putus"), lang);
+            let value = counted(*n, lang.t(word, "macet"), lang);
             Measurement::new(lang.day(&day.to_string()), value, "")
         })
         .collect();
@@ -346,6 +346,15 @@ mod tests {
         let ten = [("2026-12-20", 5), ("2026-12-24", 5)];
         assert_eq!(result(&ten), lines(Level::Attention, "The adapter keeps crashing", "10 crashes"));
         assert_eq!(result(&[("not a day", 99)]).0, Level::Good);
+        let result = |days: &[(&str, u32)]| {
+            let check = find(&crashes(days), &[], Id, "wifi").unwrap();
+            let days = check.detail.measurements.into_iter().map(|m| m.value).collect::<Vec<_>>();
+            (check.sentence, check.value, days.join(", "))
+        };
+        let lines = |sentence: &str, value: &str, days: &str| (sentence.into(), value.into(), days.into());
+        assert_eq!(result(&[old]), lines("Stabil dalam 7 hari terakhir", "0 macet", ""));
+        assert_eq!(result(&one), lines("Adapternya pernah macet sekali", "1 macet", "1 macet"));
+        assert_eq!(result(&nine), lines("Adapternya macet 9 kali", "9 macet", "5 macet, 4 macet"));
     }
 
     #[test]

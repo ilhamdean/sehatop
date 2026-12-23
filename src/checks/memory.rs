@@ -7,8 +7,8 @@ const LOW: f64 = 0.10;
 /// Percent of the last 5 minutes in which something waited for memory. Zero is normal, and from
 /// 5 on it can be felt.
 const WAITING: f64 = 5.0;
-/// Swap is the overflow. Linux leaves unused things there for days, so a well filled swap alone is
-/// no problem. From 90% on systemd starts to close programs.
+/// Swap is the reserve. Linux leaves unused things there for days, so a well filled swap alone is
+/// no problem. When it and the memory are both over 90% full, systemd starts to close programs.
 const SWAP_USED: f64 = 90.0;
 
 pub(super) fn memory(input: &Input) -> Option<Check> {
@@ -66,8 +66,9 @@ pub(super) fn memory(input: &Input) -> Option<Check> {
         problems.push((
             lang.t("Swap is almost full", "Swap hampir penuh").to_string(),
             lang.t(
-                "Swap is the slow overflow for when memory is full. Once it is full too, programs get closed.",
-                "Swap adalah cadangan yang lambat saat memori penuh. Kalau ikut penuh, program akan ditutup.",
+                // Nothing about its speed or its place: it can be on the disk or, as zram, in memory.
+                "Swap is the reserve for when memory runs short. Once both are full, programs get closed.",
+                "Swap adalah cadangan saat memori kurang. Kalau keduanya penuh, program akan ditutup.",
             )
             .to_string(),
         ));
@@ -100,7 +101,7 @@ pub(super) fn memory(input: &Input) -> Option<Check> {
     all.push(Measurement::new(lang.t("In use", "Terpakai"), lang.size(total - available), of_total));
     all.push(Measurement::new(lang.t("Free", "Bebas"), free, "").hot(is_low));
     if let Some(swap) = swap {
-        let note = lang.t("overflow when memory is full", "cadangan saat memori penuh");
+        let note = lang.t("for when memory runs short", "cadangan saat memori kurang");
         let name = lang.t("Swap in use", "Swap terpakai");
         all.push(Measurement::new(name, percent(swap, lang), note).hot(is_swapping));
     }
@@ -152,6 +153,23 @@ mod tests {
         assert_eq!(result(&with(|m| m.psi_mem_avg300 = Some(5.1))), bad("Programs wait for memory"));
         assert_eq!(result(&with(|m| m.swap_free = Some(100))), good("8.0 GB"));
         assert_eq!(result(&with(|m| m.swap_free = Some(99))), bad("Swap is almost full"));
+    }
+
+    /// On Fedora and Pop!_OS swap is compressed memory (zram), elsewhere it is space on the disk.
+    #[test]
+    fn what_swap_is_holds_for_both_kinds() {
+        let data = with(|m| m.swap_free = Some(99));
+        for (lang, swap) in [
+            (En, "Swap is the reserve for when memory runs short. Once both are full, programs get closed."),
+            (Id, "Swap adalah cadangan saat memori kurang. Kalau keduanya penuh, program akan ditutup."),
+        ] {
+            let check = find(&data, &[], lang, "memory").unwrap();
+            assert!(check.detail.text.starts_with(swap), "{}", check.detail.text);
+        }
+        assert_eq!(
+            measured(&line(&data, &[], "memory"), "Swap in use").unwrap().note,
+            "for when memory runs short"
+        );
     }
 
     #[test]

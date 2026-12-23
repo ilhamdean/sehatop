@@ -1,6 +1,8 @@
 //! Does the laptop get rid of its heat? Judged from the last load test, and from the temperature
 //! while there is nothing to do.
 
+use serde_json::Value;
+
 use super::{Action, ActionKind, Check, Input, Level, Measurement, degrees, filled, guides, power};
 use crate::history::{self, Entry};
 use crate::model::Cpu;
@@ -27,9 +29,16 @@ enum Verdict {
     KeepsSpeed,
     /// Hot, but not a single time slowed down by heat.
     HeatIsNoLimit,
-    /// Hot, and the test did not record what that did to the speed.
+    /// Hot, and nothing tells what that did to the speed.
     SpeedUnknown,
     SlowedByHeat,
+}
+
+/// The load test stores the speed at the start as `null` when it has none to trust: the CPU was hot
+/// or braking before the first good reading, or the laptop doesn't report a speed. The next test
+/// would be no different. The older tool left it out altogether.
+fn no_start_to_trust(test: &Entry) -> bool {
+    test.data.get("start_mhz").is_some_and(Value::is_null)
 }
 
 fn judge(test: &Entry, max: f64) -> Verdict {
@@ -39,8 +48,9 @@ fn judge(test: &Entry, max: f64) -> Verdict {
         _ => None,
     };
     let throttled = events.is_some_and(|n| n > 0.0);
+    let held_back = throttled && no_start_to_trust(test);
     if max < HOT {
-        let limited = throttled && slower == Some(true);
+        let limited = held_back || throttled && slower == Some(true);
         return if limited { Verdict::SlowsToStayCool } else { Verdict::Cool };
     }
     match slower {
@@ -48,6 +58,8 @@ fn judge(test: &Entry, max: f64) -> Verdict {
         // Zero events means the drop came from the power limit. A missing counter proves nothing.
         _ if events == Some(0.0) => Verdict::HeatIsNoLimit,
         Some(true) => Verdict::SlowedByHeat,
+        // At any power: the counter proves the braking, and it usually began within a second.
+        None if held_back => Verdict::SlowedByHeat,
         None if throttled && test.num("avg_w").is_none_or(|w| w < WEAK_BELOW_WATTS) => Verdict::SlowedByHeat,
         None => Verdict::SpeedUnknown,
     }
@@ -100,7 +112,7 @@ fn sentence(verdict: Verdict, input: &Input) -> &'static str {
         Verdict::SlowsToStayCool => lang.t("Slows down to stay cool", "Melambat supaya tidak panas"),
         Verdict::KeepsSpeed => lang.t("Warm, but keeps its speed", "Hangat, tapi tidak melambat"),
         Verdict::HeatIsNoLimit => lang.t("Warm, but not slowed by heat", "Panas tidak membuatnya lambat"),
-        Verdict::SpeedUnknown => lang.t("Gets warm under heavy work", "Hangat saat kerja berat"),
+        Verdict::SpeedUnknown => lang.t("Hot, unclear if it gets slower", "Panas, belum tentu melambat"),
         Verdict::SlowedByHeat => lang.t("Gets hot under heavy work", "Cepat panas saat kerja berat"),
     }
 }
@@ -159,6 +171,16 @@ fn explain(test: &Entry, max: &str, verdict: Verdict, input: &Input) -> String {
         Verdict::HeatIsNoLimit => lang.t(
             format!("The CPU reaches {max} in the test, but it never had to slow down because of the heat."),
             format!("CPU mencapai {max} saat dites, tapi tidak pernah sampai melambat karena panas."),
+        ),
+        Verdict::SpeedUnknown if no_start_to_trust(test) => lang.t(
+            format!(
+                "The CPU reached {max} in the last test. Whether the heat makes it slower can't be \
+                 measured on this laptop."
+            ),
+            format!(
+                "CPU mencapai {max} di tes terakhir. Di laptop ini tidak bisa diukur apakah panas itu \
+                 membuatnya lebih lambat."
+            ),
         ),
         Verdict::SpeedUnknown => lang.t(
             format!(
@@ -276,7 +298,7 @@ fn measurements(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::super::testing::{entry, find, line, measured};
     use super::*;
@@ -330,9 +352,49 @@ mod tests {
         assert_eq!(old(json!(855), json!(47.4)), hot);
         assert_eq!(old(json!(855), json!(null)), hot);
         // It ran at a high power, and nobody wrote down what the heat cost.
-        assert_eq!(old(json!(855), json!(60)), (Level::Good, "Gets warm under heavy work".into()));
-        assert_eq!(old(json!(null), json!(47.4)), (Level::Good, "Gets warm under heavy work".into()));
+        assert_eq!(old(json!(855), json!(60)), (Level::Good, "Hot, unclear if it gets slower".into()));
+        assert_eq!(old(json!(null), json!(47.4)), (Level::Good, "Hot, unclear if it gets slower".into()));
         assert_eq!(old(json!(0), json!(47.4)), (Level::Good, "Warm, but not slowed by heat".into()));
+    }
+
+    /// The load test stores an empty start speed when the CPU was hot or braking before the first
+    /// reading that could be trusted.
+    #[test]
+    fn hot_from_the_first_second_is_never_called_fast() {
+        let test = |max: f64, events: Option<f64>, watts: f64| {
+            after_test(json!({"seconds": 30, "max_temp_c": max, "start_mhz": null, "avg_mhz_late": 3400,
+                "throttle_events": events, "avg_w": watts}))
+        };
+        for max in [90.0, 95.0, 100.0] {
+            for watts in [20.0, 46.0, 65.0, 130.0] {
+                let check = test(max, Some(900.0), watts);
+                let line = (check.level, check.sentence.as_str());
+                assert_eq!(line, (Level::Attention, "Gets hot under heavy work"), "{max}°C, {watts} W");
+            }
+        }
+        // No counter, as on AMD: nobody knows, and another test would not tell either.
+        let check = test(95.0, None, 46.0);
+        assert_eq!((check.level, check.sentence.as_str()), (Level::Good, "Hot, unclear if it gets slower"));
+        assert!(!check.detail.text.contains("test again"), "{}", check.detail.text);
+        assert_eq!(test(95.0, Some(0.0), 46.0).sentence, "Warm, but not slowed by heat");
+        // The counter rose at once, so it is the braking that keeps it below 90°C.
+        assert_eq!(test(85.0, Some(900.0), 25.0).sentence, "Slows down to stay cool");
+        assert_eq!(test(85.0, None, 25.0).sentence, "Stays cool under heavy work");
+    }
+
+    #[test]
+    fn a_test_of_a_few_seconds_says_nothing_about_cooling() {
+        let test = |day, seconds: Value, max| {
+            entry(day, "stress", json!({"seconds": seconds, "max_temp_c": max, "throttle_events": 9}))
+        };
+        let full = test("2026-12-09", json!(30), 95);
+        let short = test("2026-12-10", json!(5), 70);
+        assert_eq!(line(&sample(), &[full, short.clone()], "cooling").value, "95°C");
+        assert_eq!(line(&sample(), &[short], "cooling").level, Level::NotChecked);
+        assert_eq!(line(&sample(), &[test("2026-12-10", json!(19), 70)], "cooling").level, Level::NotChecked);
+        assert_eq!(line(&sample(), &[test("2026-12-10", json!(20), 70)], "cooling").level, Level::Good);
+        // The older tool did not always store it.
+        assert_eq!(line(&sample(), &[test("2026-12-10", json!(null), 70)], "cooling").level, Level::Good);
     }
 
     #[test]
