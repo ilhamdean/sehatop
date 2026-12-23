@@ -351,7 +351,7 @@ mod tests {
         let start_mhz = start_speed(&start, early, first, result.avg_mhz_late);
         let data = serde_json::to_value(StressResult { start_mhz, ..result }).unwrap();
         let test =
-            Entry { ts: "2026-12-24T09:00:00+07:00".into(), kind: "stress".into(), data, source: None };
+            Entry { ts: "2026-12-09T09:00:00+07:00".into(), kind: "stress".into(), data, source: None };
         let checks = checks::evaluate(&crate::model::sample(), &[test], Lang::En);
         let line = checks.into_iter().find(|c| c.id == "cooling").unwrap();
         (line.level, line.sentence)
@@ -361,6 +361,7 @@ mod tests {
     fn a_laptop_that_is_held_back_from_the_first_second_is_not_called_fine() {
         let hot = (Level::Attention, "Gets hot under heavy work".to_string());
         let after = |events| StressResult {
+            seconds: 30.0,
             max_temp_c: Some(97.0),
             avg_mhz_late: Some(3400.0),
             avg_w: Some(46.0),
