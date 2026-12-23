@@ -14,6 +14,9 @@ const FAN_DRIVERS: [&str; 5] = ["asus", "thinkpad", "dell_smm", "hp", "applesmc"
 /// Their fans belong to the graphics card, not the CPU.
 const GPU_DRIVERS: [&str; 5] = ["amdgpu", "nouveau", "radeon", "i915", "xe"];
 
+/// All bits set: some ThinkPads answer this when they can't tell how fast the fan turns.
+const NO_FAN_SPEED: f64 = 65_535.0;
+
 /// Where the readings live. Searched once, because `sensors()` runs every second.
 struct Paths {
     /// The `tempN_input` of the whole CPU; its limits lie beside it.
@@ -65,7 +68,7 @@ fn cpu_dirs(sys: &Path) -> Vec<PathBuf> {
 
 fn read_sensors(paths: &Paths) -> Sensors {
     let freqs: Vec<f64> = paths.freqs.iter().filter_map(read_num).filter(|f| *f > 0.0).collect();
-    let fan = |file: &str| paths.fan.as_ref().and_then(|d| read_num(d.join(file)));
+    let fan = |file: &str| read_num(paths.fan.as_ref()?.join(file)).filter(|rpm| *rpm != NO_FAN_SPEED);
     Sensors {
         at: Instant::now(),
         temp_c: paths.temp.as_ref().and_then(read_num).map(|t| t / 1000.0),
@@ -216,6 +219,16 @@ mod tests {
             ("class/hwmon/hwmon1/name", "asus"),
         ]);
         assert_eq!(s.fan_cpu, Some(2500.0));
+    }
+
+    #[test]
+    fn a_fan_speed_with_all_bits_set_is_missing() {
+        let (s, _) = sensors_in(&[
+            ("class/hwmon/hwmon0/name", "thinkpad"),
+            ("class/hwmon/hwmon0/fan1_input", "65535"),
+            ("class/hwmon/hwmon0/fan2_input", "3400"),
+        ]);
+        assert_eq!((s.fan_cpu, s.fan_gpu), (None, Some(3400.0)));
     }
 
     #[test]
