@@ -1,0 +1,181 @@
+//! Is there enough memory for what is running?
+
+use super::{Check, Input, Level, Measurement, filled, logs, percent};
+
+/// Below a tenth the system starts to throw out what it keeps ready for programs.
+const LOW: f64 = 0.10;
+/// Percent of the last 5 minutes in which something waited for memory. Zero is normal, and from
+/// 5 on it can be felt.
+const WAITING: f64 = 5.0;
+/// Swap is the overflow. Half of it in use means that memory was short for a while.
+const SWAP_USED: f64 = 50.0;
+
+pub(super) fn memory(input: &Input) -> Option<Check> {
+    let lang = input.lang;
+    let memory = input.data.memory.as_ref()?;
+    let total = memory.total.filter(|t| *t > 0)?;
+    let available = memory.available?.min(total);
+    let free = lang.size(available);
+    let used = (total - available) as f64 / total as f64 * 100.0;
+    let swap = memory.swap_total.filter(|t| *t > 0).zip(memory.swap_free).map(|(swap, free)| {
+        let used = swap.saturating_sub(free) as f64;
+        used / swap as f64 * 100.0
+    });
+    let waiting = memory.psi_mem_avg300;
+    let logs = input.data.logs.as_ref().filter(|l| l.readable);
+    let kills = logs.map(|l| l.oom_kills);
+    let window = logs.map(|l| logs::window(l, input)).unwrap_or_default();
+
+    let is_low = (available as f64) < total as f64 * LOW;
+    let is_waiting = waiting.is_some_and(|w| w > WAITING);
+    let is_swapping = swap.is_some_and(|s| s > SWAP_USED);
+    let was_out = kills.is_some_and(|n| n > 0);
+
+    // Worst first: the first one is the sentence, and the detail page explains all of them.
+    let mut problems: Vec<(String, String)> = Vec::new();
+    if was_out {
+        problems.push((
+            lang.t("Ran out, programs were closed", "Pernah habis, program ditutup").to_string(),
+            lang.t(
+                format!("Memory ran out {window}, and the system closed programs to go on."),
+                format!("Memori sempat habis {window}, dan sistem terpaksa menutup program."),
+            ),
+        ));
+    }
+    if is_low {
+        problems.push((
+            lang.t(format!("Almost full, {free} free"), format!("Hampir penuh, {free} bebas")),
+            lang.t(
+                format!("Only {free} of {} is free, so the laptop can get slow.", lang.size(total)),
+                format!("Tinggal {free} dari {} yang bebas, jadi laptop bisa melambat.", lang.size(total)),
+            ),
+        ));
+    }
+    if is_waiting {
+        problems.push((
+            lang.t("Programs wait for memory", "Program menunggu memori").to_string(),
+            lang.t(
+                "Programs had to wait for memory in the last 5 minutes, which feels like stuttering.",
+                "Dalam 5 menit terakhir program harus menunggu memori. Rasanya laptop tersendat.",
+            )
+            .to_string(),
+        ));
+    }
+    if is_swapping {
+        problems.push((
+            lang.t("Swap is more than half full", "Swap terisi lebih dari separuh").to_string(),
+            lang.t(
+                "Swap is the slow overflow for when memory is full, and more than half of it is in use.",
+                "Swap adalah cadangan yang lambat saat memori penuh, dan lebih dari separuhnya terpakai.",
+            )
+            .to_string(),
+        ));
+    }
+
+    let level = if problems.is_empty() { Level::Good } else { Level::Attention };
+    let sentence = problems.first().map_or_else(
+        || lang.t(format!("Enough room, {free} free"), format!("Masih lega, {free} bebas")),
+        |(sentence, _)| sentence.clone(),
+    );
+    let name = lang.t("Memory", "Memori");
+    let mut check = Check::new("memory", level, name, sentence, percent(used, lang));
+    check.meter = filled(used);
+    check.detail.text = if problems.is_empty() {
+        lang.t("Programs have enough memory right now.", "Saat ini memori cukup untuk semua program.")
+            .to_string()
+    } else {
+        let advice = lang.t(
+            "Close programs and browser tabs you don't need. If it happens often, the laptop needs more \
+             memory for this work.",
+            "Tutup program dan tab browser yang tidak dipakai. Kalau sering terjadi, laptop butuh memori \
+             lebih besar untuk pekerjaan ini.",
+        );
+        let texts = problems.iter().map(|(_, text)| text.as_str());
+        texts.chain([advice]).collect::<Vec<_>>().join(" ")
+    };
+
+    let of_total = lang.t(format!("of {}", lang.size(total)), format!("dari {}", lang.size(total)));
+    let all = &mut check.detail.measurements;
+    all.push(Measurement::new(lang.t("In use", "Terpakai"), lang.size(total - available), of_total));
+    all.push(Measurement::new(lang.t("Free", "Bebas"), free, "").hot(is_low));
+    if let Some(swap) = swap {
+        let note = lang.t("overflow when memory is full", "cadangan saat memori penuh");
+        let name = lang.t("Swap in use", "Swap terpakai");
+        all.push(Measurement::new(name, percent(swap, lang), note).hot(is_swapping));
+    }
+    if let Some(waiting) = waiting {
+        let name = lang.t("Waiting for memory", "Menunggu memori");
+        let note = lang.t("of the last 5 minutes", "dari 5 menit terakhir");
+        all.push(Measurement::new(name, format!("{}%", lang.num(waiting, 1)), note).hot(is_waiting));
+    }
+    if let Some(kills) = kills {
+        let name = lang.t("Programs closed", "Program yang ditutup");
+        all.push(Measurement::new(name, lang.num(f64::from(kills), 0), window).hot(was_out));
+    }
+    Some(check)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::{find, line, measured};
+    use super::*;
+    use crate::lang::Lang::{En, Id};
+    use crate::model::{Data, Logs, Memory, sample};
+
+    fn with(edit: impl Fn(&mut Memory)) -> Data {
+        let mut data = sample();
+        let mut memory = Memory {
+            total: Some(16_000_000_000),
+            available: Some(8_000_000_000),
+            swap_total: Some(1000),
+            swap_free: Some(1000),
+            psi_mem_avg300: Some(0.0),
+        };
+        edit(&mut memory);
+        data.memory = Some(memory);
+        data
+    }
+
+    fn result(data: &Data) -> (Level, String) {
+        let check = line(data, &[], "memory");
+        (check.level, check.sentence)
+    }
+
+    #[test]
+    fn every_limit_from_both_sides() {
+        let good = |free: &str| (Level::Good, format!("Enough room, {free} free"));
+        let bad = |sentence: &str| (Level::Attention, sentence.to_string());
+        assert_eq!(result(&with(|m| m.available = Some(1_600_000_000))), good("1.6 GB"));
+        assert_eq!(result(&with(|m| m.available = Some(1_599_999_999))), bad("Almost full, 1.6 GB free"));
+        assert_eq!(result(&with(|m| m.psi_mem_avg300 = Some(5.0))), good("8.0 GB"));
+        assert_eq!(result(&with(|m| m.psi_mem_avg300 = Some(5.1))), bad("Programs wait for memory"));
+        assert_eq!(result(&with(|m| m.swap_free = Some(500))), good("8.0 GB"));
+        assert_eq!(result(&with(|m| m.swap_free = Some(499))), bad("Swap is more than half full"));
+    }
+
+    #[test]
+    fn missing_readings_are_no_problem() {
+        let data = with(|m| {
+            (m.swap_total, m.swap_free, m.psi_mem_avg300) = (Some(0), Some(0), None);
+        });
+        let check = line(&data, &[], "memory");
+        assert_eq!((check.level, check.value.as_str(), check.meter), (Level::Good, "50%", Some(0.5)));
+        assert_eq!(measured(&check, "Swap in use"), None);
+        assert_eq!(find(&with(|m| m.available = None), &[], En, "memory"), None);
+        assert_eq!(find(&with(|m| m.total = Some(0)), &[], En, "memory"), None);
+    }
+
+    #[test]
+    fn closed_programs_come_first_and_the_rest_is_in_the_detail() {
+        let mut data = with(|m| m.available = Some(100_000_000));
+        data.logs.as_mut().unwrap().oom_kills = 2;
+        let check = line(&data, &[], "memory");
+        assert_eq!(check.sentence, "Ran out, programs were closed");
+        assert!(check.detail.text.contains("in the last 7 days") && check.detail.text.contains("100 MB"));
+        assert_eq!(find(&data, &[], Id, "memory").unwrap().sentence, "Pernah habis, program ditutup");
+        // A log that can't be read says nothing, whatever its counters hold.
+        data = with(|_| {});
+        data.logs = Some(Logs { oom_kills: 2, readable: false, ..Logs::default() });
+        assert_eq!(result(&data).0, Level::Good);
+    }
+}
