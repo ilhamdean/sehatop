@@ -172,10 +172,14 @@ impl Runtime {
     }
 
     fn draw(&mut self) -> io::Result<()> {
-        let size = self.screen.terminal.size()?;
-        self.app.resize(size.width, size.height);
-        self.app.dirty = false;
-        self.screen.terminal.draw(|frame| draw(&self.app, frame))?;
+        let app = &mut self.app;
+        self.screen.terminal.draw(|frame| {
+            // Asking the terminal again could give another size than the one this frame has.
+            let size = frame.area();
+            app.resize(size.width, size.height);
+            draw(app, frame);
+        })?;
+        app.dirty = false;
         Ok(())
     }
 

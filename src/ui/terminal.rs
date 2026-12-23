@@ -1,24 +1,34 @@
 //! Taking over the terminal, lending it to a command for a while, and always giving it back.
 
+use std::fs::File;
 use std::io::{self, Stdout, Write, stdout};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::cursor::Show;
+use ratatui::crossterm::cursor::{MoveTo, Show};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 
 use crate::lang::Lang;
 
 /// The app's own screen is showing. Leaving it twice would move the cursor over the text below.
 static OPEN: AtomicBool = AtomicBool::new(false);
+
+/// How the terminal was set when the app started. A command that was stopped at a password prompt
+/// can leave it without echo, and what crossterm saves after that would be the broken state.
+static MODE: OnceLock<Termios> = OnceLock::new();
+
+fn tty() -> io::Result<File> {
+    File::open("/dev/tty")
+}
 
 /// The app's screen. The user's terminal comes back when this is dropped.
 pub struct Screen {
@@ -30,6 +40,9 @@ pub struct Screen {
 impl Screen {
     pub fn open() -> io::Result<Screen> {
         restore_on_panic();
+        if let Ok(mode) = tty().and_then(|tty| Ok(tcgetattr(tty)?)) {
+            let _ = MODE.set(mode);
+        }
         let opened = take_over().and_then(|()| Terminal::new(CrosstermBackend::new(stdout())));
         match opened {
             Ok(terminal) => Ok(Screen { terminal, lent: Arc::default() }),
@@ -46,6 +59,7 @@ impl Screen {
         restore();
         let result = work();
         take_over()?;
+        forget_typed_keys()?;
         // Forget what was on the screen, so the next frame is drawn in full. `Terminal::clear`
         // would first ask the terminal for the cursor position, which not every one answers.
         let size = self.terminal.size()?;
@@ -64,14 +78,19 @@ impl Drop for Screen {
 fn take_over() -> io::Result<()> {
     enable_raw_mode()?;
     OPEN.store(true, Relaxed);
-    execute!(stdout(), EnterAlternateScreen)
+    // A console without a second screen would keep the old text between ours.
+    execute!(stdout(), EnterAlternateScreen, Clear(ClearType::All))
 }
 
 /// Errors are ignored: this also runs when the terminal is already gone.
 pub fn restore() {
     let _ = disable_raw_mode();
+    if let (Some(mode), Ok(tty)) = (MODE.get(), tty()) {
+        let _ = tcsetattr(tty, OptionalActions::Now, mode);
+    }
     if OPEN.swap(false, Relaxed) {
-        let _ = execute!(stdout(), LeaveAlternateScreen, Show);
+        // The same console would otherwise mix what follows with the last frame.
+        let _ = execute!(stdout(), Clear(ClearType::All), MoveTo(0, 0), LeaveAlternateScreen, Show);
     }
 }
 
@@ -139,11 +158,16 @@ pub fn wait_for_enter(lang: Lang) {
     let _ = read_until_enter();
 }
 
-fn read_until_enter() -> io::Result<()> {
-    // Keys typed while the command was running were not meant for this question.
+/// Keys typed while a command was running were not meant for what comes after it.
+fn forget_typed_keys() -> io::Result<()> {
     while event::poll(Duration::ZERO)? {
         event::read()?;
     }
+    Ok(())
+}
+
+fn read_until_enter() -> io::Result<()> {
+    forget_typed_keys()?;
     loop {
         let Event::Key(key) = event::read()? else { continue };
         let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
