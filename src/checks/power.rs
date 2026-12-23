@@ -6,10 +6,13 @@ use crate::model::{Data, Gpu, Power, ProfileTool};
 
 /// asusd has its own table of how hard the CPU works in each profile. This maps the two calm
 /// profiles to calm settings again. asusd rewrites the file when it stops, so it has to stop first.
-const EPP_FIX: &str = "sudo systemctl stop asusd && sudo sed -i \
-    -e 's/profile_quiet_epp: Performance/profile_quiet_epp: BalancePower/' \
-    -e 's/profile_balanced_epp: Performance/profile_balanced_epp: BalancePerformance/' \
-    /etc/asusd/asusd.ron && sudo systemctl start asusd";
+///
+/// All in one root shell: asusd starts again whatever happened before, without asking for the
+/// password a second time while it is stopped. The exit code still tells when a step failed.
+const EPP_FIX: &str = "sudo sh -c 'systemctl stop asusd && sed -i \
+    -e \"s/profile_quiet_epp: Performance/profile_quiet_epp: BalancePower/\" \
+    -e \"s/profile_balanced_epp: Performance/profile_balanced_epp: BalancePerformance/\" \
+    /etc/asusd/asusd.ron; result=$?; systemctl start asusd && exit $result'";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Profile {
@@ -318,8 +321,30 @@ mod tests {
         assert!(
             command.contains("s/profile_balanced_epp: Performance/profile_balanced_epp: BalancePerformance/")
         );
-        assert!(command.starts_with("sudo systemctl stop asusd && sudo sed -i -e 's/"));
         assert_eq!(find(&epp, &[], Id, "asus-power").unwrap().sentence, "Balanced tidak hemat daya");
+    }
+
+    /// Runs the command with stand-ins for every program in it, so nothing real is touched.
+    #[test]
+    fn the_asus_service_always_starts_again() {
+        let run = |broken: &str| {
+            let stand_ins = r#"
+                sudo() { "$@"; }
+                sh() { eval "$2"; }
+                systemctl() { echo "$1"; [ "$1" != "$BROKEN" ]; }
+                sed() { echo sed; [ sed != "$BROKEN" ]; }
+            "#;
+            let mut shell = std::process::Command::new("/bin/sh");
+            shell.args(["-c", &format!("{stand_ins}\n{EPP_FIX}")]);
+            let output = shell.env("PATH", "/nowhere").env("BROKEN", broken).output().unwrap();
+            let steps = String::from_utf8(output.stdout).unwrap();
+            (steps.split_whitespace().collect::<Vec<_>>().join(" "), output.status.success())
+        };
+        assert_eq!(run("nothing"), ("stop sed start".to_string(), true));
+        assert_eq!(run("sed"), ("stop sed start".to_string(), false));
+        assert_eq!(run("start"), ("stop sed start".to_string(), false));
+        // Not stopped, so the file must stay as it is: asusd would write over it.
+        assert_eq!(run("stop"), ("stop start".to_string(), false));
     }
 
     #[test]

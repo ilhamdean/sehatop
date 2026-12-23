@@ -53,17 +53,20 @@ fn start(tx: &Sender<Reading>, network_limit: Duration) {
     spawn(tx, &busy, || Reading::Memory(hardware::memory()));
     spawn(tx, &busy, || Reading::Battery(hardware::battery()));
     spawn(tx, &busy, || Reading::Disk(disk::disk()));
-    spawn(tx, &busy, || Reading::Logs(journal::logs()));
+    spawn(tx, &busy, || journal::logs().map(Reading::Logs));
     let to = tx.clone();
     thread::spawn(move || send(&to, Reading::Updates(packages::updates(busy, network_limit))));
     let to = tx.clone();
     thread::spawn(move || cpu(&to, &idle, sensors::cpu(), sensors::idle_temp));
 }
 
-fn spawn(tx: &Sender<Reading>, busy: &Sender<()>, job: fn() -> Reading) {
+/// A job that returns `None` sends nothing, so its part of `Data` stays missing.
+fn spawn<R: Into<Option<Reading>> + 'static>(tx: &Sender<Reading>, busy: &Sender<()>, job: fn() -> R) {
     let (tx, busy) = (tx.clone(), busy.clone());
     thread::spawn(move || {
-        send(&tx, job());
+        if let Some(reading) = job().into() {
+            send(&tx, reading);
+        }
         // Named here so that the thread owns it; a panic drops it too.
         drop(busy);
     });
@@ -142,9 +145,10 @@ mod tests {
     }
 
     #[test]
-    fn a_collector_that_panics_holds_nobody_up() {
+    fn a_collector_without_an_answer_holds_nobody_up() {
         let ((tx, rx), (busy, idle)) = (channel(), channel::<()>());
-        spawn(&tx, &busy, || panic!("a test of a broken collector"));
+        spawn::<Reading>(&tx, &busy, || panic!("a test of a broken collector"));
+        spawn::<Option<Reading>>(&tx, &busy, || None);
         drop((tx, busy));
         assert!(rx.recv().is_err());
         assert!(idle.recv().is_err());

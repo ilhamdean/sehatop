@@ -25,8 +25,11 @@ pub(super) fn updates(busy: Sender<()>, network_limit: Duration) -> Updates {
 }
 
 fn packages(busy: Sender<()>, network_limit: Duration) -> (Option<u32>, Option<&'static str>) {
-    if util::has("apt") {
-        let out = run(&["apt", "list", "--upgradable"], LOCAL_LIMIT);
+    if util::has("apt-get") {
+        // Only simulated. `apt list --upgradable` would also name what `apt upgrade` holds back,
+        // such as updates that Ubuntu gives to a few people first.
+        let upgrade = ["apt-get", "-s", "-o", "Debug::NoLocking=1", "--with-new-pkgs", "upgrade"];
+        let out = run(&upgrade, LOCAL_LIMIT);
         (out.ok().then(|| count_apt(&out.stdout)), Some("sudo apt upgrade"))
     } else if util::has("dnf") {
         let out = run(&["dnf", "-q", "check-update", "--cacheonly"], LOCAL_LIMIT);
@@ -43,8 +46,14 @@ fn packages(busy: Sender<()>, network_limit: Duration) -> (Option<u32>, Option<&
     }
 }
 
+/// Lines of `Inst name [old version] (new version ...)`. Without the old version it is a package
+/// that an update brings along, not an update.
 fn count_apt(output: &str) -> u32 {
-    output.lines().filter(|l| l.contains("[upgradable")).count() as u32
+    let is_update = |line: &&str| {
+        let mut words = line.split_whitespace();
+        words.next() == Some("Inst") && words.nth(1).is_some_and(|word| word.starts_with('['))
+    };
+    output.lines().filter(is_update).count() as u32
 }
 
 /// Exit code 100 means "there are updates", 0 means none; anything else is a failure.
@@ -99,10 +108,26 @@ mod tests {
     }
 
     #[test]
-    fn apt_counts_only_upgradable_lines() {
-        let out = "Listing...\nvim/noble 2:9.1 amd64 [upgradable from: 2:9.0]\n";
-        assert_eq!(count_apt(out), 1);
-        assert_eq!(count_apt("Listing...\n"), 0);
+    fn apt_counts_only_what_an_upgrade_would_replace() {
+        let out = "\
+Reading package lists...
+The following upgrades have been deferred due to phasing:
+  libheld
+The following packages have been kept back:
+  kept
+The following NEW packages will be installed:
+  linux-image-6.8.0-51-generic
+The following packages will be upgraded:
+  linux-image-generic vim
+2 upgraded, 1 newly installed, 0 to remove and 2 not upgraded.
+Inst linux-image-6.8.0-51-generic (6.8.0-51.52 Ubuntu:24.04/noble-updates [amd64])
+Inst linux-image-generic [6.8.0-50.51] (6.8.0-51.52 Ubuntu:24.04/noble-updates [amd64])
+Inst vim [2:9.0] (2:9.1 Ubuntu:24.04/noble-updates [amd64])
+Conf vim (2:9.1 Ubuntu:24.04/noble-updates [amd64])
+";
+        assert_eq!(count_apt(out), 2);
+        assert_eq!(count_apt("0 upgraded, 0 newly installed, 0 to remove and 2 not upgraded.\n"), 0);
+        assert_eq!(count_apt("Inst\nInst x\n"), 0);
     }
 
     #[test]
