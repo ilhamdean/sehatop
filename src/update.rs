@@ -1,6 +1,9 @@
 //! Replaces sehatop with the newest release from GitHub. `curl` or `wget` downloads it and
 //! `sha256sum` checks it: they are already there on nearly every system.
 //!
+//! Every release has a file `version` with its number. The API of GitHub would tell it too, but only
+//! 60 times per hour for everybody behind the same address, such as an office.
+//!
 //! Only a `Version`, which is three numbers, ever goes into an address. The old file stays until
 //! the new one is complete, checked and has been started once.
 
@@ -12,22 +15,24 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
-
 use crate::lang::Lang;
 use crate::util::{has, run_until, tilde};
 
-const LATEST: &str = "https://api.github.com/repos/ilhamdean/sehatop/releases/latest";
+const NEWEST: &str = "https://github.com/ilhamdean/sehatop/releases/latest/download/version";
 const DOWNLOADS: &str = "https://github.com/ilhamdean/sehatop/releases/download";
 /// The only processor that a release has a file for.
 const BUILT_FOR: &str = "x86_64";
 
-/// The answer about the newest release is small, so this only cuts off a connection that hangs.
+/// The number of the newest release is small, so this only cuts off a connection that hangs.
 const ANSWER_LIMIT: Duration = Duration::from_secs(20);
 /// Enough for the 2.4 MB of a release at 10 kB/s. A connection that stands still ends sooner.
 const DOWNLOAD_LIMIT: Duration = Duration::from_secs(300);
-/// `sha256sum` and the first start of the new version take a fraction of a second.
+/// `sha256sum` and asking a file for its version take a fraction of a second.
 const CHECK_LIMIT: Duration = Duration::from_secs(30);
+/// The code of `run_until` for a file that is there and doesn't start.
+const COULD_NOT_RUN: i32 = 126;
+/// No update takes this long, so what is older was left behind.
+const LEFT_BEHIND: Duration = Duration::from_secs(3600);
 
 /// The version of this program.
 pub const RUNNING: Version = Version([
@@ -93,7 +98,7 @@ impl From<io::Error> for Trouble {
 }
 
 impl Trouble {
-    /// What happened and what to do about it. Short, because the app has one line for it.
+    /// What happened and what to do about it.
     pub fn text(&self, lang: Lang) -> String {
         let (en, id) = match self {
             Trouble::NoDownloader => (
@@ -158,16 +163,21 @@ impl Trouble {
 
 /// The version of the newest release.
 pub fn newest(cancel: &AtomicBool) -> Result<Version, Trouble> {
-    parse_release(&download(LATEST, ANSWER_LIMIT, cancel)?).ok_or(Trouble::BadAnswer)
+    parse_newest(&download(NEWEST, ANSWER_LIMIT, cancel)?).ok_or(Trouble::BadAnswer)
 }
 
-fn parse_release(answer: &[u8]) -> Option<Version> {
-    let release: Value = serde_json::from_slice(answer).ok()?;
-    Version::parse(release["tag_name"].as_str()?)
+fn parse_newest(answer: &[u8]) -> Option<Version> {
+    Version::parse(std::str::from_utf8(answer).ok()?.trim_end_matches(['\r', '\n']))
 }
 
-/// Put the release `version` in the place of `file`, which is this program.
-pub fn install(version: Version, file: &Path, cancel: &AtomicBool) -> Result<(), Trouble> {
+/// Can this computer use the file of a release at all?
+pub fn fits_here() -> bool {
+    std::env::consts::ARCH == BUILT_FOR
+}
+
+/// Put the release `version` in the place of `file`, which is this program. Returns the version that
+/// is there now: a newer one if somebody else has updated it already.
+pub fn install(version: Version, file: &Path, cancel: &AtomicBool) -> Result<Version, Trouble> {
     let download = |address: &str| download(address, DOWNLOAD_LIMIT, cancel);
     replace(version, file, std::env::consts::ARCH, cancel, download)
 }
@@ -178,15 +188,22 @@ fn replace(
     processor: &'static str,
     cancel: &AtomicBool,
     download: impl Fn(&str) -> Result<Vec<u8>, Trouble>,
-) -> Result<(), Trouble> {
+) -> Result<Version, Trouble> {
     if processor != BUILT_FOR {
         return Err(Trouble::NoFileFor(processor));
     }
     // A symlink stays and leads to the new file.
     let file = file.canonicalize().map_err(|_| Trouble::Gone)?;
+    // An app that is open for a week knows an old release, and the file may be newer by now.
+    if let Some(current) = version_of(&file, cancel).filter(|current| *current >= version) {
+        return Ok(current);
+    }
     let folder = file.parent().ok_or(Trouble::Gone)?;
     // Before the download, which would be for nothing in a folder that can't be written to.
-    let (new, mut content) = NewFile::create(folder).map_err(|e| cannot_write(e, &file, folder))?;
+    let (new, mut content) = NewFile::create(folder).map_err(|error| {
+        let owner = folder.metadata().ok().map(|m| m.uid());
+        cannot_write(error, &file, folder, owner, rustix::process::geteuid().as_raw())
+    })?;
     let address = format!("{DOWNLOADS}/v{version}/sehatop");
     let expected = download(&format!("{address}.sha256"))?;
     let expected = parse_checksum(&expected).ok_or(Trouble::BadAnswer)?;
@@ -204,13 +221,32 @@ fn replace(
         return Err(Trouble::Stopped);
     }
     checked?;
-    Ok(fs::rename(&new.0, &file)?)
+    fs::rename(&new.0, &file)?;
+    Ok(version)
 }
 
-fn cannot_write(error: io::Error, file: &Path, folder: &Path) -> Trouble {
-    let root_may = !rustix::process::geteuid().is_root() && folder.metadata().is_ok_and(|m| m.uid() == 0);
+/// What this file says about itself, if it is a sehatop that starts.
+fn version_of(file: &Path, cancel: &AtomicBool) -> Option<Version> {
+    let ask = || run_until(Command::new(file).arg("--version"), CHECK_LIMIT, cancel);
+    let (mut code, mut output) = ask();
+    // Linux doesn't start a file that is open for writing. A command that another thread started
+    // while we wrote this one may still have it open for a moment.
+    for _ in 0..10 {
+        if code != COULD_NOT_RUN {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        (code, output) = ask();
+    }
+    let text = std::str::from_utf8(&output).ok().filter(|_| code == 0)?;
+    Version::parse(text.trim_end().strip_prefix("sehatop ")?)
+}
+
+/// `owner` is who the folder belongs to, `user` who runs this program.
+fn cannot_write(error: io::Error, file: &Path, folder: &Path, owner: Option<u32>, user: u32) -> Trouble {
+    let sudo_helps = owner == Some(0) && user != 0;
     match error.kind() {
-        io::ErrorKind::PermissionDenied if root_may => Trouble::NeedsRoot(file.into()),
+        io::ErrorKind::PermissionDenied if sudo_helps => Trouble::NeedsRoot(file.into()),
         io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => Trouble::Closed(folder.into()),
         _ => Trouble::Failed(error),
     }
@@ -229,6 +265,7 @@ struct NewFile(PathBuf);
 
 impl NewFile {
     fn create(folder: &Path) -> io::Result<(NewFile, File)> {
+        remove_left_behind(folder, SystemTime::now());
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let path = folder.join(format!(".sehatop-{}-{now}", std::process::id()));
         let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
@@ -245,9 +282,7 @@ impl NewFile {
         if !output.strip_prefix(b"\\").unwrap_or(&output).starts_with(checksum.as_bytes()) {
             return Err(Trouble::Damaged);
         }
-        let started = run_until(Command::new(&self.0).arg("--version"), CHECK_LIMIT, cancel);
-        let expected = (0, format!("sehatop {version}\n").into_bytes());
-        if started == expected { Ok(()) } else { Err(Trouble::DoesNotStart) }
+        if version_of(&self.0, cancel) == Some(version) { Ok(()) } else { Err(Trouble::DoesNotStart) }
     }
 }
 
@@ -255,6 +290,31 @@ impl Drop for NewFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+/// After a power cut or a `kill -9` the new file is still there. One that is not old may belong to
+/// an update that is running in another window.
+fn remove_left_behind(folder: &Path, now: SystemTime) {
+    let user = rustix::process::geteuid().as_raw();
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        // This doesn't follow a symlink.
+        let Ok(file) = entry.metadata() else { continue };
+        let age = file.modified().ok().and_then(|time| now.duration_since(time).ok());
+        if file.is_file()
+            && file.uid() == user
+            && age.is_some_and(|age| age > LEFT_BEHIND)
+            && entry.file_name().to_str().is_some_and(is_name_of_new_file)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// As `NewFile::create` builds it: ".sehatop-", a number, "-" and a number.
+fn is_name_of_new_file(name: &str) -> bool {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let numbers = name.strip_prefix(".sehatop-").and_then(|rest| rest.split_once('-'));
+    numbers.is_some_and(|(process, time)| number(process) && number(time))
 }
 
 /// Without the settings of the user (`-q`, `--no-config`): they could add something to the output
@@ -273,8 +333,16 @@ const CURL: &[&str] = &[
     "--speed-limit",
     "1",
 ];
-const WGET: &[&str] =
-    &["--no-config", "--quiet", "--https-only", "--tries=1", "--timeout=30", "--output-document=-"];
+const WGET: &[&str] = &[
+    "--no-config",
+    // Otherwise it writes the file ~/.wget-hsts.
+    "--no-hsts",
+    "--quiet",
+    "--https-only",
+    "--tries=1",
+    "--timeout=30",
+    "--output-document=-",
+];
 
 /// Only over HTTPS, also after a redirect.
 fn download(address: &str, limit: Duration, cancel: &AtomicBool) -> Result<Vec<u8>, Trouble> {
@@ -298,6 +366,26 @@ fn download(address: &str, limit: Duration, cancel: &AtomicBool) -> Result<Vec<u
         (code, _) if code == refused => Err(Trouble::BadAnswer),
         _ => Err(Trouble::NoConnection),
     }
+}
+
+/// One of each, for the tests of the texts and of the app that shows them.
+#[cfg(test)]
+pub fn troubles() -> Vec<Trouble> {
+    vec![
+        Trouble::NoDownloader,
+        Trouble::NoConnection,
+        Trouble::BadAnswer,
+        Trouble::NoFileFor("aarch64"),
+        Trouble::Gone,
+        Trouble::NeedsRoot("/usr/local/bin/sehatop".into()),
+        Trouble::Closed("/usr/local/bin".into()),
+        Trouble::NotChecked,
+        Trouble::Damaged,
+        Trouble::DoesNotStart,
+        // "No space left on device (os error 28)", as the system words it.
+        Trouble::Failed(rustix::io::Errno::NOSPC.into()),
+        Trouble::Stopped,
+    ]
 }
 
 #[cfg(test)]
@@ -356,7 +444,7 @@ mod tests {
         release(program, format!("{}  sehatop\n", sha256(program)))
     }
 
-    fn update(file: &Path, download: impl Fn(&str) -> Result<Vec<u8>, Trouble>) -> Result<(), Trouble> {
+    fn update(file: &Path, download: impl Fn(&str) -> Result<Vec<u8>, Trouble>) -> Result<Version, Trouble> {
         replace(NEW, file, BUILT_FOR, &AtomicBool::new(false), download)
     }
 
@@ -394,19 +482,16 @@ mod tests {
     }
 
     #[test]
-    fn only_an_answer_with_a_version_is_a_release() {
-        assert_eq!(parse_release(br#"{"id": 1, "tag_name": "v0.3.1", "draft": false}"#), Some(NEW));
-        for answer in [
-            "",
-            "<html>",
-            "[]",
-            "{}",
-            r#"{"tag_name": 3}"#,
-            r#"{"tag_name": "nightly"}"#,
-            r#"{"tag_name": "v0.3"#,
-        ] {
-            assert_eq!(parse_release(answer.as_bytes()), None, "{answer}");
+    fn only_a_line_with_a_version_is_an_answer() {
+        for answer in ["0.3.1\n", "0.3.1", "0.3.1\r\n"] {
+            assert_eq!(parse_newest(answer.as_bytes()), Some(NEW), "{answer:?}");
         }
+        for answer in
+            ["", "\n", "Not Found", "<!DOCTYPE html>\n<html>0.3.1</html>\n", "0.3.1\n0.3.2\n", "0.3"]
+        {
+            assert_eq!(parse_newest(answer.as_bytes()), None, "{answer:?}");
+        }
+        assert_eq!(parse_newest(&[0xff, b'\n']), None);
     }
 
     #[test]
@@ -432,11 +517,67 @@ mod tests {
     fn a_new_version_takes_the_place_of_the_old_one() {
         let place = Place::new();
         fs::set_permissions(&place.file, Permissions::from_mode(0o4555)).unwrap();
-        assert!(update(&place.file, good_release(ANSWERS)).is_ok());
+        assert_eq!(update(&place.file, good_release(ANSWERS)).unwrap(), NEW);
         assert_eq!(fs::read_to_string(&place.file).unwrap(), ANSWERS);
         assert_eq!(place.names(), ["sehatop"]);
         let mode = place.file.metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o755, "as before, and its owner may write");
+    }
+
+    /// The app was open while the file was updated from another window.
+    #[test]
+    fn a_file_that_is_as_new_or_newer_stays() {
+        for (current, stays) in
+            [("0.3.1", true), ("0.4.0", true), ("0.10.0", true), ("0.3.0", false), ("nonsense", false)]
+        {
+            let place = Place::new();
+            let program = format!("#!/bin/sh\n[ \"$1\" = --version ] && echo sehatop {current}\n");
+            fs::write(&place.file, &program).unwrap();
+            let result = update(&place.file, |address| {
+                assert!(!stays, "nothing to download for {current}");
+                good_release(ANSWERS)(address)
+            });
+            let (version, content) = if stays { (current, &*program) } else { ("0.3.1", ANSWERS) };
+            assert_eq!(result.unwrap().to_string(), version);
+            assert_eq!(fs::read_to_string(&place.file).unwrap(), content);
+            assert_eq!(place.names(), ["sehatop"]);
+        }
+    }
+
+    #[test]
+    fn only_old_files_of_an_update_are_removed() {
+        let place = Place::new();
+        let folder = place.folder.path();
+        let others = [
+            ".sehatop-12-34.bak",
+            ".sehatop-12-",
+            ".sehatop--34",
+            ".sehatop-12",
+            ".sehatop-1a-34",
+            ".sehatop-12-34-56",
+            "sehatop-12-34",
+        ];
+        for name in others {
+            fs::write(folder.join(name), "").unwrap();
+        }
+        std::os::unix::fs::symlink(&place.file, folder.join(".sehatop-1-1")).unwrap();
+        fs::create_dir(folder.join(".sehatop-2-2")).unwrap();
+        fs::write(folder.join(".sehatop-12-34"), "").unwrap();
+        let all = place.names();
+        remove_left_behind(folder, SystemTime::now() + LEFT_BEHIND / 2);
+        assert_eq!(place.names(), all, "it may still be needed");
+        remove_left_behind(folder, SystemTime::now() + LEFT_BEHIND * 2);
+        let left: Vec<_> = all.into_iter().filter(|name| name != ".sehatop-12-34").collect();
+        assert_eq!(place.names(), left);
+    }
+
+    #[test]
+    fn an_update_first_removes_what_another_one_left_behind() {
+        let place = Place::new();
+        let old = File::create(place.folder.path().join(".sehatop-12-34")).unwrap();
+        old.set_modified(SystemTime::now() - LEFT_BEHIND * 2).unwrap();
+        assert!(update(&place.file, good_release(ANSWERS)).is_ok());
+        assert_eq!(place.names(), ["sehatop"]);
     }
 
     #[test]
@@ -558,36 +699,28 @@ mod tests {
 
     #[test]
     fn a_folder_of_the_system_needs_sudo() {
-        let (file, folder) = (Path::new("/usr/bin/sehatop"), Path::new("/usr/bin"));
-        let trouble = |kind: io::ErrorKind| cannot_write(kind.into(), file, folder);
-        if !rustix::process::geteuid().is_root() {
-            assert!(matches!(trouble(io::ErrorKind::PermissionDenied), Trouble::NeedsRoot(f) if f == file));
+        use io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem, StorageFull};
+        let (file, folder) = (Path::new("/some/folder/sehatop"), Path::new("/some/folder"));
+        let trouble = |kind: io::ErrorKind, owner, user| cannot_write(kind.into(), file, folder, owner, user);
+        assert!(matches!(trouble(PermissionDenied, Some(0), 1000), Trouble::NeedsRoot(f) if f == file));
+        // `sudo` can't help with the folder of somebody else, with a system that is an image, or when
+        // this is root already.
+        for (kind, owner, user) in [
+            (PermissionDenied, Some(1000), 1000),
+            (PermissionDenied, None, 1000),
+            (PermissionDenied, Some(0), 0),
+            (ReadOnlyFilesystem, Some(0), 1000),
+        ] {
+            assert!(matches!(trouble(kind, owner, user), Trouble::Closed(f) if f == folder));
         }
-        // `sudo` can't help with a system that is an image.
-        assert!(matches!(trouble(io::ErrorKind::ReadOnlyFilesystem), Trouble::Closed(f) if f == folder));
-        assert!(matches!(trouble(io::ErrorKind::StorageFull), Trouble::Failed(_)));
+        assert!(matches!(trouble(StorageFull, Some(0), 1000), Trouble::Failed(_)));
     }
 
-    /// The app has one line of 74 characters for them in a window of 80 columns.
     #[test]
-    fn every_trouble_has_a_short_sentence_in_both_languages() {
-        for lang in [En, Id] {
-            for trouble in [
-                Trouble::NoDownloader,
-                Trouble::NoConnection,
-                Trouble::BadAnswer,
-                Trouble::NoFileFor("aarch64"),
-                Trouble::Gone,
-                Trouble::NeedsRoot("/usr/local/bin/sehatop".into()),
-                Trouble::Closed("/usr/bin".into()),
-                Trouble::NotChecked,
-                Trouble::Damaged,
-                Trouble::DoesNotStart,
-                Trouble::Stopped,
-            ] {
-                let text = trouble.text(lang);
-                assert!(text.chars().count() <= 74 && text.ends_with('.'), "{} {text}", text.chars().count());
-            }
+    fn every_trouble_is_a_sentence_in_both_languages() {
+        for trouble in troubles() {
+            let (en, id) = (trouble.text(En), trouble.text(Id));
+            assert!(en != id && en.ends_with('.') && id.ends_with('.'), "{en} {id}");
         }
         let needs_root = Trouble::NeedsRoot("/usr/local/bin/sehatop".into()).text(En);
         assert!(needs_root.contains("`sudo /usr/local/bin/sehatop update`"), "{needs_root}");

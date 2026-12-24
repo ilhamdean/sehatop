@@ -283,8 +283,8 @@ fn ssd_result(checks: &[&Entry], last: &Entry, disk: &Disk, input: &Input) -> Ch
         check.detail.text = format!("{} {}", check.detail.text, install_by_hand(lang));
     }
     check.detail.actions.extend(check_again);
-    // The test writes gigabytes, which a failing SSD should be spared.
-    if !check.urgent {
+    // The test writes 3.5 GB, which an SSD that is worn, wears out fast or fails should be spared.
+    if level == Level::Good {
         check.detail.actions.push(speed_test(lang));
     }
     check.detail.measurements = ssd_measurements(checks, last, left, lang);
@@ -633,6 +633,7 @@ mod tests {
         let failing = kinds(json!({"percentage_used": 5, "media_errors": 1}));
         assert!(matches!(failing[0], ActionKind::Guide { .. }));
         assert!(!failing.contains(&ActionKind::DiskTest));
+        assert!(!kinds(json!({"percentage_used": 75})).contains(&ActionKind::DiskTest), "worn");
     }
 
     #[test]
@@ -775,6 +776,7 @@ mod tests {
         let check = after_two_checks("2026-12-10", 99.0);
         assert_eq!(check.level, Level::Good);
         assert_eq!(measured(&check, "At this pace").unwrap().value, "about 3 years");
+        assert!(labels(&check).contains(&"Test the disk speed"));
         assert_eq!(measured(&check, "Sudden power losses").unwrap().note, "3 more since 10 Dec");
         // 2 TB in 10 days: 500 days left.
         let check = after_two_checks("2026-12-10", 98.0);
@@ -782,6 +784,7 @@ mod tests {
             (check.level, check.sentence.as_str()),
             (Level::Suggestion, "At this pace, about 16 months")
         );
+        assert!(!labels(&check).contains(&"Test the disk speed"), "it wears out fast enough already");
         // Six days are too short to tell, seven are enough.
         assert_eq!(measured(&after_two_checks("2026-12-14", 98.0), "At this pace"), None);
         assert!(measured(&after_two_checks("2026-12-13", 98.0), "At this pace").is_some());

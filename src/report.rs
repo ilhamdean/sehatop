@@ -57,9 +57,7 @@ fn row(check: &Check, color: bool) -> Vec<String> {
     let mark = paint(code, mark, color);
     let mut lines = vec![format!("{mark} {name}  {sentence}  {value}").trim_end().to_string()];
     let wants_action = matches!(check.level, Level::Attention | Level::Suggestion);
-    // Testing the speed of a worn SSD helps nobody, and it wears it a little more.
-    let helps = |action: &&Action| wants_action && action.kind != ActionKind::DiskTest;
-    if let Some(action) = check.detail.actions.first().filter(helps) {
+    if let Some(action) = check.detail.actions.first().filter(|_| wants_action) {
         // Under the sentence: after the mark, the name and the gaps between them.
         let indent = " ".repeat(NAME_WIDTH + 4);
         lines.push(indent + &paint(DIM, &first_step(action), color));

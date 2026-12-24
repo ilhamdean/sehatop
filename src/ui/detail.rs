@@ -69,8 +69,8 @@ fn list_of(rows: &[Row], height: u16) -> List {
 }
 
 /// The rows of this page, for moving through them.
-pub fn list(app: &App, check: &Check) -> List {
-    list_of(&rows(check, app.lang, app.width), app.height)
+pub fn list(app: &App, check: &Check, height: u16) -> List {
+    list_of(&rows(check, app.lang, app.width), height)
 }
 
 pub fn draw(app: &App, c: &mut Canvas) {
@@ -141,14 +141,14 @@ pub fn columns(c: &mut Canvas, y: u16, name: &str, value: &str, note: &str, styl
 pub fn hints(app: &App) -> Vec<Hint> {
     let lang = app.lang;
     if let Some(guide) = app.open.as_ref().and_then(|o| o.guide.as_ref()) {
-        return guide.hints(lang, app.width, app.height);
+        return guide.hints(lang, app.width, app.page_height());
     }
     let mut hints = Vec::new();
     if let Some(check) = app.open_check() {
         let actions = check.detail.actions.len();
         if actions > 1 {
             hints.push(("↑↓", lang.t("select", "pilih")));
-        } else if list(app, check).more(0) > 0 {
+        } else if list(app, check, app.page_height()).more(0) > 0 {
             hints.push(("↑↓", lang.t("scroll", "gulir")));
         }
         if actions > 0 {

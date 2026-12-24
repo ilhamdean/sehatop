@@ -8,7 +8,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::Style;
 use serde_json::Value;
 
-use super::canvas::{Canvas, Hint, MIN_SIZE};
+use super::canvas::{Canvas, Hint, LEFT, MIN_SIZE, message_row, right_edge};
 use super::cleanup::CleanUp;
 use super::detail::{self, Open};
 use super::dialog::{self, Answer, Confirm, Dialog};
@@ -16,7 +16,7 @@ use super::health;
 use super::history::HistoryPage;
 use super::sheet::Sheet;
 use super::test_run::{STRESS_SECONDS, TestRun};
-use super::text::{fit, width};
+use super::text::{fit, sentences, width};
 use super::theme::Theme;
 use crate::bench::{self, DISK_TEST_WRITES_GB, Sample, Speed, StressResult};
 use crate::checks::{Action, ActionKind, Check};
@@ -24,7 +24,7 @@ use crate::clean::{CleanEvent, Item, ScanEvent};
 use crate::history::{Entry, Trend};
 use crate::lang::Lang;
 use crate::model::{Data, Reading, Release, Sensors, Smart};
-use crate::update::Version;
+use crate::update::{RUNNING, Version};
 use crate::util::tilde;
 
 /// The chart shows two minutes, one reading per second.
@@ -339,6 +339,8 @@ impl App {
         if self.too_small() {
             return Vec::new();
         }
+        // Keys act on the page as the user sees it, which a long message has made shorter.
+        let height = self.page_height();
         self.message = None;
         if self.dialog.is_some() {
             return self.dialog_key(key.code);
@@ -357,11 +359,11 @@ impl App {
                     }
                     Vec::new()
                 }
-                Page::Health if self.open.is_some() => self.detail_key(code),
-                Page::Health => self.health_key(code),
-                Page::CleanUp => self.cleanup_key(code),
+                Page::Health if self.open.is_some() => self.detail_key(code, height),
+                Page::Health => self.health_key(code, height),
+                Page::CleanUp => self.cleanup_key(code, height),
                 Page::History => {
-                    self.history.on_key(code, self.lang, self.width, self.height);
+                    self.history.on_key(code, self.lang, self.width, height);
                     Vec::new()
                 }
             },
@@ -426,10 +428,10 @@ impl App {
         if !self.reading && (self.read_again || idle_missing) { self.read() } else { Vec::new() }
     }
 
-    fn health_key(&mut self, code: KeyCode) -> Vec<Effect> {
+    fn health_key(&mut self, code: KeyCode, height: u16) -> Vec<Effect> {
         let ids = self.check_ids();
         let now = self.selected.index(&ids);
-        let next = health::step(self, code, now);
+        let next = health::step(self, code, now, height);
         if next != now || code == KeyCode::Enter {
             self.selected.set(&ids, next);
         }
@@ -439,18 +441,20 @@ impl App {
         Vec::new()
     }
 
-    fn detail_key(&mut self, code: KeyCode) -> Vec<Effect> {
+    fn detail_key(&mut self, code: KeyCode, height: u16) -> Vec<Effect> {
         let Some(open) = &mut self.open else { return Vec::new() };
         if let Some(guide) = &mut open.guide {
             if code == KeyCode::Esc {
                 open.guide = None;
             } else {
-                guide.on_key(code, self.width, self.height);
+                guide.on_key(code, self.width, height);
             }
             return Vec::new();
         }
         let now = (open.action, open.extra);
-        let Some(list) = self.open_check().map(|check| detail::list(self, check)) else { return Vec::new() };
+        let Some(list) = self.open_check().map(|check| detail::list(self, check, height)) else {
+            return Vec::new();
+        };
         let next = match code {
             KeyCode::Esc => {
                 self.open = None;
@@ -543,14 +547,14 @@ impl App {
         Vec::new()
     }
 
-    fn cleanup_key(&mut self, code: KeyCode) -> Vec<Effect> {
+    fn cleanup_key(&mut self, code: KeyCode, height: u16) -> Vec<Effect> {
         if self.cleanup.cleaning() {
             return if code == KeyCode::Enter { self.cleanup.ask_password() } else { Vec::new() };
         }
         let lang = self.lang;
         match code {
             KeyCode::Char(' ') => {
-                if !self.cleanup.toggle(self.height) {
+                if !self.cleanup.toggle(height) {
                     self.say(Tone::Plain, lang.t("Still measuring this one", "Yang ini masih dihitung"));
                 }
             }
@@ -559,7 +563,7 @@ impl App {
                 self.say(Tone::Plain, lang.t("Tick something with Space first", "Centang dulu dengan Spasi"));
             }
             KeyCode::Enter => self.dialog = Some(self.cleanup.dialog(lang)),
-            code => self.cleanup.on_key(code, self.height),
+            code => self.cleanup.on_key(code, height),
         }
         Vec::new()
     }
@@ -801,7 +805,22 @@ impl App {
         self.message = Some((tone, text.into()));
     }
 
-    /// The line above the footer.
+    /// The last words in the terminal when the user has left during an update, which stops it.
+    /// `installed` is there when the update was faster.
+    pub fn stopped_update(&self, installed: Option<Version>) -> Option<String> {
+        self.updating?;
+        Some(match installed {
+            Some(version) => self
+                .lang
+                .t(format!("sehatop {version} is installed."), format!("sehatop {version} sudah terpasang.")),
+            None => self.lang.t(
+                format!("The update was stopped. sehatop {RUNNING} is still installed."),
+                format!("Pembaruan dihentikan. sehatop {RUNNING} masih terpasang."),
+            ),
+        })
+    }
+
+    /// The text above the footer.
     pub fn message(&self) -> Option<(Tone, String)> {
         let plain = |text: &str| Some((Tone::Plain, text.to_string()));
         if self.message.is_some() {
@@ -836,6 +855,20 @@ impl App {
         }
     }
 
+    /// The message in as many lines as it needs. The names of the pages always stay in view.
+    fn message_lines(&self) -> Option<(Tone, Vec<String>)> {
+        let (tone, text) = self.message()?;
+        let mut lines = sentences(&text, right_edge(self.width).saturating_sub(LEFT).into());
+        lines.truncate(message_row(self.height).saturating_sub(2).into());
+        Some((tone, lines))
+    }
+
+    /// The height that the pages have. From its second line on, a message makes them shorter.
+    pub fn page_height(&self) -> u16 {
+        let lines = self.message_lines().map_or(0, |(_, lines)| lines.len());
+        self.height - lines.saturating_sub(1) as u16
+    }
+
     fn hints(&self) -> Vec<Hint> {
         match self.page {
             Page::Health if self.test.is_some() => {
@@ -843,8 +876,8 @@ impl App {
             }
             Page::Health if self.open.is_some() => detail::hints(self),
             Page::Health => health::hints(self),
-            Page::CleanUp => self.cleanup.hints(self.lang, self.height),
-            Page::History => self.history.hints(self.lang, self.width, self.height),
+            Page::CleanUp => self.cleanup.hints(self.lang, self.page_height()),
+            Page::History => self.history.hints(self.lang, self.width, self.page_height()),
         }
     }
 }
@@ -861,6 +894,7 @@ pub fn draw(app: &App, frame: &mut Frame) {
     }
     let model = app.data.system.as_ref().and_then(|s| s.model.as_deref()).unwrap_or_default();
     c.header(app.page, &health::short_model(model));
+    c.set_height(app.page_height());
     match app.page {
         Page::Health => match (&app.test, &app.open) {
             (Some(test), _) => test.draw(&mut c, &app.temperatures),
@@ -870,14 +904,17 @@ pub fn draw(app: &App, frame: &mut Frame) {
         Page::CleanUp => app.cleanup.draw(&mut c, app.data.disk.as_ref().and_then(|d| d.root)),
         Page::History => app.history.draw(&mut c),
     }
-    if let Some((tone, text)) = app.message() {
+    if let Some((tone, lines)) = app.message_lines() {
         let style = match tone {
             Tone::Plain => Style::new(),
             Tone::Good => c.theme.green(),
             Tone::Bad => c.theme.red(),
         };
-        c.put_fit(super::canvas::LEFT, c.message_row(), &text, c.right_edge(), style);
+        for (y, line) in (c.message_row()..).zip(&lines) {
+            c.put(LEFT, y, line, style);
+        }
     }
+    c.set_height(app.height);
     c.footer(&app.hints());
     if let Some(dialog) = &app.dialog {
         c.fade();
@@ -1213,6 +1250,71 @@ mod tests {
                 "   sehatop 0.3.1 sudah terpasang. Tutup lalu buka lagi untuk memakainya.",
             );
             assert_eq!(page[22], text);
+        }
+    }
+
+    #[test]
+    fn a_long_message_can_be_read_completely_in_every_window() {
+        for lang in [En, Id] {
+            for trouble in crate::update::troubles() {
+                let text = trouble.text(lang);
+                for mut a in views(lang).into_iter().filter(|a| a.dialog.is_none()) {
+                    a.on_event(Event::Updated(Err(text.clone())));
+                    for (w, h) in [(60, 16), (64, 18), (80, 24), (100, 28)] {
+                        let page = lines(&render(&mut a, w, h));
+                        let shown = page.join("\n");
+                        // The page ends where the message starts, and the footer is still there.
+                        let start = usize::from(message_row(a.page_height()));
+                        let message: Vec<_> =
+                            page[start..usize::from(h) - 1].iter().map(|l| l.trim()).collect();
+                        assert_eq!(message.join(" "), text, "{w}x{h}\n{shown}");
+                        assert!((1..=3).contains(&message.len()), "{w}x{h}\n{shown}");
+                        assert!(!page[usize::from(h) - 1].is_empty(), "{w}x{h}\n{shown}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_without_end_leaves_the_rest_of_the_window_alone() {
+        let mut a = with_checks(app(En), checks());
+        a.on_event(Event::Applied(Err("much too long ".repeat(200))));
+        let page = lines(&render(&mut a, 60, 16));
+        assert!(page[0].contains("Health") && page[2].is_empty(), "{page:#?}");
+        assert!(page[15].ends_with("q quit"), "{page:#?}");
+    }
+
+    #[test]
+    fn enter_runs_nothing_that_a_long_message_hides() {
+        let mut a = with_checks(app(En), checks());
+        a.resize(60, 16);
+        open(&mut a, "updates");
+        a.on_event(Event::Applied(Err("word ".repeat(100))));
+        let hidden = lines(&render(&mut a, 60, 16)).join("\n");
+        assert!(!hidden.contains("Update sehatop"), "{hidden}");
+        assert!(key(&mut a, KeyCode::Enter).is_empty() && a.dialog.is_none(), "now it is in view");
+        assert!(lines(&render(&mut a, 60, 16)).join("\n").contains("Update sehatop"));
+        key(&mut a, KeyCode::Enter);
+        assert!(a.dialog.is_some());
+    }
+
+    #[test]
+    fn leaving_during_an_update_says_what_is_installed() {
+        for lang in [En, Id] {
+            let mut a = with_checks(app(lang), checks());
+            assert_eq!(a.stopped_update(None), None);
+            open(&mut a, "updates");
+            keys(&mut a, KeyCode::Enter, 2);
+            assert_eq!(key(&mut a, KeyCode::Char('q')), [Effect::Quit]);
+            let stopped = a.stopped_update(None).unwrap();
+            let still = lang.t("is still installed", "masih terpasang");
+            assert!(stopped.contains(&format!("sehatop {RUNNING} {still}")), "{stopped}");
+            // The update was faster than the key.
+            let done = a.stopped_update(Version::parse("0.3.1")).unwrap();
+            assert!(done.contains("sehatop 0.3.1") && !done.contains(still), "{done}");
+            a.on_event(Event::Updated(Err("no".into())));
+            assert_eq!(a.stopped_update(None), None, "it was over already");
         }
     }
 

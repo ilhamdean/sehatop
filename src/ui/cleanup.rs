@@ -936,7 +936,7 @@ mod tests {
         a.on_event(Event::Clean(CleanEvent::AllDone));
         let shown = lines(&render(&mut a, 80, 24));
         assert!(shown[8].contains("…  9 B"), "{shown:#?}");
-        assert!(shown[22].starts_with("   The folder is still in use by a program that is running"));
+        assert_eq!(format!("{} {}", shown[21].trim(), shown[22].trim()), why);
     }
 
     #[test]
