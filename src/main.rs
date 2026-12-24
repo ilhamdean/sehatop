@@ -171,7 +171,7 @@ fn update_sehatop(lang: Lang) -> std::io::Result<()> {
         format!("Mengunduh sehatop {new}, punyamu {old}"),
     );
     writeln!(out, "{start}")?;
-    update::install(new, &std::env::current_exe()?, &cancel).map_err(failed)?;
+    let new = update::install(new, &std::env::current_exe()?, &cancel).map_err(failed)?;
     writeln!(
         out,
         "{}",

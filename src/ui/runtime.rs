@@ -46,7 +46,20 @@ pub fn run(lang: Lang) -> io::Result<()> {
     watch_signals(jobs.clone(), screen.lent.clone())?;
     let (tx, rx) = channel();
     let app = App::new(lang, theme, Vec::new());
-    Runtime { app, screen, jobs, lang, tx, rx, test: Arc::default() }.run()
+    let mut runtime = Runtime { app, screen, jobs: jobs.clone(), lang, tx, rx, test: Arc::default() };
+    let result = runtime.run();
+    let Runtime { app, screen, rx, .. } = runtime;
+    drop(screen);
+    jobs.stop();
+    // An update may have ended just before it could be stopped.
+    let installed = rx.try_iter().find_map(|event| match event {
+        Event::Updated(result) => result.ok(),
+        _ => None,
+    });
+    if let Some(text) = app.stopped_update(installed) {
+        say(&text);
+    }
+    result
 }
 
 /// Work that has to end before the process does.
@@ -154,7 +167,7 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn run(mut self) -> io::Result<()> {
+    fn run(&mut self) -> io::Result<()> {
         self.draw()?;
         self.watch_sensors();
         self.look_for_release();
@@ -279,7 +292,8 @@ impl Runtime {
 
     /// Asks GitHub once per start. Nothing waits for the answer, and without one nothing is said.
     fn look_for_release(&self) {
-        if std::env::var_os("SEHATOP_NO_UPDATE_CHECK").is_some_and(|value| !value.is_empty()) {
+        let unwanted = std::env::var_os("SEHATOP_NO_UPDATE_CHECK").is_some_and(|value| !value.is_empty());
+        if unwanted || !update::fits_here() {
             return;
         }
         // Asked now: once another window has updated sehatop, the answer would be a deleted file.
@@ -300,7 +314,7 @@ impl Runtime {
         self.jobs.start(cancel.clone(), move || {
             let Release { version, file } = release;
             let result = update::install(version, &file, &cancel);
-            reply.send(Event::Updated(result.map(|()| version).map_err(|why| why.text(lang))));
+            reply.send(Event::Updated(result.map_err(|why| why.text(lang))));
         });
     }
 

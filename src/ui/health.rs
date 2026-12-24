@@ -48,8 +48,8 @@ fn list(rows: &[Row], height: u16) -> List {
 }
 
 /// Which check a key selects.
-pub fn step(app: &App, code: KeyCode, selected: usize) -> usize {
-    list(&rows(&app.checks), app.height).step(code, (selected, 0)).0
+pub fn step(app: &App, code: KeyCode, selected: usize, height: u16) -> usize {
+    list(&rows(&app.checks), height).step(code, (selected, 0)).0
 }
 
 fn space(height: u16) -> usize {
