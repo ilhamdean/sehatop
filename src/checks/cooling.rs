@@ -11,7 +11,7 @@ use crate::model::Cpu;
 
 /// CPUs start to protect themselves between 95 and 105°C. From 90°C on there is no room left for
 /// a warm day or a bit more dust.
-const HOT: f64 = 90.0;
+pub(crate) const HOT: f64 = 90.0;
 /// A laptop that does nothing sits far below this, so the heat isn't getting out.
 const HOT_IDLE: f64 = 70.0;
 /// Below this load average not even one core is busy all the time.

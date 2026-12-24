@@ -197,8 +197,10 @@ impl<'a> Canvas<'a> {
     /// Fade everything drawn so far, so a dialog stands out. Only the dialog can be clicked then.
     pub fn fade(&mut self) {
         for cell in &mut self.buf.content {
-            let style = Style::reset().patch(self.theme.behind(cell.fg)).bg(self.theme.faded(cell.bg));
-            cell.set_style(style);
+            // The bars of a chart are solid, so they need less than a text to be seen.
+            let solid = cell.symbol().starts_with(|c| matches!(c, '▁'..='█' | '▒'));
+            let front = if solid { self.theme.rest() } else { self.theme.behind(cell.fg) };
+            cell.set_style(Style::reset().patch(front).bg(self.theme.faded(cell.bg)));
         }
         self.drawn.cover();
     }

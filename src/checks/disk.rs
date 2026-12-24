@@ -12,7 +12,7 @@ use crate::model::{Disk, Smart};
 /// Updates and builds fail when the last tenth fills up, and SSDs write slowly without free room.
 const ALMOST_FULL: f64 = 90.0;
 /// Time enough to clean up before it gets that far.
-const FILLING_UP: f64 = 80.0;
+pub(crate) const FILLING_UP: f64 = 80.0;
 /// Downloads and builds move it a few points within a normal day.
 const FULLER: f64 = 5.0;
 
@@ -126,7 +126,7 @@ pub(super) fn trim(input: &Input) -> Option<Check> {
 /// Makers rate an SSD up to 100%. The last tenth is the time to replace it.
 const WORN_OUT: f64 = 90.0;
 /// Time enough to plan a new one.
-const WORN: f64 = 70.0;
+pub(crate) const WORN: f64 = 70.0;
 /// Up to here the wear is hardly worth thinking about.
 const LOW_WEAR: f64 = 30.0;
 /// The limit most SSDs report themselves, for those that don't.

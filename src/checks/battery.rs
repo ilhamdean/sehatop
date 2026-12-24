@@ -9,7 +9,7 @@ use crate::lang::Lang;
 use crate::model::Battery;
 
 /// Under this the time without a charger is close to half of what it was.
-const WORN: f64 = 60.0;
+pub(crate) const WORN: f64 = 60.0;
 /// Makers commonly promise 80% after a few hundred charges, so less than that is aging.
 const LESS: f64 = 80.0;
 /// The battery's own estimate wobbles by about a point, so only a larger drop is real.
