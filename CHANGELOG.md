@@ -21,7 +21,7 @@ The list stays on the left and the details open next to it, and there are five n
 - "I know about this" puts a problem aside until it gets worse.
 
 ### Changed
-- The right and left arrow keys go into the details and back. Tab and the number keys change the page.
+- The right and left arrow keys go into the details and back, Tab changes the page, and a number key does the action with that number.
 - Clean up leaves a project alone when a running program or container uses anything in it, and not only its build folder.
 - The question before a cleaning starts on Cancel when something in it doesn't come back by itself. An Enter that is still held down no longer answers a question.
 - When something fails, sehatop says why. Before a command that needs your password, it says that nothing appears while you type.
