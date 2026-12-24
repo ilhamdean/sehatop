@@ -1,14 +1,16 @@
 //! Taking over the terminal, lending it to a command for a while, and always giving it back.
 
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Stdout, Write, stdout};
-use std::process::{Command, Stdio};
+use std::process::{self, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::Command;
 use ratatui::crossterm::cursor::{MoveTo, Show};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::execute;
@@ -28,6 +30,19 @@ static MODE: OnceLock<Termios> = OnceLock::new();
 
 fn tty() -> io::Result<File> {
     File::open("/dev/tty")
+}
+
+/// Clicks and the wheel (1000), told in a form that has no limit on the size of the window (1006).
+/// Crossterm's own command also asks for every movement of the pointer, which would wake the app
+/// all the time.
+struct MouseReports {
+    on: bool,
+}
+
+impl Command for MouseReports {
+    fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        f.write_str(if self.on { "\x1b[?1000h\x1b[?1006h" } else { "\x1b[?1006l\x1b[?1000l" })
+    }
 }
 
 /// The app's screen. The user's terminal comes back when this is dropped.
@@ -78,8 +93,18 @@ impl Drop for Screen {
 fn take_over() -> io::Result<()> {
     enable_raw_mode()?;
     OPEN.store(true, Relaxed);
+    enter(&mut stdout())
+}
+
+fn enter(out: &mut impl Write) -> io::Result<()> {
     // A console without a second screen would keep the old text between ours.
-    execute!(stdout(), EnterAlternateScreen, Clear(ClearType::All))
+    execute!(out, EnterAlternateScreen, Clear(ClearType::All), MouseReports { on: true })
+}
+
+fn leave(out: &mut impl Write) -> io::Result<()> {
+    // The same console would otherwise mix what follows with the last frame.
+    let clean = Clear(ClearType::All);
+    execute!(out, MouseReports { on: false }, clean, MoveTo(0, 0), LeaveAlternateScreen, Show)
 }
 
 /// Errors are ignored: this also runs when the terminal is already gone.
@@ -89,8 +114,7 @@ pub fn restore() {
         let _ = tcsetattr(tty, OptionalActions::Now, mode);
     }
     if OPEN.swap(false, Relaxed) {
-        // The same console would otherwise mix what follows with the last frame.
-        let _ = execute!(stdout(), Clear(ClearType::All), MoveTo(0, 0), LeaveAlternateScreen, Show);
+        let _ = leave(&mut stdout());
     }
 }
 
@@ -119,7 +143,7 @@ pub fn run_visibly(command: &str, lang: Lang) -> Result<(), String> {
 }
 
 fn run_in_shell(command: &str, lang: Lang) -> Result<(), String> {
-    let status = Command::new("sh").arg("-c").arg(command).status();
+    let status = process::Command::new("sh").arg("-c").arg(command).status();
     // Without a code it was stopped, for example with Ctrl+C.
     match status.ok().and_then(|s| s.code()) {
         Some(0) => Ok(()),
@@ -133,7 +157,7 @@ fn run_in_shell(command: &str, lang: Lang) -> Result<(), String> {
 pub fn read_visibly(command: &[&str]) -> Option<String> {
     say(&format!("\n$ {}\n", command.join(" ")));
     let (program, args) = command.split_first()?;
-    let output = Command::new(program)
+    let output = process::Command::new(program)
         .args(args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
@@ -181,6 +205,26 @@ fn read_until_enter() -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::lang::Lang::{En, Id};
+
+    /// The private modes in this output, such as "1000h" for one that was turned on.
+    fn modes(write: fn(&mut Vec<u8>) -> io::Result<()>) -> Vec<String> {
+        let mut out = Vec::new();
+        write(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let end = |rest: &str| rest.find(['h', 'l']).unwrap() + 1;
+        text.split("\x1b[?").skip(1).map(|rest| rest[..end(rest)].to_string()).collect()
+    }
+
+    #[test]
+    fn the_terminal_gets_back_every_mode_that_was_turned_on() {
+        let (on, off) = (modes(enter), modes(leave));
+        assert_eq!(on, ["1049h", "1000h", "1006h"]);
+        for mode in on {
+            assert!(off.contains(&mode.replace('h', "l")), "{mode} stays on: {off:?}");
+        }
+        // 1002 and 1003 would report every movement.
+        assert!(!off.iter().any(|mode| mode.starts_with("1002") || mode.starts_with("1003")));
+    }
 
     #[test]
     fn an_error_is_not_called_unfinished() {

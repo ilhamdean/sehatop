@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event as input;
 use serde_json::Value;
 
-use super::app::{App, Effect, Event, draw};
+use super::app::{App, Effect, Event};
+use super::frame::draw;
 use super::terminal::{Screen, read_visibly, restore, run_visibly, say, wait_for_enter};
 use super::test_run::STRESS_SECONDS;
 use super::theme::Theme;
@@ -197,18 +198,19 @@ impl Runtime {
             // Asking the terminal again could give another size than the one this frame has.
             let size = frame.area();
             app.resize(size.width, size.height);
-            draw(app, frame);
+            app.drawn = draw(app, frame);
         })?;
         app.dirty = false;
         Ok(())
     }
 
-    /// Wait for a key, then take everything that is already there.
+    /// Wait for a key or a click, then take everything that is already there.
     fn keys(&mut self, mut wait: Duration) -> io::Result<Vec<Effect>> {
         let mut effects = Vec::new();
         while input::poll(wait)? {
             match input::read()? {
                 input::Event::Key(key) => effects.extend(self.app.on_key(key)),
+                input::Event::Mouse(mouse) => effects.extend(self.app.on_mouse(mouse)),
                 input::Event::Resize(..) => self.app.dirty = true,
                 _ => {}
             }
@@ -239,10 +241,12 @@ impl Runtime {
                     history::snapshot_due(entries).then(|| saved("snapshot", history::snapshot(data)))
                 }
                 Effect::Save { kind, data } => Some(saved(kind, data)),
-                Effect::PutAside(id) => self.keep_known(id, known::put_aside).map(Event::PutAside),
+                Effect::PutAside(id) => {
+                    self.keep_known(id, known::put_aside).map(|name| Event::PutAside(id, name))
+                }
                 Effect::BringBack(id) => self
                     .keep_known(id, |check| known::forget(&[known::note_name(check)]))
-                    .map(Event::BroughtBack),
+                    .map(|name| Event::BroughtBack(id, name)),
                 effect => {
                     self.start(effect);
                     None
@@ -302,8 +306,11 @@ impl Runtime {
             Effect::Apply(commands) => {
                 let lang = self.lang;
                 let failed = lang.t("This did not work, please try again", "Ini tidak berhasil, coba lagi");
-                let reply = Reply::new(&self.tx, Event::Applied(Err(failed.into())));
-                thread::spawn(move || reply.send(Event::Applied(apply(&commands, lang))));
+                let reply = Reply::new(&self.tx, Event::Applied(0, Err(failed.into())));
+                thread::spawn(move || {
+                    let (worked, result) = apply(&commands, lang);
+                    reply.send(Event::Applied(worked, result));
+                });
             }
             Effect::StressTest => self.stress_test(),
             Effect::DiskTest => self.disk_test(),
@@ -478,30 +485,29 @@ fn saved(kind: &str, data: Value) -> Event {
     Event::Saved(history::append(kind, data).map_err(|e| e.to_string()))
 }
 
-/// Run these one after another. The first that fails ends it, with a sentence for the user.
-fn apply(commands: &[Vec<String>], lang: Lang) -> Result<(), String> {
-    for command in commands {
-        let words: Vec<&str> = command.iter().map(String::as_str).collect();
-        let program = words.first().copied().unwrap_or_default();
-        match util::run(&words, APPLY_TIMEOUT).code {
-            0 => {}
-            127 => {
-                return Err(
-                    lang.t(format!("{program} is not installed"), format!("{program} belum terpasang"))
-                );
-            }
-            124 => {
-                return Err(lang.t(format!("{program} did not answer"), format!("{program} tidak merespons")));
-            }
-            _ => {
-                let command = words.join(" ");
-                return Err(
-                    lang.t(format!("This did not work: {command}"), format!("Ini tidak berhasil: {command}"))
-                );
-            }
+/// Run these one after another. The first that fails ends it, with a sentence for the user. Also
+/// returns how many have worked, because those did change something.
+fn apply(commands: &[Vec<String>], lang: Lang) -> (usize, Result<(), String>) {
+    for (worked, command) in commands.iter().enumerate() {
+        if let Err(why) = apply_one(command, lang) {
+            return (worked, Err(why));
         }
     }
-    Ok(())
+    (commands.len(), Ok(()))
+}
+
+fn apply_one(command: &[String], lang: Lang) -> Result<(), String> {
+    let words: Vec<&str> = command.iter().map(String::as_str).collect();
+    let program = words.first().copied().unwrap_or_default();
+    match util::run(&words, APPLY_TIMEOUT).code {
+        0 => Ok(()),
+        127 => Err(lang.t(format!("{program} is not installed"), format!("{program} belum terpasang"))),
+        124 => Err(lang.t(format!("{program} did not answer"), format!("{program} tidak merespons"))),
+        _ => {
+            let command = words.join(" ");
+            Err(lang.t(format!("This did not work: {command}"), format!("Ini tidak berhasil: {command}")))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -515,14 +521,14 @@ mod tests {
 
     #[test]
     fn applying_stops_at_the_first_command_that_fails() {
-        assert_eq!(apply(&commands(&[&["true"], &["true"]]), En), Ok(()));
+        assert_eq!(apply(&commands(&[&["true"], &["true"]]), En), (2, Ok(())));
         assert_eq!(
             apply(&commands(&[&["true"], &["false", "x"], &["definitely-not-a-command"]]), En),
-            Err("This did not work: false x".into())
+            (1, Err("This did not work: false x".into()))
         );
         assert_eq!(
             apply(&commands(&[&["definitely-not-a-command"]]), En),
-            Err("definitely-not-a-command is not installed".into())
+            (0, Err("definitely-not-a-command is not installed".into()))
         );
     }
 
@@ -553,7 +559,7 @@ mod tests {
     #[test]
     fn a_page_that_waits_gets_an_answer_even_after_a_panic() {
         let (tx, rx) = channel();
-        let failed = || Event::Applied(Err("failed".into()));
+        let failed = || Event::Applied(0, Err("failed".into()));
         let reply = Reply::new(&tx, failed());
         let thread = thread::spawn(move || {
             let _reply = reply;
@@ -562,7 +568,7 @@ mod tests {
         assert!(thread.join().is_err());
         assert_eq!(rx.try_recv(), Ok(failed()));
 
-        Reply::new(&tx, failed()).send(Event::Applied(Ok(())));
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Event::Applied(Ok(()))], "exactly one");
+        Reply::new(&tx, failed()).send(Event::Applied(1, Ok(())));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Event::Applied(1, Ok(()))], "exactly one");
     }
 }
