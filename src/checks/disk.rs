@@ -1,10 +1,13 @@
 //! Room on the disk, TRIM, and what the SSD says about its own health.
 
+use chrono::{Local, NaiveDateTime, SecondsFormat, TimeZone};
+
 use super::{
     Action, ActionKind, Check, Input, Level, Measurement, asks_password, degrees, filled, guides, percent,
 };
 use crate::history::{self, Entry};
 use crate::lang::Lang;
+use crate::model::{Disk, Smart};
 
 /// Updates and builds fail when the last tenth fills up, and SSDs write slowly without free room.
 const ALMOST_FULL: f64 = 90.0;
@@ -141,11 +144,17 @@ struct Problem {
 pub(super) fn ssd(input: &Input) -> Option<Check> {
     let lang = input.lang;
     let disk = input.data.disk.as_ref()?;
-    let device = disk.smart_device.as_deref()?;
-    if disk.rotational != Some(false) {
+    if disk.smart_device.is_none() || disk.rotational != Some(false) {
         return None;
     }
-    let checks = history::ssd_checks(input.history, input.data);
+    let mut checks = history::ssd_checks(input.history, input.data);
+    let live = disk.smart.as_ref().and_then(|smart| live_entry(smart, input.now));
+    if let Some(live) = &live {
+        // It takes the place of the one saved today. Otherwise "3 more since 8 Dec" would be gone
+        // as soon as it is saved.
+        checks.retain(|e| e.date() != live.date());
+        checks.push(live);
+    }
     // An entry without any of the numbers that count is as good as none.
     let known = |e: &Entry| {
         ["percentage_used", "media_errors", "critical_warning", "available_spare"]
@@ -153,34 +162,90 @@ pub(super) fn ssd(input: &Input) -> Option<Check> {
             .any(|key| e.num(key).is_some())
     };
     match checks.last() {
-        Some(last) if known(last) => Some(ssd_result(&checks, last, device, input)),
-        _ => Some(ssd_unread(device, lang)),
+        Some(last) if known(last) => Some(ssd_result(&checks, last, disk, input)),
+        _ => Some(ssd_unread(disk, lang)),
     }
 }
 
-fn ssd_unread(device: &str, lang: Lang) -> Check {
-    let sentence = lang.t("Reading its wear needs sudo", "Baca keausannya perlu sudo");
-    let value = lang.t("read now", "baca");
-    let mut check = Check::new("ssd", Level::NotChecked, "SSD", sentence, value);
-    check.detail.text = lang
-        .t(
-            "The SSD counts how worn it is and whether it had errors. Only an administrator may read \
-             that. It takes a second and changes nothing.",
-            "SSD mencatat sendiri seberapa aus dan apakah pernah ada error. Cuma administrator yang boleh \
-             membacanya. Prosesnya sedetik dan tidak mengubah apa pun.",
+/// What the SSD says right now, like a check that was just done.
+fn live_entry(smart: &Smart, now: NaiveDateTime) -> Option<Entry> {
+    let ts = Local.from_local_datetime(&now).earliest()?.to_rfc3339_opts(SecondsFormat::Secs, false);
+    Some(Entry { ts, kind: "smart".to_string(), data: serde_json::to_value(smart).ok()?, source: None })
+}
+
+fn ssd_unread(disk: &Disk, lang: Lang) -> Check {
+    let counts = lang.t(
+        "The SSD counts how worn it is and whether it had errors.",
+        "SSD mencatat sendiri seberapa aus dan apakah pernah ada error.",
+    );
+    let (sentence, value, how) = if disk.has_smartctl {
+        (
+            lang.t("Reading its wear needs sudo", "Baca keausannya perlu sudo"),
+            lang.t("read now", "baca"),
+            lang.t(
+                "Only an administrator may read that. It takes a second and changes nothing.",
+                "Cuma administrator yang boleh membacanya. Prosesnya sedetik dan tidak mengubah apa pun.",
+            ),
         )
-        .to_string();
+    } else if disk.smartctl_install.is_some() {
+        (
+            lang.t("Needs smartmontools first", "Perlu smartmontools dulu"),
+            lang.t("install", "pasang"),
+            lang.t(
+                "The program that reads it, smartmontools, is not installed yet.",
+                "Program untuk membacanya, smartmontools, belum terpasang.",
+            ),
+        )
+    } else {
+        (
+            lang.t("Needs smartmontools first", "Perlu smartmontools dulu"),
+            lang.t("not checked", "belum dicek"),
+            install_by_hand(lang),
+        )
+    };
+    let mut check = Check::new("ssd", Level::NotChecked, "SSD", sentence, value);
+    check.detail.text = format!("{counts} {how}");
     let label = lang.t("Read the SSD's health", "Baca kondisi SSD");
-    check.detail.actions = vec![read_smart(label, device, lang), speed_test(lang)];
+    check.detail.actions.extend(read_smart(label, disk, lang));
+    check.detail.actions.push(speed_test(lang));
     check
 }
 
-fn read_smart(label: &str, device: &str, lang: Lang) -> Action {
-    Action {
+/// For a system with a package manager that sehatop doesn't know.
+fn install_by_hand(lang: Lang) -> &'static str {
+    lang.t(
+        "Reading the SSD's health needs the package smartmontools. Install it with your package manager, \
+         then open sehatop again.",
+        "Untuk membaca kondisi SSD perlu paket smartmontools. Pasang lewat package manager, lalu buka \
+         sehatop lagi.",
+    )
+}
+
+/// Reads the health with a password, or installs what that needs. `None` when udisks tells it
+/// anyway, and when nobody knows how to install a package here.
+fn read_smart(label: &str, disk: &Disk, lang: Lang) -> Option<Action> {
+    if disk.smart.is_some() {
+        return None;
+    }
+    if !disk.has_smartctl {
+        let install = lang.t("Install smartmontools", "Pasang smartmontools");
+        let note = lang.t(
+            format!(
+                "This program reads what the SSD recorded about itself. After that, choose \"{label}\" here."
+            ),
+            format!(
+                "Program ini membaca catatan kondisi dari SSD-nya sendiri. Setelah itu pilih \"{label}\" \
+                 di sini."
+            ),
+        );
+        let command = disk.smartctl_install.as_ref()?;
+        return Some(Action::terminal(install, asks_password(lang), command, note));
+    }
+    Some(Action {
         label: label.to_string(),
         hint: asks_password(lang).to_string(),
-        kind: ActionKind::ReadSmart { device: device.to_string() },
-    }
+        kind: ActionKind::ReadSmart { device: disk.smart_device.clone()? },
+    })
 }
 
 fn speed_test(lang: Lang) -> Action {
@@ -191,7 +256,7 @@ fn speed_test(lang: Lang) -> Action {
     }
 }
 
-fn ssd_result(checks: &[&Entry], last: &Entry, device: &str, input: &Input) -> Check {
+fn ssd_result(checks: &[&Entry], last: &Entry, disk: &Disk, input: &Input) -> Check {
     let lang = input.lang;
     let used = last.num("percentage_used");
     let problems = ssd_problems(last, lang);
@@ -212,12 +277,20 @@ fn ssd_result(checks: &[&Entry], last: &Entry, device: &str, input: &Input) -> C
     if check.urgent {
         check.detail.actions.push(guides::save_data(lang));
     }
-    check.detail.actions.push(read_smart(lang.t("Check again", "Cek ulang"), device, lang));
-    // The test writes gigabytes, which a failing SSD should be spared.
-    if !check.urgent {
+    let check_again = read_smart(lang.t("Check again", "Cek ulang"), disk, lang);
+    if check_again.is_none() && disk.smart.is_none() {
+        // Old numbers, and no action here gets new ones.
+        check.detail.text = format!("{} {}", check.detail.text, install_by_hand(lang));
+    }
+    check.detail.actions.extend(check_again);
+    // The test writes 3.5 GB, which an SSD that is worn, wears out fast or fails should be spared.
+    if level == Level::Good {
         check.detail.actions.push(speed_test(lang));
     }
     check.detail.measurements = ssd_measurements(checks, last, left, lang);
+    let checked = if disk.smart.is_some() { lang.t("today", "hari ini").into() } else { lang.day(&last.ts) };
+    let name = lang.t("Last checked", "Terakhir dicek");
+    check.detail.measurements.push(Measurement::new(name, checked, ""));
     check
 }
 
@@ -439,7 +512,6 @@ fn ssd_measurements(checks: &[&Entry], last: &Entry, left: Option<f64>, lang: La
         let name = lang.t("Sudden power losses", "Mati mendadak");
         all.push(Measurement::new(name, total, more_shutdowns(checks, lang).unwrap_or_default()));
     }
-    all.push(Measurement::new(lang.t("Last checked", "Terakhir dicek"), lang.day(&last.ts), ""));
     all
 }
 
@@ -458,7 +530,7 @@ mod tests {
     use super::super::testing::{entry, find, line, measured, terminal};
     use super::*;
     use crate::lang::Lang::{En, Id};
-    use crate::model::{Data, Disk, Trim, sample};
+    use crate::model::{Data, Trim, sample};
 
     fn with(edit: impl Fn(&mut Disk)) -> Data {
         let mut data = sample();
@@ -561,6 +633,7 @@ mod tests {
         let failing = kinds(json!({"percentage_used": 5, "media_errors": 1}));
         assert!(matches!(failing[0], ActionKind::Guide { .. }));
         assert!(!failing.contains(&ActionKind::DiskTest));
+        assert!(!kinds(json!({"percentage_used": 75})).contains(&ActionKind::DiskTest), "worn");
     }
 
     #[test]
@@ -583,6 +656,112 @@ mod tests {
         assert_eq!(find(&with(|d| d.rotational = Some(true)), &[], En, "ssd"), None);
     }
 
+    /// The sample laptop where udisks tells the health of the SSD.
+    fn live(edit: impl Fn(&mut Smart)) -> Data {
+        let mut smart = Smart {
+            model: Some("INTEL SSDPEKNU512GZ".into()),
+            critical_warning: Some(0.0),
+            available_spare: Some(100.0),
+            percentage_used: Some(25.0),
+            tb_written: Some(87.5),
+            unsafe_shutdowns: Some(365.0),
+            media_errors: Some(0.0),
+            ..Smart::default()
+        };
+        edit(&mut smart);
+        with(|d| d.smart = Some(smart.clone()))
+    }
+
+    fn labels(check: &Check) -> Vec<&str> {
+        check.detail.actions.iter().map(|a| a.label.as_str()).collect()
+    }
+
+    #[test]
+    fn a_health_that_is_known_anyway_asks_for_nothing() {
+        let check = line(&live(|_| ()), &[], "ssd");
+        assert_eq!(
+            (check.level, check.sentence.as_str(), &*check.value),
+            (Level::Good, "Wear is still low", "25%")
+        );
+        assert_eq!(labels(&check), ["Test the disk speed"]);
+        assert_eq!(measured(&check, "Last checked").unwrap().value, "today");
+        let check = find(&live(|_| ()), &[], Id, "ssd").unwrap();
+        assert_eq!(measured(&check, "Terakhir dicek").unwrap().value, "hari ini");
+        let failing = line(&live(|s| s.critical_warning = Some(8.0)), &[], "ssd");
+        assert!(failing.urgent && failing.detail.text.contains("only allows reading"));
+        assert_eq!(labels(&failing).len(), 1, "only the guide");
+    }
+
+    #[test]
+    fn what_is_known_now_counts_more_than_the_history() {
+        let old = |model: &str| {
+            let data =
+                json!({"model": model, "percentage_used": 90, "tb_written": 85.1, "unsafe_shutdowns": 360});
+            entry("2026-12-14", "smart", data)
+        };
+        let check = line(&live(|_| ()), &[old("INTEL SSDPEKNU512GZ")], "ssd");
+        assert_eq!(check.value, "25%");
+        // 2.4 TB in 10 days, and 262.5 TB are left: 1,094 days.
+        assert_eq!(measured(&check, "At this pace").unwrap().value, "about 3 years");
+        assert_eq!(measured(&check, "Sudden power losses").unwrap().note, "5 more since 14 Dec");
+        // Another SSD was in the laptop then.
+        let check = line(&live(|_| ()), &[old("OTHER 1TB")], "ssd");
+        assert_eq!((check.level, &*check.value), (Level::Good, "25%"));
+        assert_eq!(measured(&check, "At this pace"), None);
+        assert_eq!(measured(&check, "Sudden power losses").unwrap().note, "");
+    }
+
+    /// The app saves the live health while the page may be open.
+    #[test]
+    fn saving_the_health_changes_nothing_on_the_page() {
+        let data = live(|_| ());
+        let smart = data.disk.as_ref().unwrap().smart.as_ref();
+        let old = entry("2026-12-08", "smart", json!({"tb_written": 80, "unsafe_shutdowns": 363}));
+        let mut saved = live_entry(smart.unwrap(), super::super::testing::now()).unwrap();
+        saved.ts = saved.ts.replace("10:00:00", "09:59:00");
+        let before = line(&data, std::slice::from_ref(&old), "ssd");
+        assert_eq!(measured(&before, "Sudden power losses").unwrap().note, "2 more since 8 Dec");
+        assert_eq!(line(&data, &[old, saved], "ssd"), before);
+    }
+
+    #[test]
+    fn a_missing_program_is_said_before_anything_is_chosen() {
+        let without = |install: Option<&str>| {
+            with(|d| (d.has_smartctl, d.smartctl_install) = (false, install.map(String::from)))
+        };
+        let apt = without(Some("sudo apt install smartmontools"));
+        let check = line(&apt, &[], "ssd");
+        assert_eq!((check.level, check.sentence.as_str()), (Level::NotChecked, "Needs smartmontools first"));
+        assert_eq!(labels(&check), ["Install smartmontools", "Test the disk speed"]);
+        assert_eq!(check.detail.actions[0].hint, "asks for your password");
+        assert_eq!(terminal(&check), Some("sudo apt install smartmontools"));
+        // It names the action that is there afterwards.
+        let next = |history: &[Entry]| labels(&line(&sample(), history, "ssd"))[0].to_string();
+        let note = |check: &Check| match &check.detail.actions[0].kind {
+            ActionKind::Terminal { note, .. } => note.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(note(&check).contains(&format!("{:?}", next(&[]))), "{}", note(&check));
+        // Checked once, and the program was removed later.
+        let old = [entry("2026-12-08", "smart", json!({"percentage_used": 23}))];
+        let check = line(&apt, &old, "ssd");
+        assert_eq!((check.level, &*check.value), (Level::Good, "23%"));
+        assert_eq!(labels(&check), ["Install smartmontools", "Test the disk speed"]);
+        assert!(note(&check).contains(&format!("{:?}", next(&old))), "{}", note(&check));
+
+        // Nobody knows how to install it here, so the text has to say what is needed.
+        assert_eq!(line(&without(None), &[], "ssd").sentence, "Needs smartmontools first");
+        let names_it = |data: &Data, history: &[Entry]| {
+            line(data, history, "ssd").detail.text.contains("needs the package smartmontools")
+        };
+        for history in [&[][..], &old] {
+            assert_eq!(labels(&line(&without(None), history, "ssd")), ["Test the disk speed"]);
+            assert!(names_it(&without(None), history));
+            assert!(!names_it(&apt, history) && !names_it(&sample(), history));
+            assert!(!names_it(&live(|_| ()), history));
+        }
+    }
+
     /// Half used after 100 TB, so another 100 TB are left.
     fn after_two_checks(first_day: &str, first_tb: f64) -> Check {
         let first = json!({"percentage_used": 49, "tb_written": first_tb, "unsafe_shutdowns": 360});
@@ -597,6 +776,7 @@ mod tests {
         let check = after_two_checks("2026-12-10", 99.0);
         assert_eq!(check.level, Level::Good);
         assert_eq!(measured(&check, "At this pace").unwrap().value, "about 3 years");
+        assert!(labels(&check).contains(&"Test the disk speed"));
         assert_eq!(measured(&check, "Sudden power losses").unwrap().note, "3 more since 10 Dec");
         // 2 TB in 10 days: 500 days left.
         let check = after_two_checks("2026-12-10", 98.0);
@@ -604,6 +784,7 @@ mod tests {
             (check.level, check.sentence.as_str()),
             (Level::Suggestion, "At this pace, about 16 months")
         );
+        assert!(!labels(&check).contains(&"Test the disk speed"), "it wears out fast enough already");
         // Six days are too short to tell, seven are enough.
         assert_eq!(measured(&after_two_checks("2026-12-14", 98.0), "At this pace"), None);
         assert!(measured(&after_two_checks("2026-12-13", 98.0), "At this pace").is_some());

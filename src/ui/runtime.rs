@@ -2,7 +2,6 @@
 
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -18,7 +17,8 @@ use super::test_run::STRESS_SECONDS;
 use super::theme::Theme;
 use crate::clean::{CleanEvent, Item, ScanEvent};
 use crate::lang::Lang;
-use crate::{bench, checks, clean, collect, history, util};
+use crate::model::Release;
+use crate::{bench, checks, clean, collect, history, update, util};
 
 /// How long to wait for a key before looking for news from the threads. Keys wake the app at
 /// once in either case.
@@ -46,7 +46,20 @@ pub fn run(lang: Lang) -> io::Result<()> {
     watch_signals(jobs.clone(), screen.lent.clone())?;
     let (tx, rx) = channel();
     let app = App::new(lang, theme, Vec::new());
-    Runtime { app, screen, jobs, lang, tx, rx, test: Arc::default() }.run()
+    let mut runtime = Runtime { app, screen, jobs: jobs.clone(), lang, tx, rx, test: Arc::default() };
+    let result = runtime.run();
+    let Runtime { app, screen, rx, .. } = runtime;
+    drop(screen);
+    jobs.stop();
+    // An update may have ended just before it could be stopped.
+    let installed = rx.try_iter().find_map(|event| match event {
+        Event::Updated(result) => result.ok(),
+        _ => None,
+    });
+    if let Some(text) = app.stopped_update(installed) {
+        say(&text);
+    }
+    result
 }
 
 /// Work that has to end before the process does.
@@ -154,9 +167,10 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn run(mut self) -> io::Result<()> {
+    fn run(&mut self) -> io::Result<()> {
         self.draw()?;
         self.watch_sensors();
+        self.look_for_release();
         self.app.entries = history::load();
         let mut effects = self.app.start();
         while !self.perform(effects)? {
@@ -211,8 +225,13 @@ impl Runtime {
                 Effect::Terminal(command) => Some(self.terminal(&command)?),
                 Effect::CleanInTerminal(commands) => Some(self.clean_in_terminal(commands)?),
                 Effect::ReadSmart(device) => Some(self.read_smart(&device)?),
-                Effect::Snapshot => history::snapshot_due(&self.app.entries)
-                    .then(|| saved("snapshot", history::snapshot(&self.app.data))),
+                Effect::Snapshot => {
+                    let (data, entries) = (&self.app.data, &self.app.entries);
+                    if let Some(smart) = history::smart_due(entries, data) {
+                        queue.push_back(Effect::Save { kind: "smart", data: smart });
+                    }
+                    history::snapshot_due(entries).then(|| saved("snapshot", history::snapshot(data)))
+                }
                 Effect::Save { kind, data } => Some(saved(kind, data)),
                 effect => {
                     self.start(effect);
@@ -256,6 +275,7 @@ impl Runtime {
             Effect::StressTest => self.stress_test(),
             Effect::DiskTest => self.disk_test(),
             Effect::StopTest => self.test.store(true, Relaxed),
+            Effect::UpdateSehatop(release) => self.update_sehatop(release),
             _ => {}
         }
     }
@@ -267,6 +287,34 @@ impl Runtime {
             while tx.send(Event::Sensors(collect::sensors())).is_ok() {
                 thread::sleep(Duration::from_secs(1));
             }
+        });
+    }
+
+    /// Asks GitHub once per start. Nothing waits for the answer, and without one nothing is said.
+    fn look_for_release(&self) {
+        let unwanted = std::env::var_os("SEHATOP_NO_UPDATE_CHECK").is_some_and(|value| !value.is_empty());
+        if unwanted || !update::fits_here() {
+            return;
+        }
+        // Asked now: once another window has updated sehatop, the answer would be a deleted file.
+        let Ok(file) = std::env::current_exe() else { return };
+        let (tx, cancel) = (self.tx.clone(), Arc::new(AtomicBool::new(false)));
+        self.jobs.start(cancel.clone(), move || {
+            if let Ok(version) = update::newest(&cancel) {
+                let _ = tx.send(Event::Release(Release { version, file }));
+            }
+        });
+    }
+
+    fn update_sehatop(&self, release: Release) {
+        let lang = self.lang;
+        let failed = lang.t("This did not work, please try again", "Ini tidak berhasil, coba lagi");
+        let reply = Reply::new(&self.tx, Event::Updated(Err(failed.into())));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.jobs.start(cancel.clone(), move || {
+            let Release { version, file } = release;
+            let result = update::install(version, &file, &cancel);
+            reply.send(Event::Updated(result.map_err(|why| why.text(lang))));
         });
     }
 
@@ -374,13 +422,6 @@ impl Runtime {
 
     fn read_smart(&mut self, device: &str) -> io::Result<Event> {
         let lang = self.lang;
-        if !installed("smartctl") {
-            let why = lang.t(
-                "Install smartmontools with your package manager first",
-                "Pasang dulu smartmontools lewat package manager",
-            );
-            return Ok(Event::SmartRead(Err(why.into())));
-        }
         let smart = self.screen.lend(|| {
             // The exit code of smartctl is a set of flags and not zero on many healthy disks, so
             // only the output counts.
@@ -402,13 +443,6 @@ fn no_smart(lang: Lang) -> &'static str {
 
 fn saved(kind: &str, data: Value) -> Event {
     Event::Saved(history::append(kind, data).map_err(|e| e.to_string()))
-}
-
-/// Administrator tools often live in folders that are not on a normal user's `$PATH`, but
-/// `sudo` finds them there.
-fn installed(program: &str) -> bool {
-    util::has(program)
-        || ["/usr/sbin", "/usr/local/sbin", "/sbin"].iter().any(|dir| Path::new(dir).join(program).is_file())
 }
 
 /// Run these one after another. The first that fails ends it, with a sentence for the user.

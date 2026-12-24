@@ -42,7 +42,7 @@ impl Entry {
     }
 
     /// The day on the user's clock when it was measured.
-    fn date(&self) -> Option<NaiveDate> {
+    pub(crate) fn date(&self) -> Option<NaiveDate> {
         Some(self.time()?.date_naive())
     }
 }
@@ -235,6 +235,25 @@ fn snapshot_due_at(entries: &[Entry], now: DateTime<FixedOffset>) -> bool {
         .filter(|e| e.kind == "snapshot")
         .filter_map(Entry::time)
         .any(|time| (now - time).abs() < TimeDelta::hours(20))
+}
+
+/// The life of an SSD is estimated from readings over weeks, so one per week is enough. More would
+/// only fill the notes of the History page.
+const SMART_EVERY_DAYS: i64 = 7;
+
+/// The SSD's health as an entry to save, when it was read without a password and the newest entry
+/// of this SSD is older than a week.
+pub fn smart_due(entries: &[Entry], data: &Data) -> Option<Value> {
+    smart_due_at(entries, data, Local::now().fixed_offset())
+}
+
+fn smart_due_at(entries: &[Entry], data: &Data, now: DateTime<FixedOffset>) -> Option<Value> {
+    let smart = data.disk.as_ref()?.smart.as_ref()?;
+    let recent = |time: DateTime<FixedOffset>| now - time <= TimeDelta::days(SMART_EVERY_DAYS);
+    if ssd_checks(entries, data).iter().filter_map(|e| e.time()).any(recent) {
+        return None;
+    }
+    serde_json::to_value(smart).ok()
 }
 
 // ---------------------------------------------------------------- picking entries
@@ -458,16 +477,22 @@ fn trends_on(entries: &[Entry], data: &Data, lang: Lang, today: NaiveDate) -> Ve
     };
     let disk = snapshots(&|e| disk_share(e, root.as_ref()));
     let battery = snapshots(&|e| e.num("battery_health_pct"));
-    let wear: Vec<Point> = ssd_checks(entries, data)
+    let mut wear: Vec<Point> = ssd_checks(entries, data)
         .iter()
         .filter_map(|e| Some((e.date()?, e.num("percentage_used")?)))
         .collect();
+    // Saved once a week, but known now.
+    let live_wear = data.disk.as_ref().and_then(|d| d.smart.as_ref()?.percentage_used);
+    if let Some(now) = live_wear {
+        wear.retain(|(day, _)| *day != today);
+        wear.push((today, now));
+    }
     let heat: Vec<Point> =
         load_tests(entries).iter().filter_map(|(e, max)| Some((e.date()?, *max))).collect();
     [
         per_day(Topic::Disk, &disk, root.map(|r| r.pct), today, lang),
         per_day(Topic::Battery, &battery, health, today, lang),
-        per_test(Topic::Wear, &wear, lang),
+        ssd_wear(&wear, live_wear.is_some(), lang),
         per_test(Topic::Heat, &heat, lang),
     ]
     .into_iter()
@@ -475,13 +500,19 @@ fn trends_on(entries: &[Entry], data: &Data, lang: Lang, today: NaiveDate) -> Ve
     .collect()
 }
 
-/// `points` are oldest first; `now` is the current reading.
+/// What to compare a value of this day with: the oldest point of the month before, or else the
+/// newest of all that are older. `points` are oldest first, also below.
+fn a_month_before(day: NaiveDate, points: &[Point]) -> Option<Point> {
+    let mut past = points.iter().copied().filter(|(d, _)| *d < day);
+    let recent = past.clone().find(|(d, _)| (day - *d).num_days() <= COMPARE_DAYS);
+    recent.or(past.next_back())
+}
+
+/// `now` is the current reading.
 fn per_day(topic: Topic, points: &[Point], now: Option<f64>, today: NaiveDate, lang: Lang) -> Option<Trend> {
     let last_of = |day: NaiveDate| points.iter().rfind(|(d, _)| *d == day).map(|(_, value)| *value);
     let now = now.or_else(|| last_of(today));
-    let past: Vec<Point> = points.iter().copied().filter(|(day, _)| *day < today).collect();
-    let recent = past.iter().find(|(day, _)| (today - *day).num_days() <= COMPARE_DAYS);
-    let before = recent.or(past.last()).copied();
+    let before = a_month_before(today, points);
     if before.is_none() && now.is_none() {
         return None;
     }
@@ -502,13 +533,27 @@ fn per_test(topic: Topic, points: &[Point], lang: Lang) -> Option<Trend> {
         [only] => (*only, None),
         [.., before, now] => (*before, Some(now.1)),
     };
+    Some(topic.trend(Some(before), now, bar_per_point(points)?, lang))
+}
+
+/// Readings of one week hardly differ, so unlike a test the last one is compared with a month
+/// before. `live`: it is what the SSD says right now, and not the thing to compare the next one with.
+fn ssd_wear(points: &[Point], live: bool, lang: Lang) -> Option<Trend> {
+    let last = *points.last()?;
+    let (before, now) = match a_month_before(last.0, points) {
+        None if !live => (Some(last), None),
+        before => (before, Some(last.1)),
+    };
+    Some(Topic::Wear.trend(before, now, bar_per_point(points)?, lang))
+}
+
+fn bar_per_point(points: &[Point]) -> Option<Chart> {
     let shown = &points[points.len().saturating_sub(BARS)..];
-    let chart = Chart {
+    Some(Chart {
         from: shown.first()?.0,
         to: shown.last()?.0,
         bars: shown.iter().map(|(day, value)| (day.day().to_string(), Some(*value))).collect(),
-    };
-    Some(topic.trend(Some(before), now, chart, lang))
+    })
 }
 
 /// The most important change in one sentence: "Disk use is up since 12 Dec".
@@ -607,7 +652,7 @@ mod tests {
 
     use super::*;
     use crate::lang::Lang::{En, Id};
-    use crate::model::sample;
+    use crate::model::{Smart, sample};
 
     fn entry(ts: &str, kind: &str, data: Value) -> Entry {
         let ts = if ts.len() == 10 { format!("{ts}T09:30:00+08:00") } else { ts.to_string() };
@@ -844,6 +889,40 @@ mod tests {
         assert!(due("2031-01-01T00:00:00+08:00", "snapshot"));
     }
 
+    /// The sample laptop where udisks tells the health of the SSD.
+    fn live() -> Data {
+        let mut data = sample();
+        let disk = data.disk.as_mut().unwrap();
+        let (model, percentage_used) = (disk.model.clone(), Some(25.0));
+        disk.smart = Some(Smart { model, percentage_used, ..Smart::default() });
+        data
+    }
+
+    #[test]
+    fn the_health_of_the_ssd_is_saved_once_a_week() {
+        let now = DateTime::parse_from_rfc3339("2026-12-24T10:00:00+08:00").unwrap();
+        let due = |entries: &[Entry]| smart_due_at(entries, &live(), now).is_some();
+        let on = |ts: &str, model: &str| entry(ts, "smart", json!({"model": model}));
+        let mine = "INTEL SSDPEKNU512GZ";
+        assert!(due(&[]));
+        assert!(due(&[on("2026-12-17T09:59:59+08:00", mine)]));
+        assert!(!due(&[on("2026-12-17T10:00:00+08:00", mine)]));
+        assert!(!due(&[on("2026-12-01", mine), on("2026-12-20", mine)]));
+        assert!(due(&[on("2026-12-20", "OTHER 1TB")]), "that one says nothing about this SSD");
+        assert!(due(&[entry("2026-12-24", "snapshot", json!({}))]));
+        assert_eq!(smart_due_at(&[], &sample(), now), None, "nothing was read");
+    }
+
+    #[test]
+    fn a_saved_health_is_not_saved_again() {
+        let home = tempfile::tempdir().unwrap();
+        let place = place(Some(home.path().as_os_str()), home.path());
+        let smart = smart_due(&load_from(&place), &live()).unwrap();
+        assert_eq!((&smart["percentage_used"], &smart["media_errors"]), (&json!(25.0), &Value::Null));
+        append_to(&place, "smart", smart).unwrap();
+        assert_eq!(smart_due(&load_from(&place), &live()), None);
+    }
+
     // ------------------------------------------------------------ trends
 
     fn snapshot_entry(day: &str, disk: f64, battery: f64) -> Entry {
@@ -946,6 +1025,57 @@ mod tests {
         let heat = trend(&one, Topic::Heat);
         assert_eq!((heat.before, heat.change.as_str()), (pair("95°C", "9 Dec"), "not tested since"));
         assert_eq!((heat.low.0, heat.high.0), (40.0, 100.0));
+    }
+
+    fn wear(entries: &[Entry], data: &Data) -> Trend {
+        let all = trends_on(entries, data, En, today());
+        all.into_iter().find(|t| t.name == "SSD wear").unwrap()
+    }
+
+    fn wear_on(day: &str, used: u32) -> Entry {
+        entry(day, "smart", json!({"percentage_used": used}))
+    }
+
+    #[test]
+    fn wear_is_compared_with_about_a_month_ago() {
+        let summary = |entries: &[Entry], data: &Data| {
+            let trend = wear(entries, data);
+            (trend.before, trend.now, trend.change)
+        };
+        let up = |before, day, now: &str, change: &str| (pair(before, day), Some(now.into()), change.into());
+        let weekly = [
+            wear_on("2026-10-01", 15),
+            wear_on("2026-11-27", 23),
+            wear_on("2026-12-04", 24),
+            wear_on("2026-12-11", 24),
+            wear_on("2026-12-18", 25),
+        ];
+        assert_eq!(summary(&weekly, &live()), up("23%", "27 Nov", "25%", "up 2 points"));
+        assert_eq!(wear(&weekly, &live()).bars.len(), 6);
+        assert_eq!(summary(&weekly[..1], &live()), up("15%", "1 Oct", "25%", "up 10 points"));
+        let mut saved = weekly.to_vec();
+        saved.push(wear_on("2026-12-24", 25));
+        assert_eq!(wear(&saved, &live()), wear(&weekly, &live()));
+        // Without a live value it looks back from the last reading, and not from today.
+        let by_hand = [wear_on("2026-11-08", 21), wear_on("2026-11-15", 22), wear_on("2026-12-10", 24)];
+        assert_eq!(summary(&by_hand, &sample()), up("22%", "15 Nov", "24%", "up 2 points"));
+        // Read twice on the first day: still nothing to compare with.
+        let twice = [wear_on("2026-12-10", 24), wear_on("2026-12-10", 24)];
+        let only = (pair("24%", "10 Dec"), None, "not checked since".into());
+        assert_eq!(summary(&twice, &sample()), only);
+    }
+
+    #[test]
+    fn the_wear_that_is_known_now_is_the_last_bar() {
+        let wear = |entries: &[Entry]| wear(entries, &live());
+        let first = wear(&[]);
+        assert_eq!((first.before, first.now.as_deref()), (None, Some("25%")));
+        assert_eq!(first.change, "first reading");
+        let (old, today) = (wear_on("2026-12-08", 23), wear_on("2026-12-24", 25));
+        let since = wear(std::slice::from_ref(&old));
+        assert_eq!((&since.before, since.now.as_deref()), (&pair("23%", "8 Dec"), Some("25%")));
+        assert_eq!(since.bars.len(), 2);
+        assert_eq!(wear(&[old, today]), since, "saving it adds no second bar");
     }
 
     #[test]

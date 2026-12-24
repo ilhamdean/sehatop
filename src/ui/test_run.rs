@@ -313,7 +313,7 @@ mod tests {
             assert!(page[8].ends_with(lang.t("testing…", "mengetes…")));
             assert!(page[9].ends_with("  -"));
             // It can't run: the reason stays readable in full.
-            a.on_event(Event::TestFailed("fio is missing. ".repeat(8)));
+            a.on_event(Event::TestFailed("The disk is missing. ".repeat(8)));
             assert!(lines(&render(&mut a, 60, 16)).join("").matches("missing").count() == 8);
         }
     }

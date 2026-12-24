@@ -25,6 +25,7 @@ pub type Hint = (&'static str, &'static str);
 pub struct Canvas<'a> {
     buf: &'a mut Buffer,
     area: Rect,
+    height: u16,
     pub theme: Theme,
     pub lang: Lang,
 }
@@ -50,7 +51,7 @@ fn halves(cells: u16, share: f64) -> u16 {
 impl<'a> Canvas<'a> {
     pub fn new(frame: &'a mut Frame, theme: Theme, lang: Lang) -> Self {
         let area = frame.area();
-        Canvas { buf: frame.buffer_mut(), area, theme, lang }
+        Canvas { buf: frame.buffer_mut(), area, height: area.height, theme, lang }
     }
 
     pub fn width(&self) -> u16 {
@@ -58,7 +59,12 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn height(&self) -> u16 {
-        self.area.height
+        self.height
+    }
+
+    /// Draw as if the window had this height. The footer stays where it is.
+    pub fn set_height(&mut self, height: u16) {
+        self.height = height;
     }
 
     pub fn right_edge(&self) -> u16 {
@@ -66,7 +72,7 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn message_row(&self) -> u16 {
-        message_row(self.area.height)
+        message_row(self.height)
     }
 
     /// Write `text` and return the column after it.

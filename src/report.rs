@@ -113,7 +113,7 @@ mod tests {
     use super::*;
     use crate::checks::evaluate;
     use crate::lang::Lang::{En, Id};
-    use crate::model::sample;
+    use crate::model::{Smart, sample};
 
     fn report(data: &Data, lang: Lang, color: bool) -> String {
         render(data, &evaluate(data, &[], lang), lang, color)
@@ -146,6 +146,16 @@ mod tests {
             let ends: Vec<usize> = marked.map(|l| l.chars().count()).collect();
             assert!(ends.len() > 5 && ends.iter().all(|end| *end == ends[0]), "{ends:?}");
         }
+    }
+
+    #[test]
+    fn a_worn_ssd_is_not_told_to_test_its_speed() {
+        let mut data = sample();
+        let smart = Smart { percentage_used: Some(75.0), ..Smart::default() };
+        data.disk.as_mut().unwrap().smart = Some(smart);
+        let text = report(&data, En, false);
+        assert!(text.contains("▲ SSD             Much of its life is used up             75%"), "{text}");
+        assert!(!text.contains("Test the disk speed"), "{text}");
     }
 
     #[test]

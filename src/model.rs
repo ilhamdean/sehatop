@@ -4,8 +4,11 @@
 //! Field names are also the JSON names of `sehatop json`, so renaming one breaks scripts.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use serde::Serialize;
+
+use crate::update::Version;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct System {
@@ -127,6 +130,13 @@ pub struct Disk {
     pub written_since_boot: Option<u64>,
     /// Device for `smartctl`, e.g. "/dev/nvme0". Only NVMe is supported.
     pub smart_device: Option<String>,
+    /// The SSD's health now, where udisks tells it without a password.
+    pub smart: Option<Smart>,
+    /// `smartctl` is installed, which reads the same with a password.
+    pub has_smartctl: bool,
+    /// Command that installs it, e.g. "sudo apt install smartmontools". `None` when it is there or
+    /// the package manager is unknown.
+    pub smartctl_install: Option<String>,
     pub temp_c: Option<f64>,
     pub trim: Option<Trim>,
 }
@@ -189,7 +199,7 @@ pub struct Updates {
     pub held_back: Option<u32>,
 }
 
-/// One reading of the SSD's own health log (`smartctl`, needs root).
+/// One reading of the SSD's own health log, from udisks or from `smartctl` (needs root).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Smart {
     pub model: Option<String>,
@@ -205,6 +215,13 @@ pub struct Smart {
     pub media_errors: Option<f64>,
 }
 
+/// The newest sehatop on GitHub, and the file that an update replaces: this running program.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Release {
+    pub version: Version,
+    pub file: PathBuf,
+}
+
 /// Everything read so far. Collectors finish at different times, so each part may be missing.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Data {
@@ -217,6 +234,9 @@ pub struct Data {
     pub disk: Option<Disk>,
     pub logs: Option<Logs>,
     pub updates: Option<Updates>,
+    /// Only the app asks GitHub, so this is never part of the JSON.
+    #[serde(skip)]
+    pub release: Option<Release>,
 }
 
 /// One finished collector.
@@ -342,6 +362,9 @@ pub fn sample() -> Data {
             rotational: Some(false),
             written_since_boot: Some(300_000_000_000),
             smart_device: some("/dev/nvme0"),
+            smart: None,
+            has_smartctl: true,
+            smartctl_install: None,
             temp_c: Some(39.9),
             trim: Some(Trim { enabled: true, schedule: some("daily") }),
         }),
@@ -360,5 +383,6 @@ pub fn sample() -> Data {
             packages_command: some("sudo apt upgrade"),
             flatpak: Some(5),
         }),
+        release: None,
     }
 }

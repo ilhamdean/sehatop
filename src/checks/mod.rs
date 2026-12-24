@@ -5,7 +5,7 @@ use chrono::{Local, NaiveDateTime};
 
 use crate::history::Entry;
 use crate::lang::Lang;
-use crate::model::Data;
+use crate::model::{Data, Release};
 
 mod battery;
 mod cooling;
@@ -98,6 +98,8 @@ pub enum ActionKind {
     ReadSmart { device: String },
     /// Go to the Clean up page.
     OpenCleanUp,
+    /// Replace sehatop with this release. Asks first.
+    UpdateSehatop(Release),
 }
 
 /// Every line that applies to this laptop, sorted by level, urgent ones first. Lines whose
@@ -302,7 +304,8 @@ mod tests {
     use super::testing::{entry, find, measured, now};
     use super::*;
     use crate::lang::Lang::{En, Id};
-    use crate::model::{Asusd, Cpu, Disk, Logs, ProfileTool, Trim, Updates, sample};
+    use crate::model::{Asusd, Cpu, Disk, Logs, ProfileTool, Smart, Trim, Updates, sample};
+    use crate::update::Version;
 
     type Situation = (Data, Vec<Entry>);
 
@@ -359,6 +362,7 @@ mod tests {
             disk: Some(Default::default()),
             logs: Some(Logs { readable: true, days: 7, ..Default::default() }),
             updates: Some(Default::default()),
+            release: None,
         };
         let ids: Vec<_> = evaluate_at(&empty, &[old_stress()], En, now()).iter().map(|c| c.id).collect();
         assert_eq!(ids, ["system"]);
@@ -455,6 +459,9 @@ mod tests {
             let new = json!({"percentage_used": 50, "tb_written": 100, "unsafe_shutdowns": 1234});
             all.push((sample(), vec![entry("2026-12-10", "smart", old), entry("2026-12-20", "smart", new)]));
         }
+        let mut no_smartctl = sample();
+        no_smartctl.disk.as_mut().unwrap().has_smartctl = false;
+        all.push((no_smartctl, vec![entry("2026-12-20", "smart", json!({"percentage_used": 23}))]));
         let mut change = |edit: &dyn Fn(&mut Data)| {
             let mut data = sample();
             edit(&mut data);
@@ -487,6 +494,16 @@ mod tests {
         change(&|d| {
             let trim = Some(Trim { enabled: false, schedule: None });
             d.disk = Some(Disk { trim, rotational: Some(false), ..Disk::default() });
+        });
+        for install in [Some("sudo zypper install smartmontools"), None] {
+            change(&|d| {
+                let disk = d.disk.as_mut().unwrap();
+                (disk.has_smartctl, disk.smartctl_install) = (false, install.map(String::from));
+            });
+        }
+        change(&|d| {
+            let smart = Smart { percentage_used: Some(25.0), ..Smart::default() };
+            d.disk.as_mut().unwrap().smart = Some(smart);
         });
         for profile in ["power-saver", "Battery", "balanced", "SomethingVeryLong", ""] {
             change(&|d| {
@@ -541,6 +558,17 @@ mod tests {
             change(&|d| {
                 let packages_command = Some("sudo apt upgrade".into());
                 d.updates = Some(Updates { packages, packages_command, flatpak, held_back: Some(3) });
+            });
+        }
+        for (updates, version) in [
+            (Updates { packages: Some(0), flatpak: Some(0), ..Updates::default() }, "999.999.999"),
+            (Updates { packages: Some(0), flatpak: Some(0), ..Updates::default() }, "0.0.1"),
+            (Updates::default(), "999.999.999"),
+        ] {
+            change(&|d| {
+                let version = Version::parse(version).unwrap();
+                d.updates = Some(updates.clone());
+                d.release = Some(Release { version, file: "/usr/local/bin/sehatop".into() });
             });
         }
         all

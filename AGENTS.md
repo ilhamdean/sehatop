@@ -7,7 +7,8 @@ Checks the health of a Linux laptop from the terminal. Rust, Ratatui, one binary
 - `src/collect/`: read-only collectors, one thread each. Parsers are pure functions; sysfs roots can be injected.
 - `src/checks/`: turns readings into the lines of the Health page. Every rule and every sentence about health lives here, none in the UI.
 - `src/clean/`: finds and deletes things that take up space. The only code that deletes files.
-- `src/bench/`: CPU load test and `fio` disk test.
+- `src/bench/`: CPU load test and disk speed test. The disk test keeps the settings of the `fio` runs it replaced, because the history compares both.
+- `src/update.rs`: finds and installs a newer release. The only code that talks to GitHub. Only a parsed `Version` goes into an address, never text from the network.
 - `src/history.rs`: append-only `history.jsonl`, trends and notes.
 - `src/ui/`: app state, drawing, and a small runtime that owns the terminal. `src/report.rs`: the same lines as plain text.
 - `src/lang.rs`: `lang.t("English", "Indonesia")` keeps both texts side by side.
@@ -18,6 +19,7 @@ Checks the health of a Linux laptop from the terminal. Rust, Ratatui, one binary
 - Every threshold has its reason in a comment. "Out of memory" in the kernel log counts only when a program was killed: the NVIDIA driver and container limits print similar lines.
 - SSD life is estimated from the difference between two SMART readings, never from one boot's write rate.
 - Cleaning touches only what can be rebuilt or downloaded again, plus old logs and the trash, which are never ticked for the user. Docker volumes, stopped containers, models, Flatpak and Steam are listed, never deleted. A path is checked again right before it is deleted, and symlinks are never followed.
+- No action may need a program that the user has to find and install first. If there is no way around one, the line says so before the action is chosen and offers the install command.
 - Root goes through `sudo` in the real terminal, after a dialog that shows the command. Never store, pipe or ask for a password.
 - Tests that heat the CPU or write to the disk ask first, and leave no process or file behind, also after a panic.
 - History lines are never rewritten. Lines with `source` were measured by hand and are baselines.
@@ -27,4 +29,4 @@ Checks the health of a Linux laptop from the terminal. Rust, Ratatui, one binary
 ## Commands
 - `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`. Tests need no hardware, root or network, and only touch temporary folders.
 - `cargo run -- report` reads the real machine. `stress` heats it and `disk` writes about 3.5 GB, so ask first.
-- A `v*` tag builds the static binary and publishes it as the release asset `sehatop`.
+- A `v*` tag builds the static binary and publishes it as the release asset `sehatop`, with `sehatop.sha256` and `version`. `sehatop update` in every installed version reads these three, so never rename them.
