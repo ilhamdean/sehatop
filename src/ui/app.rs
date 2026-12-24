@@ -387,7 +387,11 @@ impl App {
         }
         match event {
             Event::Reading(reading) => {
+                let of_disk = matches!(reading, Reading::Disk(_));
                 self.apply(reading);
+                if of_disk {
+                    self.disk_was_read();
+                }
                 self.refreshed()
             }
             Event::ReadingsDone => self.readings_done(),
@@ -576,6 +580,7 @@ impl App {
 
     fn after_cleaning(&mut self) -> Vec<Effect> {
         if self.cleanup.take_finished() {
+            self.message = self.cleanup.result(self.lang, None);
             self.read()
         } else if self.page == Page::CleanUp {
             self.cleanup.ask_password()
@@ -586,6 +591,18 @@ impl App {
                 self.message = None;
             }
             self.catch_up()
+        }
+    }
+
+    /// Now the result of a cleaning can say how much is free, unless something else stands there.
+    fn disk_was_read(&mut self) {
+        // A round that began before the end of the cleaning still has the old number.
+        if self.read_again || !self.cleanup.disk_was_read() {
+            return;
+        }
+        let free = self.data.disk.as_ref().and_then(|disk| disk.root).map(|root| root.free);
+        if self.message.is_some() && self.message == self.cleanup.result(self.lang, None) {
+            self.message = self.cleanup.result(self.lang, free);
         }
     }
 
@@ -648,8 +665,6 @@ impl App {
             )
         } else if self.refreshing {
             plain(self.lang.t("Reading everything again…", "Membaca ulang semuanya…"))
-        } else if self.page == Page::CleanUp {
-            self.cleanup.selected_error(text_width(self.width)).map(|why| Message::new(Tone::Bad, why))
         } else {
             None
         }

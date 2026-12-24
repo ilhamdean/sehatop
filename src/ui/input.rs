@@ -6,6 +6,7 @@ use ratatui::crossterm::event::{
 };
 
 use super::app::{App, Effect, Page};
+use super::cleanup::still_cleaning;
 use super::detail::{self, Pane};
 use super::dialog::Answer;
 use super::drawn::{Click, View};
@@ -89,10 +90,7 @@ impl App {
     fn quit(&mut self) -> Vec<Effect> {
         // What still waits for a password simply doesn't run then.
         if self.cleanup.cleaning() && !self.cleanup.waiting() {
-            self.say(
-                Tone::Plain,
-                self.lang.t("Still cleaning, please wait", "Masih membersihkan, tunggu sebentar"),
-            );
+            self.say(Tone::Plain, still_cleaning(self.lang));
             return Vec::new();
         }
         vec![Effect::Quit]
@@ -173,25 +171,24 @@ impl App {
     }
 
     fn cleanup_key(&mut self, code: KeyCode, layout: &Layout) -> Vec<Effect> {
-        if self.cleanup.cleaning() {
-            return if code == KeyCode::Enter { self.cleanup.ask_password() } else { Vec::new() };
-        }
         let lang = self.lang;
         match code {
             KeyCode::Char(' ') => self.tick(layout),
-            KeyCode::Enter if !self.cleanup.has_selectable() => {}
+            KeyCode::Enter if self.cleanup.waiting() => return self.cleanup.ask_password(),
+            KeyCode::Enter if self.cleanup.cleaning() => self.say(Tone::Plain, still_cleaning(lang)),
+            KeyCode::Enter if !self.cleanup.can_clean() => {}
             KeyCode::Enter if self.cleanup.chosen().is_empty() => {
                 self.say(Tone::Plain, lang.t("Tick something with Space first", "Centang dulu dengan Spasi"));
             }
             KeyCode::Enter => self.dialog = Some(self.cleanup.dialog(lang)),
-            code => self.cleanup.on_key(code, layout.page),
+            code => self.cleanup.on_key(code, lang, layout),
         }
         Vec::new()
     }
 
     fn tick(&mut self, layout: &Layout) {
-        if !self.cleanup.toggle(layout.page) {
-            self.say(Tone::Plain, self.lang.t("Still measuring this one", "Yang ini masih dihitung"));
+        if let Some(why_not) = self.cleanup.toggle(self.lang, layout) {
+            self.say(Tone::Plain, why_not);
         }
     }
 
@@ -264,9 +261,9 @@ impl App {
             (Click::Page(page), now) if page != now => return self.go(page),
             (Click::Action(index), _) => return self.run_action(index, layout.pane()),
             (Click::Line(index), Page::Health) => self.click_check(index, &layout),
-            (Click::Line(index), Page::CleanUp) => self.cleanup.select(index, layout.page),
+            (Click::Line(index), Page::CleanUp) => self.cleanup.select(index, &layout),
             (Click::Tick(index), _) => {
-                self.cleanup.select(index, layout.page);
+                self.cleanup.select(index, &layout);
                 self.tick(&layout);
             }
             (Click::Line(index), Page::History) => self.history.select(index, layout.page),
@@ -313,7 +310,7 @@ impl App {
                 let list = health::list(&self.checks, layout.list());
                 self.selected.go(&ids, list.scroll(self.selected.at(&ids), rows));
             }
-            (_, Page::CleanUp) => self.cleanup.scroll(rows, layout.page),
+            (view, Page::CleanUp) => self.cleanup.scroll(view, rows, self.lang, &layout),
             (_, Page::History) => self.history.scroll(rows, layout.page),
         }
     }
@@ -678,6 +675,9 @@ mod tests {
     fn the_wheel_scrolls_questions_guides_notes_and_long_lists() {
         // Each of these is longer than the smallest window.
         let mut a = searched(60, 16);
+        for key in ["models", "playwright", "downloads"] {
+            a.on_event(Event::Scan(ScanEvent::Item(item(key, Some(9), false))));
+        }
         let top = page(&mut a, 60, 16);
         mouse(&mut a, MouseEventKind::ScrollDown, (10, 8));
         assert_ne!(page(&mut a, 60, 16), top);

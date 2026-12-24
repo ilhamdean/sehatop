@@ -362,6 +362,9 @@ fn about(key: &str, can_clean: bool) -> (&'static str, &'static str) {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CleanEvent {
     Started(&'static str),
+    /// Some of its folders are gone and some are not. This is the line as it is now, and `Finished`
+    /// says why.
+    Partly(Item),
     /// `Err` holds a sentence for the user.
     Finished(&'static str, Result<(), String>),
     AllDone,
@@ -384,10 +387,25 @@ pub fn clean(items: Vec<Item>, lang: Lang, tx: &Sender<CleanEvent>) {
                 Work::Delete(paths) => remove::remove_all(item.key, paths, lang),
                 Work::Terminal(_) => Ok(()),
             };
+            if let (Err(_), Some(rest)) = (&result, what_is_left(item, lang)) {
+                let _ = tx.send(CleanEvent::Partly(rest));
+            }
             let _ = tx.send(CleanEvent::Finished(item.key, result));
         }
         let _ = tx.send(CleanEvent::AllDone);
     });
+}
+
+/// The line without the folders that are gone. `None` when all or none of them are.
+fn what_is_left(item: &Item, lang: Lang) -> Option<Item> {
+    let there = |folder: &&Folder| folder.path.symlink_metadata().is_ok();
+    let folders: Vec<Folder> = item.folders.iter().filter(there).cloned().collect();
+    if folders.is_empty() || folders.len() == item.folders.len() {
+        return None;
+    }
+    let paths = folders.iter().map(|folder| folder.path.clone()).collect();
+    let (size, job) = (scan::total(&folders), scan::delete_folders(item.key, paths, lang));
+    Some(Item { size: Some(size), job: Some(job), folders, ..item.clone() })
 }
 
 /// Pruning years of Docker builds takes minutes. After ten, something is stuck.
@@ -492,6 +510,39 @@ mod tests {
             ]
         );
         assert!(keep.exists() && !target.exists());
+    }
+
+    #[test]
+    fn a_line_that_is_half_gone_is_sent_again_with_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let target = fake_project(&dir.join("app"));
+        let keep = dir.join("not/a/build");
+        std::fs::create_dir_all(&keep).unwrap();
+        let folder = |path: &Path, size| Folder { path: path.to_path_buf(), size, days: None };
+        let line = |folders: Vec<Folder>| {
+            let work = Work::Delete(folders.iter().map(|folder| folder.path.clone()).collect());
+            let job = Some(Job { shown: "delete 2 target folders".into(), work });
+            Item { size: Some(12), folders, ..item("rust", Lang::En, job) }
+        };
+        let (tx, rx) = channel();
+        clean(vec![line(vec![folder(&target, 7), folder(&keep, 5)])], Lang::En, &tx);
+        drop(tx);
+        let events: Vec<CleanEvent> = rx.into_iter().collect();
+        let [CleanEvent::Started("rust"), CleanEvent::Partly(rest), CleanEvent::Finished("rust", Err(_)), _] =
+            &events[..]
+        else {
+            panic!("{events:?}")
+        };
+        assert_eq!((rest.size, &rest.folders), (Some(5), &vec![folder(&keep, 5)]));
+        let job = Job { shown: "delete the target folder".into(), work: Work::Delete(vec![keep.clone()]) };
+        assert_eq!(rest.job, Some(job));
+
+        // Nothing changed, so there is nothing to tell.
+        let (tx, rx) = channel();
+        clean(vec![line(vec![folder(&keep, 5)])], Lang::En, &tx);
+        drop(tx);
+        assert!(!rx.into_iter().any(|event| matches!(event, CleanEvent::Partly(_))));
     }
 
     #[test]

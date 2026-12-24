@@ -8,6 +8,7 @@ mod actions;
 mod app;
 mod canvas;
 mod chart;
+mod clean_pane;
 mod cleanup;
 mod detail;
 mod dialog;

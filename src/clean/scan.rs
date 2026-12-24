@@ -432,7 +432,7 @@ fn big_files(folder: &Path, limit: u64) -> Vec<Folder> {
     biggest_first(files.filter(|file| file.size > limit).collect())
 }
 
-fn delete_folders(key: &str, paths: Vec<PathBuf>, lang: Lang) -> Job {
+pub(super) fn delete_folders(key: &str, paths: Vec<PathBuf>, lang: Lang) -> Job {
     let kind = match key {
         "rust" => "target",
         "node" => "node_modules",
@@ -445,7 +445,7 @@ fn delete_folders(key: &str, paths: Vec<PathBuf>, lang: Lang) -> Job {
     Job { shown, work: Work::Delete(paths) }
 }
 
-fn total(folders: &[Folder]) -> u64 {
+pub(super) fn total(folders: &[Folder]) -> u64 {
     folders.iter().map(|folder| folder.size).sum()
 }
 

@@ -89,10 +89,11 @@ fn part(app: &mut App, width: u16, height: u16, area: fn(&Layout) -> Rect) -> Ve
 
 /// Everything between header and footer, or the list when a pane stands beside it.
 pub fn page(app: &mut App, width: u16, height: u16) -> Vec<String> {
-    part(app, width, height, if app.page == Page::Health { Layout::list } else { |layout| layout.page })
+    let has_pane = app.page != Page::History;
+    part(app, width, height, if has_pane { Layout::list } else { |layout| layout.page })
 }
 
-/// The details of the selected check, in the pane or as a page.
+/// The details of the selected line, in the pane or as a page.
 pub fn pane(app: &mut App, width: u16, height: u16) -> Vec<String> {
     part(app, width, height, Layout::pane)
 }

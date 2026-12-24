@@ -27,7 +27,10 @@ fn groups(lang: Lang) -> [Vec<Line>; 3] {
         ],
         vec![
             ("1-9", lang.t("do what has this number", "jalankan yang bernomor itu")),
-            (lang.t("Space", "Spasi"), lang.t("tick a line on Clean up", "centang baris di Bersihkan")),
+            (
+                lang.t("Space", "Spasi"),
+                lang.t("on Clean up: tick, then Enter cleans", "di Bersihkan: centang, lalu Enter"),
+            ),
             ("u", lang.t("undo what was just changed", "batalkan perubahan terakhir")),
             ("r", lang.t("read everything again", "baca ulang semuanya")),
         ],

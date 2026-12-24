@@ -52,7 +52,8 @@ impl Hint {
 }
 
 /// Put these into one line of `room` cells, together with the two that are always there. Narrow
-/// windows get smaller gaps first, then fewer hints: what is easiest to guess goes first.
+/// windows get smaller gaps first, then fewer hints: what is easiest to guess goes first, and the way
+/// back last.
 fn fitting(mut hints: Vec<Hint>, room: usize, lang: Lang) -> (Vec<Hint>, u16) {
     let fixed = [
         Hint::new("?", KeyCode::Char('?'), lang.t("all keys", "semua tombol")),
@@ -67,7 +68,10 @@ fn fitting(mut hints: Vec<Hint>, room: usize, lang: Lang) -> (Vec<Hint>, u16) {
             return (hints, gap.unwrap_or(2) as u16);
         }
         let easy = |key: &str| hints.iter().position(|hint| hint.key == key);
-        hints.remove(easy("Tab").or(easy(ARROWS)).unwrap_or(hints.len() - 1));
+        // A box in front of a line already asks for Space.
+        let guessed = easy("Tab").or(easy(ARROWS)).or(easy(lang.t("Space", "Spasi")));
+        let last = hints.iter().rposition(|hint| hint.code != Some(KeyCode::Esc));
+        hints.remove(guessed.or(last).unwrap_or(0));
     }
 }
 
@@ -115,6 +119,20 @@ mod tests {
         assert_eq!(shown(53, Id), ["Enter", "Esc", "?", "q"]);
         for lang in [En, Id] {
             assert_eq!(shown(10, lang), ["?", "q"], "always there");
+        }
+    }
+
+    #[test]
+    fn the_way_back_stays_longer_than_what_can_be_done() {
+        for lang in [En, Id] {
+            let space = Hint::new(lang.t("Space", "Spasi"), KeyCode::Char(' '), "tick");
+            let enter = Hint::new("Enter", KeyCode::Enter, "clean 12 things");
+            let left = |room| -> Vec<String> {
+                let hints = vec![space.clone(), enter.clone(), Hint::back(lang)];
+                fitting(hints, room, lang).0.into_iter().map(|hint| hint.key).collect()
+            };
+            assert_eq!(left(60), ["Enter", "Esc", "?", "q"]);
+            assert_eq!(left(40), ["Esc", "?", "q"]);
         }
     }
 

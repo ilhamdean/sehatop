@@ -50,8 +50,8 @@ enum Body {
     Nothing,
     /// Shown in full, however long it is.
     Command(String),
-    /// What will be cleaned, and how.
-    List(Vec<(String, String)>),
+    /// What will be cleaned and how, then every folder that goes.
+    List(Vec<(String, String)>, Vec<String>),
 }
 
 impl Dialog {
@@ -71,8 +71,8 @@ impl Dialog {
         Dialog { body: Body::Command(command), ..self }
     }
 
-    pub fn list(self, rows: Vec<(String, String)>) -> Dialog {
-        Dialog { body: Body::List(rows), ..self }
+    pub fn list(self, rows: Vec<(String, String)>, folders: Vec<String>) -> Dialog {
+        Dialog { body: Body::List(rows, folders), ..self }
     }
 
     pub fn on_key(&mut self, code: KeyCode, window: u16, height: u16) -> Answer {
@@ -132,12 +132,17 @@ impl Layout {
             Body::Command(command) => {
                 lines.extend(wrap(command, room).into_iter().map(|first| Line { first, ..Line::default() }));
             }
-            Body::List(rows) => {
+            Body::List(rows, folders) => {
                 for (name, how) in rows {
                     let how = wrap(how, usize::from(width.saturating_sub(DETAIL + PAD)));
                     let names = std::iter::once(name.clone()).chain(std::iter::repeat(String::new()));
                     lines.extend(names.zip(how).map(|(first, second)| Line { first, second, muted: false }));
                 }
+                if !folders.is_empty() {
+                    lines.push(Line::default());
+                }
+                let folders = folders.iter().flat_map(|folder| wrap(folder, room));
+                lines.extend(folders.map(|first| Line { first, muted: true, ..Line::default() }));
             }
         }
         // Frame, blank and title above; two blanks, buttons, blank and frame below.
@@ -169,6 +174,13 @@ pub fn draw(dialog: &Dialog, c: &mut Canvas) {
         let stop = if line.second.is_empty() { end } else { left + DETAIL - 1 };
         c.put_fit(x, y, &line.first, stop, if line.muted { muted } else { plain });
         c.put(left + DETAIL, y, &line.second, muted);
+    }
+    let below = layout.lines.len() - first - layout.visible;
+    if below > 0 {
+        let lines = if below == 1 { "line" } else { "lines" };
+        let more =
+            c.lang.t(format!("{below} more {lines} below"), format!("masih ada {below} baris di bawah"));
+        c.put(x, top + 3 + layout.visible as u16, &more, c.theme.blue());
     }
 
     let y = top + h - 3;

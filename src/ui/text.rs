@@ -33,6 +33,48 @@ fn split_at_width(text: &str, max: usize) -> (&str, &str) {
     (text, "")
 }
 
+/// A path in at most `max` cells. The middle gives way: the last two folders say which project it is
+/// and what is in it, and the beginning says where to look.
+pub fn fit_path(path: &str, max: usize) -> String {
+    if width(path) <= max {
+        return path.to_string();
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    let (start, end) = parts.split_at(parts.len().saturating_sub(2));
+    let end = end.join("/");
+    let mut head = String::new();
+    for part in start {
+        if width(&head) + width(part) + width("/…/") + width(&end) > max {
+            break;
+        }
+        head += part;
+        head.push('/');
+    }
+    let short = format!("{head}…/{end}");
+    if width(&short) <= max {
+        return short;
+    }
+    // Two long names. Of the first one its beginning says the most, of the last one its end.
+    let tail = match end.rfind('/') {
+        Some(slash) if width(&end[slash..]) <= max / 2 => &end[slash..],
+        _ => end_of_width(&end, max / 2),
+    };
+    let (front, _) = split_at_width(&end, max.saturating_sub(1 + width(tail)));
+    format!("{front}…{tail}")
+}
+
+/// The last `max` cells of a text.
+fn end_of_width(text: &str, max: usize) -> &str {
+    let mut from = text.len();
+    for (i, _) in text.char_indices().rev() {
+        if width(&text[i..]) > max {
+            break;
+        }
+        from = i;
+    }
+    &text[from..]
+}
+
 /// Break text into lines of at most `max` cells. Nothing is lost: a word that is longer than a
 /// line (a path in a command) continues on the next one, and repeated spaces are kept. There is
 /// always at least one line.
@@ -99,6 +141,24 @@ mod tests {
         // Wide characters take two cells each.
         assert_eq!(fit("日本語", 5), "日本…");
         assert_eq!(fit("日本語", 4), "日…");
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_project_and_its_last_folder() {
+        let path = "~/code/clients/north/web-shop/node_modules";
+        assert_eq!(fit_path(path, 42), path);
+        assert_eq!(fit_path(path, 41), "~/code/clients/…/web-shop/node_modules");
+        assert_eq!(fit_path(path, 37), "~/code/…/web-shop/node_modules");
+        assert_eq!(fit_path(path, 23), "…/web-shop/node_modules");
+        // Then the name of the project gives way, and never the kind of folder.
+        assert_eq!(fit_path("~/a-project-with-a-long-name/target", 20), "a-project-wi…/target");
+        // One long name, such as a file in Downloads.
+        assert_eq!(fit_path("~/Downloads/a-system-image-for-laptops.iso", 24), "Downloads/a…-laptops.iso");
+        for max in 0..45 {
+            for path in [path, "/srv/日本語日本語/target", "name-without-any-folder"] {
+                assert!(width(&fit_path(path, max)) <= max.max(1), "{max} {path}");
+            }
+        }
     }
 
     #[test]
