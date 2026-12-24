@@ -6,16 +6,23 @@
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fs::{Mode, OFlags};
 
 use super::cargo::{MARKERS, is_build_folder, is_skipped};
-use super::node::{idle_days, is_committed, is_marker, is_modules_folder, is_web_build, project_of};
+use super::node::{
+    REPOSITORIES, has_source, idle_days, installed_at, is_changed, is_committed, is_marker,
+    is_modules_folder, is_web_build, project_of,
+};
 use super::scan::Places;
-use super::usage::{Running, lock_builds, mount_path};
+use super::usage::{Running, lock_builds, mounted_inside};
 use crate::lang::Lang;
 use crate::util;
+
+/// More folders inside each other than any real project has. Deleting goes into each of them from
+/// the one above, and thousands of them would use up the memory for that.
+const DEEPEST: usize = 200;
 
 /// Why a folder stays.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -30,6 +37,12 @@ pub(super) enum Refusal {
     Changed,
     /// Another disk or folder is mounted in it, and deleting would empty that too.
     Mounted,
+    /// A repository is in it, which may hold work that is nowhere else.
+    Repository,
+    /// Somebody changed a package in it, and an install brings back the original.
+    Edited,
+    /// More than `DEEPEST` folders inside each other.
+    TooDeep,
     /// Somebody worked on its project in the last 30 days, or that can't be found out.
     Recent,
     InUse,
@@ -71,7 +84,7 @@ pub(super) fn refusal(key: &str, path: &Path, places: &Places) -> Option<Refusal
 }
 
 /// Items that are only cleaned in projects nobody works on.
-fn needs_idle(key: &str) -> bool {
+pub(super) fn needs_idle(key: &str) -> bool {
     matches!(key, "node" | "web")
 }
 
@@ -96,17 +109,52 @@ pub(super) fn wrong_folder(key: &str, path: &Path, places: &Places) -> Option<Re
             path.is_dir() && home.join(".cache").canonicalize().is_ok_and(|c| c.join("thumbnails") == path)
         }
         "node" => is_searched(path, places) && is_modules_folder(path) && !is_committed(path),
-        "web" => is_searched(path, places) && is_web_build(path) && !is_committed(path),
+        "web" => is_searched(path, places) && is_web_build(path) && has_source(path) && !is_committed(path),
         _ => false,
     };
     if !expected {
         return Some(Refusal::Changed);
     }
     match std::fs::read("/proc/self/mountinfo") {
-        Ok(mounts) if !mounted_inside(&String::from_utf8_lossy(&mounts), path) => None,
+        Ok(mounts) if !mounted_inside(&mounts, path) => None,
         Ok(_) => Some(Refusal::Mounted),
         Err(_) => Some(Refusal::Unknown),
     }
+}
+
+/// The same for what is deeper in the folder. Reads all of it, so it is asked last.
+pub(super) fn wrong_inside(key: &str, path: &Path, cancel: &AtomicBool) -> Option<Refusal> {
+    let installed = if key == "node" { installed_at(path) } else { None };
+    let mut open = vec![(path.to_path_buf(), 1, installed)];
+    while let Some((folder, depth, installed)) = open.pop() {
+        if depth > DEEPEST {
+            return Some(Refusal::TooDeep);
+        }
+        let entries = match std::fs::read_dir(&folder) {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidFilename => return Some(Refusal::TooDeep),
+            // What can't be read can't be deleted either.
+            entries => entries.into_iter().flatten().flatten(),
+        };
+        for entry in entries {
+            if cancel.load(Ordering::Relaxed) {
+                return Some(Refusal::Unknown);
+            }
+            // People clone a package into `node_modules` to work on it. In `target` it is different:
+            // there the build scripts of some packages download repositories.
+            let name = entry.file_name();
+            if needs_idle(key) && REPOSITORIES.iter().any(|top| name == *top) {
+                return Some(Refusal::Repository);
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                // Tools keep what they made themselves in folders with a dot, and pnpm the packages.
+                let is_package = !name.as_encoded_bytes().starts_with(b".") || name == ".pnpm";
+                open.push((entry.path(), depth + 1, installed.filter(|_| is_package)));
+            } else if installed.is_some_and(|time| is_changed(&entry.path(), time)) {
+                return Some(Refusal::Edited);
+            }
+        }
+    }
+    None
 }
 
 /// Paths that are wrong by their text alone.
@@ -128,11 +176,6 @@ fn is_searched(path: &Path, places: &Places) -> bool {
         |from: &Path| project.strip_prefix(from).is_ok_and(|way| way.iter().all(|name| !is_skipped(name)));
     let mut roots = places.roots.iter().filter_map(|root| root.canonicalize().ok());
     roots.any(|root| reached(&root)) && (!path.starts_with(&places.home) || reached(&places.home))
-}
-
-/// Is something mounted on this folder or below it? `mounts` is the text of /proc/self/mountinfo.
-fn mounted_inside(mounts: &str, path: &Path) -> bool {
-    mounts.lines().filter_map(|line| line.split(' ').nth(4)).any(|p| mount_path(p).starts_with(path))
 }
 
 /// A folder that is kept open. Its `path` leads to this very folder, also when a name above it is
@@ -168,7 +211,10 @@ pub(super) fn remove(key: &str, path: &Path, places: &Places) -> Result<(), Trou
     if refusal(key, path, places).is_some() || !folder.is_at(path) {
         return Err(Refusal::Changed.into());
     }
-    let running = Running::now().ok_or(Refusal::Unknown)?;
+    if let Some(refusal) = wrong_inside(key, &folder.path(), &AtomicBool::new(false)) {
+        return Err(refusal.into());
+    }
+    let running = Running::now(&places.home).ok_or(Refusal::Unknown)?;
     // A development server works in the project, not in `node_modules`.
     if running.uses(path) || (needs_idle(key) && running.uses(project_of(path))) {
         return Err(Refusal::InUse.into());
@@ -227,9 +273,9 @@ impl Trouble {
     fn sentence(&self, path: &Path, lang: Lang) -> String {
         let reason = match self {
             Trouble::Refused(refusal) => refusal.reason(lang).to_string(),
-            Trouble::Failed(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                lang.t("Some files belong to another user", "Sebagian file milik pengguna lain").to_string()
-            }
+            Trouble::Failed(e) if e.kind() == std::io::ErrorKind::PermissionDenied => lang
+                .t("No permission to delete some files", "Tidak ada izin menghapus sebagian file")
+                .to_string(),
             Trouble::Failed(e) => {
                 lang.t(format!("Not everything was deleted ({e})"), format!("Belum terhapus semua ({e})"))
             }
@@ -251,6 +297,17 @@ impl Refusal {
             Refusal::Mounted => {
                 lang.t("Another disk is mounted in it, left alone", "Ada disk lain di dalamnya, dibiarkan")
             }
+            Refusal::Repository => {
+                lang.t("There is a repository in it, left alone", "Ada repositori di dalamnya, dibiarkan")
+            }
+            Refusal::Edited => lang.t(
+                "Somebody changed a package in it, left alone",
+                "Ada paket yang diubah sendiri di dalamnya, dibiarkan",
+            ),
+            Refusal::TooDeep => lang.t(
+                "Too many folders inside each other, left alone",
+                "Terlalu banyak folder bertingkat, dibiarkan",
+            ),
             Refusal::Recent => {
                 lang.t("Its project was used recently, left alone", "Proyeknya baru saja dipakai, dibiarkan")
             }
@@ -265,7 +322,7 @@ impl Refusal {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::fs::{self, File};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::Command;
 
@@ -368,7 +425,7 @@ mod tests {
 
     #[test]
     fn mounts_are_found_in_the_folder_only() {
-        let mounts = "29 37 0:26 / /sys rw,nosuid shared:7 - sysfs sysfs rw\n\
+        let mounts = b"29 37 0:26 / /sys rw,nosuid shared:7 - sysfs sysfs rw\n\
                       37 1 259:3 / / rw,noatime shared:1 - ext4 /dev/nvme0n1p3 rw\n\
                       90 37 259:3 /data /srv/my\\040app/target/data rw shared:1 - ext4 /dev/sda1 rw\n\
                       broken line";
@@ -376,7 +433,7 @@ mod tests {
         assert!(mounted_inside(mounts, Path::new("/srv/my app/target/data")));
         assert!(!mounted_inside(mounts, Path::new("/srv/my app/target/data/deeper")));
         assert!(!mounted_inside(mounts, Path::new("/srv/other/target")));
-        assert!(!mounted_inside("", Path::new("/srv/other/target")));
+        assert!(!mounted_inside(b"", Path::new("/srv/other/target")));
     }
 
     #[test]
@@ -497,6 +554,93 @@ mod tests {
     }
 
     #[test]
+    fn a_repository_inside_the_packages_keeps_them() {
+        let (_keep, dir, places) = folder();
+        let modules = fake_web_project(&dir.join("app"));
+        let tops = [
+            "my-library/.git/HEAD",
+            "@team/library/.git",
+            ".pnpm/library@1.0.0/node_modules/library/.git/HEAD",
+            "my-library/.hg/hgrc",
+        ];
+        for top in tops {
+            write(&modules.join(top), "text");
+            age(&modules, 40);
+            let result = remove("node", &modules, &places);
+            assert!(matches!(result, Err(Trouble::Refused(Refusal::Repository))), "{top}: {result:?}");
+            assert!(modules.join(top).exists() && modules.join("left-pad/index.js").exists(), "{top}");
+            fs::remove_dir_all(modules.join(Path::new(top).iter().next().unwrap())).unwrap();
+        }
+        // The kind of file that every package has.
+        write(&modules.join("left-pad/.gitignore"), "text");
+        age(&modules, 40);
+        remove("node", &modules, &places).unwrap();
+        // Build scripts of Rust download repositories into this folder.
+        let target = fake_project(&dir.join("rust"));
+        write(&target.join("debug/build/zlib/out/zlib/.git/HEAD"), "text");
+        remove("rust", &target, &places).unwrap();
+        assert!(!modules.exists() && !target.exists());
+    }
+
+    #[test]
+    fn a_package_that_was_changed_by_hand_stays() {
+        let (_keep, dir, places) = folder();
+        let modules = fake_web_project(&dir.join("app"));
+        age(&modules, 60);
+        for file in ["left-pad/index.js", ".pnpm/left-pad@1.3.0/node_modules/left-pad/lib/a.mjs", "own/a.ts"]
+        {
+            write(&modules.join(file), "text");
+            age(&modules.join(file), 45);
+            let result = remove("node", &modules, &places);
+            assert!(matches!(result, Err(Trouble::Refused(Refusal::Edited))), "{file}: {result:?}");
+            fs::remove_file(modules.join(file)).unwrap();
+        }
+        // What tools leave there while they run.
+        for file in
+            [".vite/deps/vue.js", ".cache/babel/a.js", "left-pad/build/app.o", ".prisma/client/index.js"]
+        {
+            write(&modules.join(file), "text");
+            age(&modules.join(file), 45);
+        }
+        remove("node", &modules, &places).unwrap();
+        assert!(!modules.exists());
+    }
+
+    #[test]
+    fn a_web_build_without_its_source_stays() {
+        let (_keep, dir, places) = folder();
+        fake_web_project(&dir.join("app"));
+        let build = dir.join("app/.next");
+        assert_eq!(refusal("web", &build, &places), None);
+        fs::remove_dir_all(dir.join("app/src")).unwrap();
+        assert_eq!(refusal("web", &build, &places), Some(Refusal::Changed));
+    }
+
+    #[test]
+    fn folders_that_are_too_deep_are_not_touched() {
+        let (_keep, dir, places) = folder();
+        let target = fake_project(&dir.join("app"));
+        let nested = |levels: usize| target.join(vec!["d"; levels].join("/"));
+        fs::create_dir_all(nested(DEEPEST)).unwrap();
+        let result = remove("rust", &target, &places);
+        assert!(matches!(result, Err(Trouble::Refused(Refusal::TooDeep))), "{result:?}");
+        assert!(target.join("debug/deps/app").exists());
+        fs::remove_dir(nested(DEEPEST)).unwrap();
+        remove("rust", &target, &places).unwrap();
+        assert!(!target.exists());
+        // Long names make a path that can't be read to its end.
+        fake_project(&dir.join("app"));
+        let mut folder = File::open(&target).unwrap();
+        for _ in 0..20 {
+            let name = "n".repeat(250);
+            rustix::fs::mkdirat(&folder, &name, Mode::RWXU).unwrap();
+            folder = rustix::fs::openat(&folder, &name, OFlags::RDONLY, Mode::empty()).unwrap().into();
+        }
+        let result = remove("rust", &target, &places);
+        assert!(matches!(result, Err(Trouble::Refused(Refusal::TooDeep))), "{result:?}");
+    }
+
+    #[test]
     fn packages_that_became_a_symlink_after_the_scan_stay() {
         let (_keep, dir, places) = folder();
         let modules = fake_web_project(&dir.join("app"));
@@ -533,6 +677,8 @@ mod tests {
         let package = dir.join("app/packages/ui");
         write(&package.join("package.json"), "{}");
         write(&package.join("node_modules/left-pad/index.js"), "");
+        write(&dir.join("app/package-lock.json"), r#"{"packages": {"packages/ui": {}}}"#);
+        age(&dir.join("app/package-lock.json"), 40);
         // pnpm links the packages of a workspace to each other.
         symlink(&package, modules.join("ui")).unwrap();
         age(&package, 40);
@@ -546,6 +692,18 @@ mod tests {
             assert!(dir.join("app").join(kept).exists(), "{kept}");
         }
         assert!(package.join("package.json").exists());
+    }
+
+    #[test]
+    fn the_message_about_permissions_is_true_for_own_files_too() {
+        let trouble = Trouble::Failed(std::io::ErrorKind::PermissionDenied.into());
+        for (lang, start) in [(Lang::En, "No permission to delete"), (Lang::Id, "Tidak ada izin menghapus")] {
+            let sentence = trouble.sentence(Path::new("/srv/app/node_modules"), lang);
+            assert!(
+                sentence.starts_with(start) && sentence.ends_with(": /srv/app/node_modules"),
+                "{sentence}"
+            );
+        }
     }
 
     #[test]

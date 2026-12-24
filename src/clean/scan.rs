@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use super::cargo::{Found, dev_roots, find};
 use super::node::{idle_projects, is_modules_folder, is_web_build, project_of};
-use super::remove::{known_home, refusal, wrong_folder};
+use super::remove::{known_home, needs_idle, refusal, wrong_folder, wrong_inside};
 use super::size::{Count, folder_size, used};
 use super::usage::{Running, in_use};
 use super::{Folder, Item, Job, ScanEvent, Work, item, tools};
@@ -133,8 +133,11 @@ impl Scan {
             match task {
                 Task::FindBuilds => self.find_builds(places),
                 Task::Measure { key, folder, count } => {
-                    if let Some(size) = folder_size(&folder.path, count, &self.cancel) {
-                        self.measured(key, Folder { size, ..folder });
+                    // What has to stay frees nothing, and such folders are not offered.
+                    let stays = needs_idle(key) && wrong_inside(key, &folder.path, &self.cancel).is_some();
+                    let size = if stays { Some(0) } else { folder_size(&folder.path, count, &self.cancel) };
+                    if let Some(size) = size {
+                        self.measured(key, Folder { size, ..folder }, places);
                     }
                 }
             }
@@ -193,7 +196,7 @@ impl Scan {
     }
 
     /// One folder of a line is known. After the last one the line gets its size.
-    fn measured(&self, key: &'static str, folder: Folder) {
+    fn measured(&self, key: &'static str, folder: Folder, places: &Places) {
         let line = {
             let mut board = self.board();
             let Some(at) = board.lines.iter().position(|l| l.item.key == key) else { return };
@@ -205,7 +208,7 @@ impl Scan {
         };
         self.send(match key {
             "rust" => {
-                let running = Running::now();
+                let running = Running::now(&places.home);
                 rust_item(line.measured, |path| in_use(path, running.as_ref()), self.lang)
             }
             "node" | "web" => web_item(line.item, line.measured, self.lang),
@@ -225,7 +228,7 @@ impl Scan {
 
     /// The lines for `node_modules` and web builds. Only folders that may go are measured.
     fn find_web(&self, found: &Found, places: &Places) {
-        let idle = idle_projects(found, Running::now().as_ref(), &self.cancel);
+        let idle = idle_projects(found, Running::now(&places.home).as_ref(), &self.cancel);
         // Web builds first: they are ticked, and quick to measure.
         let web: (_, _, fn(&Path) -> bool) = ("web", &found.web, is_web_build);
         for (key, paths, is_kind) in [web, ("node", &found.modules, is_modules_folder)] {
@@ -672,7 +675,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let places = places(dir.path());
         let dev = places.home.join("Dev");
-        for name in ["old", "older", "used", "no-lock"] {
+        for name in ["old", "older", "used", "no-lock", "cloned"] {
             let modules = fake_web_project(&dev.join(name));
             big_file(
                 &modules.join("left-pad/big.node"),
@@ -681,7 +684,9 @@ mod tests {
         }
         big_file(&dev.join("old/.next/cache/pack"), 22_000_000);
         fs::remove_file(dev.join("no-lock/package-lock.json")).unwrap();
-        for (name, days) in [("old", 40), ("older", 400), ("used", 40), ("no-lock", 40)] {
+        // Somebody works on a package right in there.
+        write(dev.join("cloned/node_modules/library/.git/HEAD"), 1);
+        for (name, days) in [("old", 40), ("older", 400), ("used", 40), ("no-lock", 40), ("cloned", 40)] {
             age(&dev.join(name), days);
         }
         write(dev.join("used/src/new.js"), 1);
