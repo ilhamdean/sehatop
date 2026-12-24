@@ -6,11 +6,14 @@
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use rustix::fs::{Mode, OFlags};
 
-use super::cargo::{MARKERS, is_build_folder};
-use super::usage::{Running, lock_builds};
+use super::cargo::{MARKERS, is_build_folder, is_skipped};
+use super::node::{idle_days, is_committed, is_marker, is_modules_folder, is_web_build, project_of};
+use super::scan::Places;
+use super::usage::{Running, lock_builds, mount_path};
 use crate::lang::Lang;
 use crate::util;
 
@@ -27,6 +30,8 @@ pub(super) enum Refusal {
     Changed,
     /// Another disk or folder is mounted in it, and deleting would empty that too.
     Mounted,
+    /// Somebody worked on its project in the last 30 days, or that can't be found out.
+    Recent,
     InUse,
     /// The running programs could not be checked.
     Unknown,
@@ -57,8 +62,22 @@ pub(super) fn known_home() -> Option<PathBuf> {
 }
 
 /// Why the item `key` must not delete `path`, or `None`. Only looks, never changes anything, and
-/// doesn't check for running programs. `home` comes from `known_home`.
-pub(super) fn refusal(key: &str, path: &Path, home: &Path) -> Option<Refusal> {
+/// doesn't check for running programs.
+pub(super) fn refusal(key: &str, path: &Path, places: &Places) -> Option<Refusal> {
+    wrong_folder(key, path, places).or_else(|| {
+        let recent = needs_idle(key) && idle_days(project_of(path), &AtomicBool::new(false)).is_none();
+        recent.then_some(Refusal::Recent)
+    })
+}
+
+/// Items that are only cleaned in projects nobody works on.
+fn needs_idle(key: &str) -> bool {
+    matches!(key, "node" | "web")
+}
+
+/// The same without asking when somebody last worked on the project, which takes a while.
+pub(super) fn wrong_folder(key: &str, path: &Path, places: &Places) -> Option<Refusal> {
+    let home = &places.home;
     if is_unsafe(path, home) {
         return Some(Refusal::Unsafe);
     }
@@ -76,6 +95,8 @@ pub(super) fn refusal(key: &str, path: &Path, home: &Path) -> Option<Refusal> {
         "thumbnails" => {
             path.is_dir() && home.join(".cache").canonicalize().is_ok_and(|c| c.join("thumbnails") == path)
         }
+        "node" => is_searched(path, places) && is_modules_folder(path) && !is_committed(path),
+        "web" => is_searched(path, places) && is_web_build(path) && !is_committed(path),
         _ => false,
     };
     if !expected {
@@ -99,13 +120,19 @@ fn is_unsafe(path: &Path, home: &Path) -> bool {
         || home.starts_with(path)
 }
 
+/// Does the search for projects come to this folder? Editors and tools keep packages of their own in
+/// hidden folders such as ~/.vscode and ~/.nvm, and nothing there may go.
+fn is_searched(path: &Path, places: &Places) -> bool {
+    let Some(project) = path.parent() else { return false };
+    let reached =
+        |from: &Path| project.strip_prefix(from).is_ok_and(|way| way.iter().all(|name| !is_skipped(name)));
+    let mut roots = places.roots.iter().filter_map(|root| root.canonicalize().ok());
+    roots.any(|root| reached(&root)) && (!path.starts_with(&places.home) || reached(&places.home))
+}
+
 /// Is something mounted on this folder or below it? `mounts` is the text of /proc/self/mountinfo.
 fn mounted_inside(mounts: &str, path: &Path) -> bool {
-    mounts.lines().filter_map(|line| line.split(' ').nth(4)).any(|point| {
-        // The kernel writes blanks and backslashes as octal numbers.
-        let point = point.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n");
-        Path::new(&point.replace("\\134", "\\")).starts_with(path)
-    })
+    mounts.lines().filter_map(|line| line.split(' ').nth(4)).any(|p| mount_path(p).starts_with(path))
 }
 
 /// A folder that is kept open. Its `path` leads to this very folder, also when a name above it is
@@ -129,8 +156,8 @@ impl OpenFolder {
 }
 
 /// Delete one folder after checking everything again.
-pub(super) fn remove(key: &str, path: &Path, home: &Path) -> Result<(), Trouble> {
-    match refusal(key, path, home) {
+pub(super) fn remove(key: &str, path: &Path, places: &Places) -> Result<(), Trouble> {
+    match refusal(key, path, places) {
         Some(Refusal::Gone) => return Ok(()),
         Some(refusal) => return Err(refusal.into()),
         None => {}
@@ -138,10 +165,12 @@ pub(super) fn remove(key: &str, path: &Path, home: &Path) -> Result<(), Trouble>
     let folder = OpenFolder::open(path)?;
     // Checked again now that it is open: the open folder was at this path before and after, so it
     // is the one that was checked, and from here on only the open folder is used.
-    if refusal(key, path, home).is_some() || !folder.is_at(path) {
+    if refusal(key, path, places).is_some() || !folder.is_at(path) {
         return Err(Refusal::Changed.into());
     }
-    if Running::now().ok_or(Refusal::Unknown)?.uses(path) {
+    let running = Running::now().ok_or(Refusal::Unknown)?;
+    // A development server works in the project, not in `node_modules`.
+    if running.uses(path) || (needs_idle(key) && running.uses(project_of(path))) {
         return Err(Refusal::InUse.into());
     }
     let _locks = lock_builds(&folder.path()).ok_or(Refusal::InUse)?;
@@ -150,12 +179,14 @@ pub(super) fn remove(key: &str, path: &Path, home: &Path) -> Result<(), Trouble>
     Ok(std::fs::remove_dir(path)?)
 }
 
-/// Delete what is in the folder, and go on when something can't be deleted. Cargo's marker files go
-/// last: after a failure or an interruption, the next scan still recognises what is left.
+/// Delete what is in the folder, and go on when something can't be deleted. The files that show what
+/// kind of folder it is go last: after a failure or an interruption, the next scan still recognises
+/// what is left.
 fn empty(folder: &Path) -> std::io::Result<()> {
     let entries = std::fs::read_dir(folder)?.collect::<std::io::Result<Vec<_>>>()?;
-    let (markers, rest): (Vec<_>, Vec<_>) =
-        entries.into_iter().partition(|e| MARKERS.iter().any(|name| e.file_name() == *name));
+    let (markers, rest): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(|e| MARKERS.iter().any(|m| e.file_name() == *m) || is_marker(&e.file_name()));
     let mut result = Ok(());
     for entry in &rest {
         result = result.and(delete(entry));
@@ -176,7 +207,7 @@ fn delete(entry: &std::fs::DirEntry) -> std::io::Result<()> {
 /// Delete these folders one after another. A problem with one doesn't stop the others; the first
 /// one is returned as a sentence.
 pub(super) fn remove_all(key: &str, paths: &[PathBuf], lang: Lang) -> Result<(), String> {
-    let Some(home) = known_home() else {
+    let Some(places) = Places::here() else {
         return Err(lang
             .t(
                 "Your home folder could not be found, so nothing was deleted",
@@ -186,7 +217,7 @@ pub(super) fn remove_all(key: &str, paths: &[PathBuf], lang: Lang) -> Result<(),
     };
     let mut result = Ok(());
     for path in paths {
-        result = result.and(remove(key, path, &home).map_err(|trouble| trouble.sentence(path, lang)));
+        result = result.and(remove(key, path, &places).map_err(|trouble| trouble.sentence(path, lang)));
     }
     result
 }
@@ -220,6 +251,9 @@ impl Refusal {
             Refusal::Mounted => {
                 lang.t("Another disk is mounted in it, left alone", "Ada disk lain di dalamnya, dibiarkan")
             }
+            Refusal::Recent => {
+                lang.t("Its project was used recently, left alone", "Proyeknya baru saja dipakai, dibiarkan")
+            }
             Refusal::InUse => lang.t("In use now, left alone", "Sedang dipakai, dibiarkan"),
             Refusal::Unknown => lang.t(
                 "Running programs could not be checked, left alone",
@@ -232,19 +266,26 @@ impl Refusal {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::Command;
 
     use super::super::cargo::fake_project;
+    use super::super::node::{age, fake_web_project, write};
     use super::*;
 
-    /// A temporary folder with a home inside, both without symlinks in their paths.
-    fn folder() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    fn places(home: &Path, root: &Path) -> Places {
+        Places { home: home.into(), roots: vec![root.into()], flatpak: "/missing".into() }
+    }
+
+    /// A temporary folder with a home inside, both without symlinks in their paths. Projects are
+    /// searched in all of it.
+    fn folder() -> (tempfile::TempDir, PathBuf, Places) {
         let keep = tempfile::tempdir().unwrap();
         let dir = keep.path().canonicalize().unwrap();
         let home = dir.join("home/someone");
         fs::create_dir_all(&home).unwrap();
-        (keep, dir, home)
+        let places = places(&home, &dir);
+        (keep, dir, places)
     }
 
     #[test]
@@ -266,9 +307,10 @@ mod tests {
             "/home/someone/app/target/..",
             "/home/someone/../../etc/x/y",
         ];
+        let everywhere = places(home, Path::new("/"));
         for path in paths {
-            for key in ["rust", "thumbnails", "other"] {
-                assert_eq!(refusal(key, Path::new(path), home), Some(Refusal::Unsafe), "{path}");
+            for key in ["rust", "node", "web", "thumbnails", "other"] {
+                assert_eq!(refusal(key, Path::new(path), &everywhere), Some(Refusal::Unsafe), "{path}");
             }
         }
         // A home that is deep in the tree protects all its parents, however long they are.
@@ -280,45 +322,47 @@ mod tests {
 
     #[test]
     fn only_real_build_folders_are_accepted_for_rust() {
-        let (_keep, dir, home) = folder();
+        let (_keep, dir, places) = folder();
         let target = fake_project(&dir.join("app"));
-        assert_eq!(refusal("rust", &target, &home), None);
-        assert_eq!(refusal("rust", &dir.join("app"), &home), Some(Refusal::Changed));
-        assert_eq!(refusal("rust", &target.join("debug"), &home), Some(Refusal::Changed));
-        assert_eq!(refusal("thumbnails", &target, &home), Some(Refusal::Changed));
-        assert_eq!(refusal("unknown", &target, &home), Some(Refusal::Changed));
-        assert_eq!(refusal("rust", &dir.join("other/target"), &home), Some(Refusal::Gone));
+        assert_eq!(refusal("rust", &target, &places), None);
+        assert_eq!(refusal("rust", &dir.join("app"), &places), Some(Refusal::Changed));
+        assert_eq!(refusal("rust", &target.join("debug"), &places), Some(Refusal::Changed));
+        for key in ["node", "web", "thumbnails"] {
+            assert_eq!(refusal(key, &target, &places), Some(Refusal::Changed), "{key}");
+        }
+        assert_eq!(refusal("unknown", &target, &places), Some(Refusal::Changed));
+        assert_eq!(refusal("rust", &dir.join("other/target"), &places), Some(Refusal::Gone));
         fs::remove_file(dir.join("app/Cargo.toml")).unwrap();
-        assert_eq!(refusal("rust", &target, &home), Some(Refusal::Changed));
+        assert_eq!(refusal("rust", &target, &places), Some(Refusal::Changed));
     }
 
     #[test]
     fn symlinks_are_refused_wherever_they_are_in_the_path() {
-        let (_keep, dir, home) = folder();
+        let (_keep, dir, places) = folder();
         let shared = fake_project(&dir.join("main"));
         fs::create_dir(dir.join("worktree")).unwrap();
         fs::write(dir.join("worktree/Cargo.toml"), "[package]").unwrap();
         symlink(&shared, dir.join("worktree/target")).unwrap();
         symlink(dir.join("main"), dir.join("link")).unwrap();
         for path in ["worktree/target", "link/target"] {
-            assert_eq!(refusal("rust", &dir.join(path), &home), Some(Refusal::Elsewhere), "{path}");
+            assert_eq!(refusal("rust", &dir.join(path), &places), Some(Refusal::Elsewhere), "{path}");
         }
     }
 
     #[test]
     fn only_the_thumbnail_folder_itself_is_accepted_for_thumbnails() {
-        let (_keep, dir, home) = folder();
-        let thumbnails = home.join(".cache/thumbnails");
+        let (_keep, dir, places) = folder();
+        let thumbnails = places.home.join(".cache/thumbnails");
         fs::create_dir_all(&thumbnails).unwrap();
-        assert_eq!(refusal("thumbnails", &thumbnails, &home), None);
-        assert_eq!(refusal("rust", &thumbnails, &home), Some(Refusal::Changed));
-        assert_eq!(refusal("thumbnails", &home.join(".cache"), &home), Some(Refusal::Changed));
+        assert_eq!(refusal("thumbnails", &thumbnails, &places), None);
+        assert_eq!(refusal("rust", &thumbnails, &places), Some(Refusal::Changed));
+        assert_eq!(refusal("thumbnails", &places.home.join(".cache"), &places), Some(Refusal::Changed));
         let other = dir.join("other/.cache/thumbnails");
         fs::create_dir_all(&other).unwrap();
-        assert_eq!(refusal("thumbnails", &other, &home), Some(Refusal::Changed));
+        assert_eq!(refusal("thumbnails", &other, &places), Some(Refusal::Changed));
         fs::remove_dir(&thumbnails).unwrap();
         symlink(&other, &thumbnails).unwrap();
-        assert_eq!(refusal("thumbnails", &thumbnails, &home), Some(Refusal::Elsewhere));
+        assert_eq!(refusal("thumbnails", &thumbnails, &places), Some(Refusal::Elsewhere));
     }
 
     #[test]
@@ -355,31 +399,31 @@ mod tests {
 
     #[test]
     fn deleting_keeps_the_project_and_what_links_point_to() {
-        let (_keep, dir, home) = folder();
+        let (_keep, dir, places) = folder();
         let target = fake_project(&dir.join("app"));
         fs::create_dir(dir.join("precious")).unwrap();
         fs::write(dir.join("precious/file"), "keep me").unwrap();
         symlink(dir.join("precious"), target.join("folder-link")).unwrap();
         symlink(dir.join("precious/file"), target.join("debug/file-link")).unwrap();
-        remove("rust", &target, &home).unwrap();
+        remove("rust", &target, &places).unwrap();
         assert!(!target.exists());
         assert!(dir.join("app/Cargo.toml").exists());
         assert_eq!(fs::read_to_string(dir.join("precious/file")).unwrap(), "keep me");
         // A second time there is nothing left to do, and that is no error.
-        remove("rust", &target, &home).unwrap();
+        remove("rust", &target, &places).unwrap();
     }
 
     #[test]
     fn a_folder_that_came_into_use_after_the_scan_stays() {
-        let (_keep, dir, home) = folder();
+        let (_keep, dir, places) = folder();
         let target = fake_project(&dir.join("app"));
         let mut editor = Command::new("sleep").arg("60").current_dir(dir.join("app")).spawn().unwrap();
-        let result = remove("rust", &target, &home);
+        let result = remove("rust", &target, &places);
         editor.kill().unwrap();
         editor.wait().unwrap();
         assert!(matches!(result, Err(Trouble::Refused(Refusal::InUse))), "{result:?}");
         assert!(target.join("debug/deps/app").exists());
-        remove("rust", &target, &home).unwrap();
+        remove("rust", &target, &places).unwrap();
         assert!(!target.exists());
     }
 
@@ -394,5 +438,127 @@ mod tests {
         assert!(error.starts_with("Changed since it was measured"), "{error}");
         assert!(first.join("debug/deps/app").exists());
         assert!(!second.exists());
+    }
+
+    #[test]
+    fn only_folders_of_untouched_projects_are_accepted_for_node_and_web() {
+        let (_keep, dir, places) = folder();
+        let modules = fake_web_project(&dir.join("app"));
+        let build = dir.join("app/.next");
+        assert_eq!(refusal("node", &modules, &places), None);
+        assert_eq!(refusal("web", &build, &places), None);
+        for (key, path) in [("web", &modules), ("node", &build), ("rust", &modules), ("rust", &build)] {
+            assert_eq!(refusal(key, path, &places), Some(Refusal::Changed), "{key}");
+        }
+        assert_eq!(refusal("node", &dir.join("app/src"), &places), Some(Refusal::Changed));
+        assert_eq!(refusal("node", &dir.join("gone/node_modules"), &places), Some(Refusal::Gone));
+        write(&dir.join(".git/HEAD"), "");
+        write(&dir.join("app/.git/index"), "node_modules/left-pad/index.js");
+        age(&dir.join("app/.git"), 40);
+        assert_eq!(refusal("node", &modules, &places), Some(Refusal::Changed));
+        assert_eq!(refusal("web", &build, &places), None);
+    }
+
+    #[test]
+    fn packages_outside_the_searched_places_are_never_accepted() {
+        let (_keep, dir, mut places) = folder();
+        let home = places.home.clone();
+        let modules = |project: &str| fake_web_project(&home.join(project));
+        places.roots = vec![home.join("Dev"), home.join("link")];
+        fs::create_dir_all(dir.join("disk")).unwrap();
+        symlink(dir.join("disk"), home.join("link")).unwrap();
+        assert_eq!(refusal("node", &modules("Dev/app"), &places), None);
+        assert_eq!(refusal("node", &fake_web_project(&dir.join("disk/app")), &places), None);
+        let others =
+            ["Apps/tool", ".vscode/extensions/x", ".nvm/lib", "Dev/.cache/x", "Dev/vendor/x", "Dev/dist"];
+        for other in others {
+            assert_eq!(refusal("node", &modules(other), &places), Some(Refusal::Changed), "{other}");
+        }
+        // Not even when somebody asks for a search in there.
+        places.roots = vec![home.join(".nvm"), home.join(".vscode/extensions")];
+        for hidden in [".nvm/lib", ".vscode/extensions/x"] {
+            assert_eq!(refusal("node", &modules(hidden), &places), Some(Refusal::Changed), "{hidden}");
+        }
+    }
+
+    #[test]
+    fn a_project_that_was_touched_after_the_scan_keeps_its_folders() {
+        let (_keep, dir, places) = folder();
+        let modules = fake_web_project(&dir.join("app"));
+        assert_eq!(refusal("node", &modules, &places), None);
+        write(&dir.join("app/src/pages/index.js"), "changed");
+        for (key, path) in [("node", modules.clone()), ("web", dir.join("app/.next"))] {
+            let result = remove(key, &path, &places);
+            assert!(matches!(result, Err(Trouble::Refused(Refusal::Recent))), "{result:?}");
+        }
+        assert!(modules.join("left-pad/index.js").exists());
+        assert!(dir.join("app/.next/BUILD_ID").exists());
+    }
+
+    #[test]
+    fn packages_that_became_a_symlink_after_the_scan_stay() {
+        let (_keep, dir, places) = folder();
+        let modules = fake_web_project(&dir.join("app"));
+        let other = fake_web_project(&dir.join("other"));
+        assert_eq!(refusal("node", &modules, &places), None);
+        fs::remove_dir_all(&modules).unwrap();
+        symlink(&other, &modules).unwrap();
+        let result = remove("node", &modules, &places);
+        assert!(matches!(result, Err(Trouble::Refused(Refusal::Elsewhere))), "{result:?}");
+        // The same when the whole project was replaced.
+        fs::rename(dir.join("app"), dir.join("moved")).unwrap();
+        symlink(dir.join("other"), dir.join("app")).unwrap();
+        let result = remove("node", &modules, &places);
+        assert!(matches!(result, Err(Trouble::Refused(Refusal::Elsewhere))), "{result:?}");
+        assert!(other.join("left-pad/index.js").exists());
+    }
+
+    #[test]
+    fn a_server_that_works_in_the_project_keeps_its_packages() {
+        let (_keep, dir, places) = folder();
+        let modules = fake_web_project(&dir.join("app"));
+        let mut server = Command::new("sleep").arg("60").current_dir(dir.join("app/src")).spawn().unwrap();
+        let result = remove("node", &modules, &places);
+        server.kill().unwrap();
+        server.wait().unwrap();
+        assert!(matches!(result, Err(Trouble::Refused(Refusal::InUse))), "{result:?}");
+        assert!(modules.join("left-pad/index.js").exists());
+    }
+
+    #[test]
+    fn all_folders_of_a_project_can_go_one_after_another() {
+        let (_keep, dir, places) = folder();
+        let modules = fake_web_project(&dir.join("app"));
+        let package = dir.join("app/packages/ui");
+        write(&package.join("package.json"), "{}");
+        write(&package.join("node_modules/left-pad/index.js"), "");
+        // pnpm links the packages of a workspace to each other.
+        symlink(&package, modules.join("ui")).unwrap();
+        age(&package, 40);
+        for (key, path) in
+            [("node", modules), ("web", dir.join("app/.next")), ("node", package.join("node_modules"))]
+        {
+            remove(key, &path, &places).unwrap();
+            assert!(!path.exists());
+        }
+        for kept in ["package.json", "package-lock.json", "src/pages/index.js", ".git/HEAD"] {
+            assert!(dir.join("app").join(kept).exists(), "{kept}");
+        }
+        assert!(package.join("package.json").exists());
+    }
+
+    #[test]
+    fn what_is_left_after_a_failure_is_still_recognised() {
+        let (_keep, dir, _) = folder();
+        let modules = fake_web_project(&dir.join("app"));
+        // Deleting stops at a folder that can't be changed, before it comes to the marker.
+        let locked = modules.join("left-pad");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = empty(&modules);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        // Root can delete it all the same.
+        assert_eq!(result.is_err(), modules.join(".package-lock.json").exists());
+        assert!(is_marker(".package-lock.json".as_ref()) && is_marker("dev".as_ref()));
+        assert!(!is_marker("left-pad".as_ref()) && !is_marker("server".as_ref()));
     }
 }
