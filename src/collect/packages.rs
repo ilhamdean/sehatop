@@ -49,6 +49,22 @@ fn packages(busy: Sender<()>, network_limit: Duration) -> (Option<u32>, Option<u
     }
 }
 
+/// Command that installs a package which has the same name everywhere.
+pub(super) fn install_command(package: &str) -> Option<String> {
+    install_with(package, util::has)
+}
+
+fn install_with(package: &str, has: impl Fn(&str) -> bool) -> Option<String> {
+    let managers = [
+        ("apt-get", "sudo apt install"),
+        ("dnf", "sudo dnf install"),
+        ("pacman", "sudo pacman -S"),
+        ("zypper", "sudo zypper install"),
+    ];
+    let (_, install) = managers.into_iter().find(|(program, _)| has(program))?;
+    Some(format!("{install} {package}"))
+}
+
 /// Lines of `Inst name [old version] (new version ...)`. Without the old version it is a package
 /// that an update brings along, not an update.
 fn count_apt(output: &str) -> u32 {
@@ -114,6 +130,16 @@ mod tests {
 
     fn output(code: i32, stdout: &str) -> Output {
         Output { code, stdout: stdout.to_string() }
+    }
+
+    #[test]
+    fn installing_a_package() {
+        let on = |manager: &'static str| install_with("smartmontools", |program| program == manager);
+        assert_eq!(on("apt-get").as_deref(), Some("sudo apt install smartmontools"));
+        assert_eq!(on("dnf").as_deref(), Some("sudo dnf install smartmontools"));
+        assert_eq!(on("pacman").as_deref(), Some("sudo pacman -S smartmontools"));
+        assert_eq!(on("zypper").as_deref(), Some("sudo zypper install smartmontools"));
+        assert_eq!(on("something-else"), None);
     }
 
     #[test]

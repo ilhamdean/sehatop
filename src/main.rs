@@ -76,7 +76,11 @@ fn execute(command: Option<Cmd>, lang: Lang) -> std::io::Result<()> {
             writeln!(out, "{}", serde_json::to_string_pretty(&all)?)
         }
         Some(Cmd::Snapshot) => {
-            let entry = history::append("snapshot", history::snapshot(&collect::collect_all()))?;
+            let data = collect::collect_all();
+            if let Some(smart) = history::smart_due(&history::load(), &data) {
+                history::append("smart", smart)?;
+            }
+            let entry = history::append("snapshot", history::snapshot(&data))?;
             writeln!(out, "{} {}", lang.t("Saved", "Tersimpan"), entry.ts)
         }
         Some(Cmd::Stress { seconds }) => stress(seconds, lang),

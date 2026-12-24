@@ -57,7 +57,9 @@ fn row(check: &Check, color: bool) -> Vec<String> {
     let mark = paint(code, mark, color);
     let mut lines = vec![format!("{mark} {name}  {sentence}  {value}").trim_end().to_string()];
     let wants_action = matches!(check.level, Level::Attention | Level::Suggestion);
-    if let Some(action) = check.detail.actions.first().filter(|_| wants_action) {
+    // Testing the speed of a worn SSD helps nobody, and it wears it a little more.
+    let helps = |action: &&Action| wants_action && action.kind != ActionKind::DiskTest;
+    if let Some(action) = check.detail.actions.first().filter(helps) {
         // Under the sentence: after the mark, the name and the gaps between them.
         let indent = " ".repeat(NAME_WIDTH + 4);
         lines.push(indent + &paint(DIM, &first_step(action), color));
@@ -113,7 +115,7 @@ mod tests {
     use super::*;
     use crate::checks::evaluate;
     use crate::lang::Lang::{En, Id};
-    use crate::model::sample;
+    use crate::model::{Smart, sample};
 
     fn report(data: &Data, lang: Lang, color: bool) -> String {
         render(data, &evaluate(data, &[], lang), lang, color)
@@ -146,6 +148,16 @@ mod tests {
             let ends: Vec<usize> = marked.map(|l| l.chars().count()).collect();
             assert!(ends.len() > 5 && ends.iter().all(|end| *end == ends[0]), "{ends:?}");
         }
+    }
+
+    #[test]
+    fn a_worn_ssd_is_not_told_to_test_its_speed() {
+        let mut data = sample();
+        let smart = Smart { percentage_used: Some(75.0), ..Smart::default() };
+        data.disk.as_mut().unwrap().smart = Some(smart);
+        let text = report(&data, En, false);
+        assert!(text.contains("▲ SSD             Much of its life is used up             75%"), "{text}");
+        assert!(!text.contains("Test the disk speed"), "{text}");
     }
 
     #[test]

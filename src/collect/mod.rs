@@ -7,6 +7,7 @@ mod journal;
 mod packages;
 mod sensors;
 mod smart;
+mod udisks;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
