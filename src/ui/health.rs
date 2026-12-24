@@ -158,6 +158,8 @@ pub fn hints(app: &App, pane: Rect) -> Vec<Hint> {
             hints.extend(Hint::numbers(check.detail.actions.len(), lang));
             if detail::list(check, lang, pane).scrolls() {
                 hints.push(Hint::new("→", KeyCode::Right, lang.t("read on", "baca terus")));
+            } else if !check.detail.actions.is_empty() {
+                hints.push(Hint::new("→", KeyCode::Right, lang.t("details", "detail")));
             }
         }
     }
@@ -184,8 +186,8 @@ mod tests {
 
     2 things need attention                   Gets hot under heavy work                    95°C
                                               The CPU reaches 95°C, then slows itself down so
-  ▌ ▲ Cooling         ━━━━━━━━━╸   95°C       it won't get hotter.
-    ▲ Battery         ━━━━━╸━━━━    56%       Heavy work such as builds takes longer.
+  ▌ ▲ Cooling         ━━━━━━━━━╸   95°C       it won't get hotter. Heavy work such as builds
+    ▲ Battery         ━━━━━╸━━━━    56%       takes longer.
 
     Suggestions                               What you can do
     ● Power profile         Performance       1 Use the Balanced power       applies right away
@@ -195,9 +197,9 @@ mod tests {
     Good                                      4 Test again                           30 seconds
     ✓ Memory          ━━━━━╸━━━━    55%
     ✓ Disk            ━━━━━━━╸━━    76%       Measurements
-    ✓ SSD             ━━╸━━━━━━━    23%       Temperature     95°C       should stay below 90°C
-    ✓ WiFi                    0 crashes       under load
-    ✓ System                   0 failed       CPU speed       3,400 MHz  should reach 4,100 MHz
+    ✓ SSD             ━━╸━━━━━━━    23%       Temperature under load  95°C       should stay
+    ✓ WiFi                    0 crashes                                          below 90°C
+    ✓ System                   0 failed       CPU speed under load    3,400 MHz  should reach
 
 
     ↑↓ select    1-4 do it    → read on    Tab next page    ? all keys    q quit
@@ -397,11 +399,11 @@ mod tests {
     fn the_footer_offers_only_what_works_on_this_line() {
         let mut a = with_checks(app(En), checks());
         let rest = "Tab next page    ? all keys    q quit";
-        assert_eq!(footer(&mut a, 113, 33), format!("↑↓ select    1-4 do it    {rest}"));
+        assert_eq!(footer(&mut a, 113, 33), format!("↑↓ select    1-4 do it    → details    {rest}"));
         key(&mut a, KeyCode::Down);
-        assert_eq!(footer(&mut a, 113, 33), format!("↑↓ select    {rest}"));
+        assert_eq!(footer(&mut a, 113, 33), format!("↑↓ select    {rest}"), "nothing to do there");
         keys(&mut a, KeyCode::Down, 2);
-        assert_eq!(footer(&mut a, 113, 33), format!("↑↓ select    1 do it    {rest}"));
+        assert_eq!(footer(&mut a, 113, 33), format!("↑↓ select    1 do it    → details    {rest}"));
         key(&mut a, KeyCode::Home);
         assert_eq!(footer(&mut a, 113, 20), format!("↑↓ select    1-4 do it    → read on    {rest}"));
         // The numbers are not on the screen in a narrow window.

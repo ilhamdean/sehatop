@@ -15,7 +15,7 @@ use super::layout::Focus;
 use super::scroll::{At, List};
 use super::sheet::Sheet;
 use super::table::{self, Columns};
-use super::text::{sentences, width, wrap};
+use super::text::{width, wrap};
 use crate::checks::{ActionKind, Check, Measurement};
 use crate::lang::Lang;
 
@@ -25,6 +25,8 @@ const TOP: u16 = 1;
 const LABEL: u16 = 2;
 /// A label takes a second row before it gets less than this.
 const LEAST_LABEL: usize = 16;
+/// Rows of the temperature chart below its title where the user has to scroll to it.
+const CHART: u16 = 4;
 
 /// Where the user is in the details of the selected check.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,13 +55,17 @@ enum Row<'a> {
         label: String,
     },
     Measurement(&'a Measurement, table::Row),
+    /// The live temperature. The blank rows after this one belong to it.
+    Chart(f64),
 }
 
 /// The rows below the title, and the columns of the measurements.
 fn rows(check: &Check, lang: Lang, room: u16) -> (Vec<Row<'_>>, Columns) {
     let detail = &check.detail;
-    let text = sentences(&detail.text, room.min(TEXT_WIDTH).into());
-    let mut rows: Vec<Row> = text.into_iter().map(Row::Text).collect();
+    let mut rows = Vec::new();
+    if !detail.text.is_empty() {
+        rows.extend(wrap(&detail.text, room.min(TEXT_WIDTH).into()).into_iter().map(Row::Text));
+    }
     if !detail.actions.is_empty() {
         rows.push(Row::Blank);
         rows.push(Row::Title(lang.t("What you can do", "Yang bisa dilakukan")));
@@ -82,6 +88,10 @@ fn rows(check: &Check, lang: Lang, room: u16) -> (Vec<Row<'_>>, Columns) {
         for (m, line) in detail.measurements.iter().zip(&lines) {
             rows.extend(columns.rows(line).into_iter().map(|row| Row::Measurement(m, row)));
         }
+    }
+    if let Some(limit) = detail.temperature_limit {
+        rows.extend([Row::Blank, Row::Chart(limit)]);
+        rows.extend((0..CHART).map(|_| Row::Blank));
     }
     (rows, columns)
 }
@@ -144,13 +154,12 @@ fn draw_check(app: &App, check: &Check, c: &mut Canvas) {
                 let hot = if check.urgent { c.theme.red() } else { c.theme.yellow() };
                 columns.draw(c, y, row, if m.hot { hot } else { Style::new() });
             }
+            Row::Chart(limit) => {
+                // It takes all the space that is left. With none it goes on below the edge.
+                let end = if rows.len() <= height { c.height() } else { y + 1 + CHART };
+                chart::temperature(c, y, end, &app.temperatures, *limit);
+            }
         }
-    }
-    // The chart takes what is left below a blank row. It is the first thing to go.
-    if let Some(limit) = check.detail.temperature_limit
-        && rows.len() < height
-    {
-        chart::temperature(c, TOP + rows.len() as u16 + 1, c.height(), &app.temperatures, limit);
     }
 }
 
@@ -201,10 +210,11 @@ pub fn hints(app: &App, area: Rect) -> Vec<Hint> {
     let mut hints = Vec::new();
     if let Some(check) = app.selected_check() {
         let actions = check.detail.actions.len();
-        if actions > 1 {
-            hints.push(Hint::arrows(lang.t("select", "pilih")));
-        } else if list(check, lang, area).scrolls() {
+        // Everybody sees which action is selected, but not that there is more below.
+        if list(check, lang, area).scrolls() {
             hints.push(Hint::arrows(lang.t("scroll", "gulir")));
+        } else if actions > 1 {
+            hints.push(Hint::arrows(lang.t("select", "pilih")));
         }
         if actions > 0 {
             hints.push(Hint::new("Enter", KeyCode::Enter, lang.t("do it", "jalankan")));
@@ -218,13 +228,16 @@ pub fn hints(app: &App, area: Rect) -> Vec<Hint> {
 mod tests {
     use super::super::app::{Effect, Event};
     use super::super::fixtures::{
-        app, checks, footer, item, key, keys, lines, page, pane, render, screen, with_checks,
+        app, checks, footer, item, key, keys, lines, open, page, pane, render, screen, with_checks,
     };
     use super::super::theme::Theme;
     use super::*;
     use crate::checks::Action;
     use crate::clean::ScanEvent;
+    use crate::history::Entry;
+    use crate::known::Known;
     use crate::lang::Lang::{En, Id};
+    use crate::model;
 
     fn opened(lang: Lang) -> App {
         let mut a = with_checks(app(lang), checks());
@@ -245,32 +258,32 @@ mod tests {
 
     2 things need attention                        Gets hot under heavy work                            95°C
                                                    The CPU reaches 95°C, then slows itself down so it won't
-  ▌ ▲ Cooling         ━━━━━━━━━╸        95°C       get hotter.
-    ▲ Battery         ━━━━━╸━━━━         56%       Heavy work such as builds takes longer.
+  ▌ ▲ Cooling         ━━━━━━━━━╸        95°C       get hotter. Heavy work such as builds takes longer.
+    ▲ Battery         ━━━━━╸━━━━         56%
+                                                   What you can do
+    Suggestions                                    1 Use the Balanced power profile       applies right away
+    ● Power profile              Performance       2 Clean the dust from the fans                 open guide
+    ● Boot partition               not clean       3 Replace the thermal paste                    open guide
+    ● Updates                      5 updates       4 Test again                                   30 seconds
 
-    Suggestions                                    What you can do
-    ● Power profile              Performance       1 Use the Balanced power profile       applies right away
-    ● Boot partition               not clean       2 Clean the dust from the fans                 open guide
-    ● Updates                      5 updates       3 Replace the thermal paste                    open guide
-                                                   4 Test again                                   30 seconds
-    Good
-    ✓ Memory          ━━━━━╸━━━━         55%       Measurements
-    ✓ Disk            ━━━━━━━╸━━         76%       Temperature under load  95°C       should stay below 90°C
-    ✓ SSD             ━━╸━━━━━━━         23%       CPU speed under load    3,400 MHz  should reach 4,100 MHz
-    ✓ WiFi                         0 crashes       Temperature now         63°C       normal
-    ✓ System                        0 failed       Last tested             9 Dec
-
+    Good                                           Measurements
+    ✓ Memory          ━━━━━╸━━━━         55%       Temperature under load  95°C       should stay below 90°C
+    ✓ Disk            ━━━━━━━╸━━         76%       CPU speed under load    3,400 MHz  should reach 4,100 MHz
+    ✓ SSD             ━━╸━━━━━━━         23%       Temperature now         63°C       normal
+    ✓ WiFi                         0 crashes       Last tested             9 Dec
+    ✓ System                        0 failed
                                                    Temperature, last 2 minutes                    limit 90°C
 
                                                    ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 
 
-                                                   ▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅
+                                                   ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁
+                                                   █████████████████████████████████████████████████████████
                                                    █████████████████████████████████████████████████████████
                                                    █████████████████████████████████████████████████████████
 
 
-    ↑↓ select    1-4 do it    Tab next page    ? all keys    q quit
+    ↑↓ select    1-4 do it    → details    Tab next page    ? all keys    q quit
 
 "
         );
@@ -300,40 +313,86 @@ mod tests {
     Temperature now         63°C       normal
     Last tested             9 Dec
 
+    Temperature, last 2 minutes                                    limit 90°C
+    ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 
-
-
-    ↑↓ select   Enter do it   Esc back   Tab next page   ? all keys   q quit
+    ↑↓ scroll   Enter do it   Esc back   Tab next page   ? all keys   q quit
 
 "
         );
     }
 
-    #[test]
-    fn a_small_terminal_drops_the_chart_and_then_scrolls_the_numbers() {
-        let mut a = opened(En);
-        let has = |page: &[String], text: &str| page.iter().any(|l| l.contains(text));
-        assert!(has(&pane(&mut a, 113, 33), "last 2 minutes"));
-        let small = pane(&mut a, 80, 24);
-        assert!(has(&small, "Last tested") && !has(&small, "last 2 minutes"), "{small:#?}");
+    /// The rows of the chart that are in view. The title is one of them.
+    fn chart_rows(shown: &[String]) -> usize {
+        let title = |l: &String| l.contains("last 2 minutes") || l.contains("2 menit terakhir");
+        shown.iter().position(title).map_or(0, |y| shown.len() - y)
+    }
 
-        let tiny = pane(&mut a, 60, 16);
-        assert!(!has(&tiny, "Last tested"));
-        keys(&mut a, KeyCode::Down, 20);
+    #[test]
+    fn the_chart_is_never_lost() {
+        for lang in [En, Id] {
+            for (w, h) in [(60, 16), (80, 24), (99, 30), (100, 24), (100, 28), (113, 33), (200, 50)] {
+                let mut a = with_checks(app(lang), checks());
+                a.temperatures = std::iter::repeat_n(Some(95.0), 120).collect();
+                key(&mut a, KeyCode::Right);
+                // Room enough: the arrows only select. Otherwise there is more to see, and it says so.
+                let fits = chart_rows(&pane(&mut a, w, h)) > 4;
+                let arrows = if fits { ("select", "pilih") } else { ("scroll", "gulir") };
+                let hint = footer(&mut a, w, h);
+                // The smallest window has no room for this hint in Indonesian.
+                let small = w == 60 && lang == Id;
+                assert!(hint.contains(lang.t(arrows.0, arrows.1)) || small, "{w}x{h}: {hint}");
+                key(&mut a, KeyCode::End);
+                let shown = pane(&mut a, w, h);
+                assert!(chart_rows(&shown) > 4 && shown.concat().contains("██"), "{shown:#?}");
+                // Its title stays readable, and the numbers before it come back with one key.
+                keys(&mut a, KeyCode::PageUp, 9);
+                assert!(pane(&mut a, w, h)[1].contains("CPU"));
+            }
+        }
+    }
+
+    /// With the real texts, for a laptop that is hot in the test and in everyday use. There is no row
+    /// to spare, so a longer sentence or one more number moves the chart out of view.
+    #[test]
+    fn a_hot_laptop_fits_with_its_chart() {
+        let mut data = model::sample();
+        let cpu = data.cpu.as_mut().unwrap();
+        (cpu.pkg_throttle_ms, cpu.awake_s) = (Some(13_000_000.0), Some(126_000.0));
+        let test = serde_json::json!({"max_temp_c": 95, "start_mhz": 4100, "avg_mhz_late": 3133,
+            "avg_w": 39.6, "throttle_events": 4453, "throttle_ms": 29000});
+        let history = [Entry { ts: "2026-12-24".into(), kind: "stress".into(), data: test, source: None }];
+        for lang in [En, Id] {
+            let list = crate::checks::evaluate(&data, &history, &Known::default(), lang);
+            let mut a = with_checks(app(lang), list);
+            open(&mut a, "cooling");
+            let shown = pane(&mut a, 113, 33);
+            assert_eq!(chart_rows(&shown), 5, "{shown:#?}");
+            let has = |text: &str| shown.iter().any(|line| line.contains(text));
+            assert!(has(lang.t("5 I know about this", "5 Aku sudah tahu")), "{shown:#?}");
+            assert!(has(lang.t("3.6 hours", "3,6 jam")), "{shown:#?}");
+        }
+    }
+
+    #[test]
+    fn a_small_window_scrolls_after_the_last_action() {
+        let mut a = opened(En);
+        assert!(chart_rows(&pane(&mut a, 60, 16)) == 0);
+        keys(&mut a, KeyCode::Down, 30);
         let end = pane(&mut a, 60, 16);
-        assert!(end.last().is_some_and(|l| l.contains("Last tested")), "{end:#?}");
+        assert_eq!(chart_rows(&end), 5, "{end:#?}");
         assert!(end[0].starts_with("▲ Cooling: gets hot under heavy work"));
         assert_eq!(a.pane.at.line, 3);
         // One press up moves the view again at once.
         key(&mut a, KeyCode::Up);
-        assert!(!pane(&mut a, 60, 16).last().is_some_and(|l| l.contains("Last tested")));
+        assert_eq!(chart_rows(&pane(&mut a, 60, 16)), 4);
     }
 
     /// The cooling page with this many sentences, in the smallest window.
     fn with_sentences(count: usize) -> App {
         let mut list = checks();
         list[0].detail.text =
-            (1..=count).map(|i| format!("Sentence {i} is short.")).collect::<Vec<_>>().join(" ");
+            (1..=count).map(|i| format!("Sentence {i} is short.")).collect::<Vec<_>>().join("\n");
         let mut a = with_checks(app(En), list);
         a.resize(60, 16);
         key(&mut a, KeyCode::Enter);
@@ -460,7 +519,7 @@ mod tests {
         assert_eq!(footer(&mut a, 113, 33), "Esc back    Tab next page    ? all keys    q quit");
         assert!(!pane(&mut a, 113, 33).iter().any(|l| l.contains("What you can do")));
         // Too long for the window: now there is something to scroll.
-        assert!(footer(&mut a, 60, 16).starts_with("Esc back"));
+        assert!(footer(&mut a, 60, 16).starts_with("↑↓ scroll    Esc back"));
         let mut list = checks();
         list[0].detail.actions.clear();
         list[0].detail.text = "A short sentence. ".repeat(40);

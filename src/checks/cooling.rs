@@ -283,19 +283,16 @@ fn text(facts: &Facts, lang: Lang) -> String {
         parts.push(explain(entry, &degrees(max, lang), verdict, lang));
     }
     if let Some(everyday) = facts.often_slowed() {
-        let time = time(everyday.slowed, lang);
-        // Behind a test that found a problem it is one more fact. Otherwise it is the finding.
+        // Behind a test that found a problem it is one more fact, and the measurements tell how long.
+        // Otherwise it is the finding.
         if matches!(facts.verdict, Some(Verdict::SlowedByHeat | Verdict::HeldBack)) {
-            parts.push(lang.t(
-                format!(
-                    "In everyday use, heat slowed the CPU down too: for {time} since the laptop was started."
-                ),
-                format!(
-                    "Dalam pemakaian sehari-hari, CPU juga melambat karena panas: selama {time} sejak \
-                     laptop dinyalakan."
-                ),
-            ));
+            let too = lang.t(
+                "Since the last start, heat slowed down everyday use too.",
+                "Sejak dinyalakan, sehari-hari pun melambat karena panas.",
+            );
+            parts.push(too.to_string());
         } else {
+            let time = time(everyday.slowed, lang);
             let finding = lang.t(
                 format!(
                     "In everyday use, heat slowed the CPU down for {time} since the laptop was started. \
@@ -514,7 +511,7 @@ fn measurements(facts: &Facts, cpu: &Cpu, lang: Lang) -> Vec<Measurement> {
             Measurement::new(
                 lang.t("Temperature under load", "Suhu saat kerja berat"),
                 degrees(max, lang),
-                lang.t(format!("should stay below {limit}"), format!("sebaiknya di bawah {limit}")),
+                lang.t(format!("should stay below {limit}"), format!("idealnya di bawah {limit}")),
             )
             .hot(max >= HOT),
         );
@@ -523,6 +520,12 @@ fn measurements(facts: &Facts, cpu: &Cpu, lang: Lang) -> Vec<Measurement> {
             let name = lang.t("Power under load", "Daya saat kerja berat");
             all.push(Measurement::new(name, format!("{} W", lang.num(watts, 0)), ""));
         }
+        // All of these are from one test. Its day stands next to the last one, if there is room.
+        let day = lang.day(&entry.ts);
+        match all.last_mut().filter(|last| last.note.is_empty()) {
+            Some(last) => last.note = lang.t(format!("tested on {day}"), format!("dites {day}")),
+            None => all.push(Measurement::new(lang.t("Last tested", "Terakhir dites"), day, "")),
+        }
     }
     if let Some(everyday) = facts.everyday.filter(|everyday| everyday.slowed > 0.0) {
         let awake = time(everyday.awake, lang);
@@ -530,14 +533,14 @@ fn measurements(facts: &Facts, cpu: &Cpu, lang: Lang) -> Vec<Measurement> {
             Measurement::new(
                 lang.t("Slowed by heat", "Melambat karena panas"),
                 time(everyday.slowed, lang),
-                lang.t(format!("of {awake} switched on"), format!("dari {awake} menyala")),
+                lang.t(format!("of {awake} turned on"), format!("dari {awake} menyala")),
             )
             .hot(everyday.often()),
         );
     }
     if let Some(idle) = facts.hot_idle {
         let limit = degrees(HOT_IDLE, lang);
-        let note = lang.t(format!("should stay below {limit}"), format!("sebaiknya di bawah {limit}"));
+        let note = lang.t(format!("should stay below {limit}"), format!("idealnya di bawah {limit}"));
         let name = lang.t("Temperature when idle", "Suhu saat santai");
         all.push(Measurement::new(name, degrees(idle, lang), note).hot(true));
     }
@@ -549,9 +552,6 @@ fn measurements(facts: &Facts, cpu: &Cpu, lang: Lang) -> Vec<Measurement> {
     if let Some(fan) = cpu.fan_cpu {
         let name = lang.t("Fan speed", "Kecepatan kipas");
         all.push(Measurement::new(name, format!("{} rpm", lang.num(fan, 0)), ""));
-    }
-    if let Some((entry, _)) = facts.test {
-        all.push(Measurement::new(lang.t("Last tested", "Terakhir dites"), lang.day(&entry.ts), ""));
     }
     all
 }
@@ -848,7 +848,7 @@ mod tests {
         let heat = measured(&check, "Slowed by heat").unwrap();
         assert_eq!(
             (heat.value.as_str(), heat.note.as_str(), heat.hot),
-            ("3.4 hours", "of 33 hours switched on", true)
+            ("3.4 hours", "of 33 hours turned on", true)
         );
         // Too little for a finding is still worth a line, and nothing at all is not.
         let check = line(&slowed_for(0.2, 2009.0), &[], "cooling");
@@ -902,7 +902,11 @@ mod tests {
                 // Whichever wins, the page tells each fact once and offers the remedies once.
                 let (cpu, text) = (data.cpu.as_ref().unwrap(), &check.detail.text);
                 let slowed = cpu.pkg_throttle_ms == Some(202.0 * 60_000.0);
-                assert_eq!(text.matches("3.4 hours").count(), usize::from(slowed), "{text}");
+                let finding = usize::from(slowed && expected == DAILY);
+                assert_eq!(text.matches("3.4 hours").count(), finding, "{text}");
+                assert_eq!(text.matches("everyday use").count(), usize::from(slowed), "{text}");
+                let time = measured(&check, "Slowed by heat").map(|m| m.value.as_str());
+                assert_eq!(time == Some("3.4 hours"), slowed);
                 let idle = cpu.temp_idle_c == Some(75.0);
                 assert_eq!(text.matches("75°C").count(), usize::from(idle), "{text}");
                 let labels = labels(&check);
@@ -1123,11 +1127,14 @@ mod tests {
         let speed = measured(&check, "CPU speed under load").unwrap();
         assert_eq!((speed.value.as_str(), speed.note.as_str()), ("3,400 MHz", "started at 4,100 MHz"));
         assert!(speed.hot);
-        assert_eq!(measured(&check, "Last tested").unwrap().value, "9 Dec");
+        // The last number of the test says from which day they are, or a line of its own does.
+        assert_eq!(measured(&check, "Power under load").unwrap().note, "tested on 9 Dec");
+        assert_eq!(measured(&check, "Last tested"), None);
         assert_eq!(check.detail.temperature_limit, Some(90.0));
         let check = after_test(json!({"max_temp_c": 95}));
         assert_eq!(measured(&check, "CPU speed under load"), None);
         assert_eq!(measured(&check, "Power under load"), None);
+        assert_eq!(measured(&check, "Last tested").unwrap().value, "9 Dec");
     }
 
     #[test]
