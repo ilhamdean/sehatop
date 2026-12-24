@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use super::cargo::{Found, is_build_folder};
+use super::git_index;
 use super::usage::Running;
 
 /// Long enough that somebody who comes back to the project expects to set it up again.
@@ -85,7 +86,8 @@ fn exists(path: &Path) -> bool {
 }
 
 /// Is something in this folder part of the repository? Then it isn't only a copy of what can be
-/// downloaded or built: people commit these folders because they changed something in them.
+/// downloaded or built: people commit these folders because they changed something in them. Also yes
+/// when it can't be found out.
 pub(super) fn is_committed(path: &Path) -> bool {
     let project = project_of(path);
     let git = project.join(".git");
@@ -93,11 +95,10 @@ pub(super) fn is_committed(path: &Path) -> bool {
         return false;
     }
     let (Some(git), Ok(inside)) = (git_folder(&git), path.strip_prefix(project)) else { return true };
-    // The index lists the path of every file as plain text.
-    let name = [inside.as_os_str().as_encoded_bytes(), b"/"].concat();
     match std::fs::read(git.join("index")) {
-        Ok(index) => index.windows(name.len()).any(|part| part == name),
-        Err(e) => e.kind() != ErrorKind::NotFound,
+        Ok(index) => git_index::holds(&index, inside.as_os_str().as_encoded_bytes()).unwrap_or(true),
+        // A new repository has no index before the first `git add`. One with commits always has.
+        Err(e) => e.kind() != ErrorKind::NotFound || exists(&git.join("logs/HEAD")),
     }
 }
 
@@ -251,9 +252,9 @@ pub(super) fn age(path: &Path, days: i64) {
 }
 
 #[cfg(test)]
-pub(super) fn write(path: &Path, text: &str) {
+pub(super) fn write(path: &Path, content: impl AsRef<[u8]>) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, text).unwrap();
+    std::fs::write(path, content).unwrap();
 }
 
 /// A repository with an installed and built package that nobody touched for 40 days. Returns its
@@ -262,7 +263,6 @@ pub(super) fn write(path: &Path, text: &str) {
 pub(super) fn fake_web_project(folder: &Path) -> PathBuf {
     let files = [
         ".git/HEAD",
-        ".git/index",
         ".git/logs/HEAD",
         "package.json",
         "package-lock.json",
@@ -275,6 +275,7 @@ pub(super) fn fake_web_project(folder: &Path) -> PathBuf {
     for file in files {
         write(&folder.join(file), "text");
     }
+    write(&folder.join(".git/index"), git_index::fake_index(&["package.json", "src/pages/index.js"]));
     age(folder, 40);
     folder.join("node_modules")
 }
@@ -492,13 +493,44 @@ mod tests {
         let (_keep, dir) = folder();
         let modules = fake_web_project(&dir);
         assert!(!is_committed(&modules));
-        write(&dir.join(".git/index"), "DIRC\0package.json\0docs/node_modules.md\0");
-        assert!(!is_committed(&modules));
-        write(&dir.join(".git/index"), "DIRC\0node_modules/left-pad/index.js\0package.json\0");
+        let index = dir.join(".git/index");
+        write(&index, git_index::fake_index(&["node_modules/left-pad/index.js", "package.json"]));
         assert!(is_committed(&modules));
         assert!(!is_committed(&dir.join(".next")));
+        // A package is listed with the way to it.
+        let package = dir.join("packages/ui/node_modules");
+        assert!(!is_committed(&package));
+        write(&index, git_index::fake_index(&["packages/ui/node_modules/left-pad/index.js"]));
+        assert!(is_committed(&package) && !is_committed(&modules));
+        // Not a kind of index that can be read here.
+        write(&index, "text");
+        assert!(is_committed(&modules));
+        // There were commits, but the list of their files is gone.
+        fs::remove_file(&index).unwrap();
+        assert!(is_committed(&modules));
+        fs::remove_dir_all(dir.join(".git/logs")).unwrap();
+        assert!(!is_committed(&modules));
         fs::remove_dir_all(dir.join(".git")).unwrap();
         assert!(!is_committed(&modules));
+    }
+
+    #[test]
+    fn committed_folders_are_noticed_in_a_worktree() {
+        let (_keep, dir) = folder();
+        let main = fake_web_project(&dir.join("main"));
+        let modules = fake_web_project(&dir.join("tree"));
+        fs::remove_dir_all(dir.join("tree/.git")).unwrap();
+        let git = dir.join("main/.git/worktrees/tree");
+        write(&git.join("index"), git_index::fake_index(&["node_modules/left-pad/index.js"]));
+        for link in ["gitdir: ../main/.git/worktrees/tree\n", &format!("gitdir: {}\n", git.display())] {
+            write(&dir.join("tree/.git"), link);
+            assert!(is_committed(&modules), "{link}");
+            assert!(!is_committed(&dir.join("tree/.next")), "{link}");
+        }
+        // Each of them has an index of its own.
+        assert!(!is_committed(&main));
+        write(&dir.join("other/.git"), "not a link");
+        assert!(is_committed(&dir.join("other/node_modules")));
     }
 
     #[test]
