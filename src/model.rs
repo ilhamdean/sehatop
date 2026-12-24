@@ -127,6 +127,13 @@ pub struct Disk {
     pub written_since_boot: Option<u64>,
     /// Device for `smartctl`, e.g. "/dev/nvme0". Only NVMe is supported.
     pub smart_device: Option<String>,
+    /// The SSD's health now, where udisks tells it without a password.
+    pub smart: Option<Smart>,
+    /// `smartctl` is installed, which reads the same with a password.
+    pub has_smartctl: bool,
+    /// Command that installs it, e.g. "sudo apt install smartmontools". `None` when it is there or
+    /// the package manager is unknown.
+    pub smartctl_install: Option<String>,
     pub temp_c: Option<f64>,
     pub trim: Option<Trim>,
 }
@@ -189,7 +196,7 @@ pub struct Updates {
     pub held_back: Option<u32>,
 }
 
-/// One reading of the SSD's own health log (`smartctl`, needs root).
+/// One reading of the SSD's own health log, from udisks or from `smartctl` (needs root).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Smart {
     pub model: Option<String>,
@@ -342,6 +349,9 @@ pub fn sample() -> Data {
             rotational: Some(false),
             written_since_boot: Some(300_000_000_000),
             smart_device: some("/dev/nvme0"),
+            smart: None,
+            has_smartctl: true,
+            smartctl_install: None,
             temp_c: Some(39.9),
             trim: Some(Trim { enabled: true, schedule: some("daily") }),
         }),

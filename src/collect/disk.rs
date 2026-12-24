@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{entries, round, text};
-use crate::model::{Disk, Space, Trim};
+use super::{entries, packages, round, smart, text, udisks};
+use crate::model::{Disk, Smart, Space, Trim};
 use crate::util::{self, read_num, run};
 
 pub(super) fn disk() -> Disk {
@@ -13,11 +13,19 @@ pub(super) fn disk() -> Disk {
     let mounts = mounts();
     let system = system_mount(&parse_mounts(&mounts), &home());
     let block = system.as_ref().and_then(|s| whole_disk(sys, &device_name(s.mount.source)?));
-    Disk {
+    let has_smartctl = smart::installed("smartctl");
+    let mut disk = Disk {
         root: system.as_ref().and_then(|s| space_in(&s.folder)),
         trim: with_discard(trim_timer(), system.is_some_and(|s| s.mount.discards())),
+        has_smartctl,
+        smartctl_install: if has_smartctl { None } else { packages::install_command("smartmontools") },
         ..disk_from(sys, block)
+    };
+    // Only an NVMe disk has this device. The model is the kernel's, which the history looks for.
+    if let (Some(block), Some(_)) = (&disk.block, &disk.smart_device) {
+        disk.smart = udisks::smart(block).map(|smart| Smart { model: disk.model.clone(), ..smart });
     }
+    disk
 }
 
 /// Not `util::read`: one mounted folder with an odd name must not hide all the others.

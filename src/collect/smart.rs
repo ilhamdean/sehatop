@@ -1,9 +1,19 @@
 //! The NVMe health log as `smartctl -j -a` prints it.
 
+use std::path::Path;
+
 use serde_json::Value;
 
 use super::round;
 use crate::model::Smart;
+use crate::util;
+
+/// Administrator tools often live in folders that are not on a normal user's `$PATH`, but
+/// `sudo` finds them there.
+pub(super) fn installed(program: &str) -> bool {
+    util::has(program)
+        || ["/usr/sbin", "/usr/local/sbin", "/sbin"].iter().any(|dir| Path::new(dir).join(program).is_file())
+}
 
 /// Parse `smartctl -j -a` for an NVMe disk.
 pub fn parse_smart(json: &str) -> Option<Smart> {

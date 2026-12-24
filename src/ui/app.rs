@@ -849,7 +849,7 @@ mod tests {
     use super::*;
     use crate::clean::ScanEvent;
     use crate::lang::Lang::{En, Id};
-    use crate::model::{self, Cpu, Updates};
+    use crate::model::{self, Cpu, Disk, Updates};
 
     fn press(app: &mut App, code: KeyCode, held: KeyModifiers) -> Vec<Effect> {
         app.on_key(KeyEvent::new(code, held))
@@ -1155,10 +1155,34 @@ mod tests {
             .collect()
     }
 
+    /// The page of the SSD and the question behind its first action, with the real texts: the health
+    /// is known, the program for it is missing, and nobody knows how to install it.
+    fn ssd_views(lang: Lang) -> Vec<App> {
+        let laptops: [fn(&mut Disk); 3] = [
+            |d| d.smart = Some(Smart { percentage_used: Some(25.0), ..Smart::default() }),
+            |d| {
+                d.has_smartctl = false;
+                d.smartctl_install = Some("sudo zypper install smartmontools".into());
+            },
+            |d| d.has_smartctl = false,
+        ];
+        let view = |edit: fn(&mut Disk), asks: bool| {
+            let mut data = model::sample();
+            edit(data.disk.as_mut().unwrap());
+            let mut a = with_checks(app(lang), crate::checks::evaluate(&data, &[], lang));
+            open(&mut a, "ssd");
+            if asks {
+                key(&mut a, KeyCode::Enter);
+            }
+            a
+        };
+        laptops.into_iter().flat_map(|edit| [view(edit, false), view(edit, true)]).collect()
+    }
+
     #[test]
     fn every_view_fits_every_window_in_both_languages() {
         for lang in [En, Id] {
-            for mut a in views(lang) {
+            for mut a in views(lang).into_iter().chain(ssd_views(lang)) {
                 for (w, h) in [(60, 16), (64, 18), (80, 24), (100, 28), (200, 60)] {
                     let page = lines(&render(&mut a, w, h));
                     let shown = page.join("\n");

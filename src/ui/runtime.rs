@@ -2,7 +2,6 @@
 
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -211,8 +210,13 @@ impl Runtime {
                 Effect::Terminal(command) => Some(self.terminal(&command)?),
                 Effect::CleanInTerminal(commands) => Some(self.clean_in_terminal(commands)?),
                 Effect::ReadSmart(device) => Some(self.read_smart(&device)?),
-                Effect::Snapshot => history::snapshot_due(&self.app.entries)
-                    .then(|| saved("snapshot", history::snapshot(&self.app.data))),
+                Effect::Snapshot => {
+                    let (data, entries) = (&self.app.data, &self.app.entries);
+                    if let Some(smart) = history::smart_due(entries, data) {
+                        queue.push_back(Effect::Save { kind: "smart", data: smart });
+                    }
+                    history::snapshot_due(entries).then(|| saved("snapshot", history::snapshot(data)))
+                }
                 Effect::Save { kind, data } => Some(saved(kind, data)),
                 effect => {
                     self.start(effect);
@@ -374,13 +378,6 @@ impl Runtime {
 
     fn read_smart(&mut self, device: &str) -> io::Result<Event> {
         let lang = self.lang;
-        if !installed("smartctl") {
-            let why = lang.t(
-                "Install smartmontools with your package manager first",
-                "Pasang dulu smartmontools lewat package manager",
-            );
-            return Ok(Event::SmartRead(Err(why.into())));
-        }
         let smart = self.screen.lend(|| {
             // The exit code of smartctl is a set of flags and not zero on many healthy disks, so
             // only the output counts.
@@ -402,13 +399,6 @@ fn no_smart(lang: Lang) -> &'static str {
 
 fn saved(kind: &str, data: Value) -> Event {
     Event::Saved(history::append(kind, data).map_err(|e| e.to_string()))
-}
-
-/// Administrator tools often live in folders that are not on a normal user's `$PATH`, but
-/// `sudo` finds them there.
-fn installed(program: &str) -> bool {
-    util::has(program)
-        || ["/usr/sbin", "/usr/local/sbin", "/sbin"].iter().any(|dir| Path::new(dir).join(program).is_file())
 }
 
 /// Run these one after another. The first that fails ends it, with a sentence for the user.

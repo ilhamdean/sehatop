@@ -302,7 +302,7 @@ mod tests {
     use super::testing::{entry, find, measured, now};
     use super::*;
     use crate::lang::Lang::{En, Id};
-    use crate::model::{Asusd, Cpu, Disk, Logs, ProfileTool, Trim, Updates, sample};
+    use crate::model::{Asusd, Cpu, Disk, Logs, ProfileTool, Smart, Trim, Updates, sample};
 
     type Situation = (Data, Vec<Entry>);
 
@@ -487,6 +487,16 @@ mod tests {
         change(&|d| {
             let trim = Some(Trim { enabled: false, schedule: None });
             d.disk = Some(Disk { trim, rotational: Some(false), ..Disk::default() });
+        });
+        for install in [Some("sudo zypper install smartmontools"), None] {
+            change(&|d| {
+                let disk = d.disk.as_mut().unwrap();
+                (disk.has_smartctl, disk.smartctl_install) = (false, install.map(String::from));
+            });
+        }
+        change(&|d| {
+            let smart = Smart { percentage_used: Some(25.0), ..Smart::default() };
+            d.disk.as_mut().unwrap().smart = Some(smart);
         });
         for profile in ["power-saver", "Battery", "balanced", "SomethingVeryLong", ""] {
             change(&|d| {
