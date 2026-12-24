@@ -1,24 +1,28 @@
-//! The Health page: one line per check, in groups.
+//! The list of the Health page: one line per check, in groups. Beside a pane a line has a name, a
+//! meter and a value; on a page of its own the sentence takes the place of the meter.
 
 use ratatui::crossterm::event::KeyCode;
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
 use super::app::App;
-use super::canvas::{Canvas, Hint, LEFT, NAME, message_row};
+use super::canvas::Canvas;
+use super::detail;
+use super::drawn::{Click, View};
+use super::hint::Hint;
 use super::scroll::List;
-use super::text::{fit, width};
+use super::text::fit;
 use super::theme::Theme;
 use crate::checks::{Check, Level};
 use crate::lang::Lang;
 
-/// The sentence starts here, two columns after the longest name.
-const SENTENCE: u16 = 21;
-/// Cells of the thin meter, and how far it starts before the right edge.
+/// First row of the list, after the headline.
+const TOP: u16 = 2;
+/// Names stand behind the mark, and what follows two columns after the longest name.
+const NAME: u16 = 2;
+const SENTENCE: u16 = 18;
+/// Cells of the thin meter.
 const METER: u16 = 10;
-const METER_BACK: u16 = 24;
-const TOP: u16 = 5;
-/// The longest model name that still looks like a name and not like a part number.
-const MODEL_WIDTH: usize = 24;
 
 enum Row<'a> {
     Blank,
@@ -34,7 +38,10 @@ fn rows(checks: &[Check]) -> Vec<Row<'_>> {
             if group.is_some() {
                 rows.push(Row::Blank);
             }
-            rows.push(Row::Group(check.level));
+            // The headline above already says that these need attention.
+            if check.level != Level::Attention {
+                rows.push(Row::Group(check.level));
+            }
             group = Some(check.level);
         }
         rows.push(Row::Line(i, check));
@@ -42,18 +49,23 @@ fn rows(checks: &[Check]) -> Vec<Row<'_>> {
     rows
 }
 
-fn list(rows: &[Row], height: u16) -> List {
-    let lines = rows.iter().enumerate().filter(|(_, row)| matches!(row, Row::Line(..)));
-    List::new(rows.len(), space(height), lines.map(|(y, _)| y).collect())
-}
-
-/// Which check a key selects.
-pub fn step(app: &App, code: KeyCode, selected: usize, height: u16) -> usize {
-    list(&rows(&app.checks), height).step(code, (selected, 0)).0
-}
-
 fn space(height: u16) -> usize {
-    message_row(height).saturating_sub(TOP).into()
+    height.saturating_sub(TOP).into()
+}
+
+fn list_of(rows: &[Row], height: u16) -> List {
+    let lines = rows.iter().enumerate().filter(|(_, row)| matches!(row, Row::Line(..)));
+    List::new(rows.len(), space(height), lines.map(|(y, _)| y..y + 1).collect())
+}
+
+/// The rows of the list in this part of the window, for moving through them.
+pub fn list(checks: &[Check], area: Rect) -> List {
+    list_of(&rows(checks), area.height)
+}
+
+/// The row of this check.
+pub fn row_of(checks: &[Check], index: usize) -> usize {
+    rows(checks).iter().position(|row| matches!(row, Row::Line(i, _) if *i == index)).unwrap_or(0)
 }
 
 fn group_name(level: Level, lang: Lang) -> &'static str {
@@ -65,16 +77,8 @@ fn group_name(level: Level, lang: Lang) -> &'static str {
     }
 }
 
-/// Draw the mark in front of a check. Returns its colour for the rest of the line.
-pub fn draw_mark(c: &mut Canvas, y: u16, level: Level, urgent: bool) -> Style {
-    let (mark, accent) = mark(level, urgent, c.theme);
-    // An open question is not a finding, so its mark stays quiet.
-    let weight = if level == Level::NotChecked { Modifier::empty() } else { Modifier::BOLD };
-    c.put(LEFT, y, mark, accent.add_modifier(weight));
-    accent
-}
-
-fn mark(level: Level, urgent: bool, theme: Theme) -> (&'static str, Style) {
+/// The mark in front of a check, and its colour.
+pub fn mark(level: Level, urgent: bool, theme: Theme) -> (&'static str, Style) {
     let (mark, style) = match level {
         Level::Attention => ("▲", theme.yellow()),
         Level::Suggestion => ("●", theme.blue()),
@@ -85,158 +89,149 @@ fn mark(level: Level, urgent: bool, theme: Theme) -> (&'static str, Style) {
 }
 
 pub fn draw(app: &App, c: &mut Canvas) {
+    c.wheel(View::List);
     let nothing_to_do = !app.checking()
         && app.checks.iter().any(|check| check.level == Level::Good)
         && app.checks.iter().all(|check| check.level >= Level::NotChecked);
     let style = if nothing_to_do { c.theme.green() } else { Style::new() };
-    c.headline(3, app.headline(), "", style);
+    c.headline(app.headline(), style, "", Style::new());
 
-    let selected = app.selected.index(&app.check_ids());
+    let at = app.selected.at(&app.check_ids());
     let rows = rows(&app.checks);
-    let first = list(&rows, c.height()).first((selected, 0));
+    let first = list_of(&rows, c.height()).first(at);
     for (y, row) in (TOP..).zip(rows.iter().skip(first).take(space(c.height()))) {
         match row {
             Row::Blank => {}
             Row::Group(level) => c.title(y, group_name(*level, c.lang)),
-            Row::Line(i, check) => draw_line(c, y, check, *i == selected),
+            Row::Line(i, check) => {
+                draw_line(c, y, check, *i == at.line, app.wide());
+                if *i == at.line {
+                    c.select(y, 1, !app.in_pane());
+                }
+                c.click_lines(y, 1, Click::Line(*i));
+            }
         }
     }
 }
 
-fn draw_line(c: &mut Canvas, y: u16, check: &Check, selected: bool) {
+fn draw_line(c: &mut Canvas, y: u16, check: &Check, selected: bool, beside_a_pane: bool) {
     let theme = c.theme;
-    let right = c.right_edge();
-    let accent = draw_mark(c, y, check.level, check.urgent);
-    let loud = check.urgent || check.level == Level::Attention;
-    let name = if selected { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() };
-    c.put_fit(NAME, y, &check.name, SENTENCE - 1, name);
+    let weight = |on: bool| if on { Modifier::BOLD } else { Modifier::empty() };
+    let (sign, accent) = mark(check.level, check.urgent, theme);
+    // An open question is not a finding, so its mark stays quiet.
+    c.put(0, y, sign, accent.add_modifier(weight(check.level != Level::NotChecked)));
+    c.put_fit(NAME, y, &check.name, SENTENCE - 1, Style::new().add_modifier(weight(selected)));
+
     let value = match check.level {
-        _ if loud => accent,
+        _ if check.urgent || check.level == Level::Attention => accent,
         Level::NotChecked => theme.blue(),
         _ => theme.muted(),
     };
-    let mut end = c.put_right(right, y, &fit(&check.value, usize::from(right - SENTENCE) / 2), value) - 2;
-    // The sentence matters more than the meter when there is no room for both.
-    let meter = right.saturating_sub(METER_BACK);
-    let sentence_end = usize::from(SENTENCE) + width(&check.sentence);
-    if let Some(share) = check.meter
-        && end >= meter + METER
-        && sentence_end + 2 <= meter.into()
+    let right = c.width();
+    // A value is short. Only one that isn't gives way, to the sentence or to the name.
+    let most = if beside_a_pane { right - SENTENCE } else { (right - SENTENCE) / 2 };
+    let text = fit(&check.value, most.into());
+    let end = c.put_right(right, y, &text, value.add_modifier(weight(selected))).saturating_sub(2);
+    if !beside_a_pane {
+        let sentence = if selected { Style::new() } else { theme.muted() };
+        c.put_fit(SENTENCE, y, &check.sentence, end, sentence);
+    } else if let Some(share) = check.meter
+        && SENTENCE + METER <= end
     {
-        c.meter(meter, y, METER, share, accent);
-        end = meter - 2;
-    }
-    c.put_fit(SENTENCE, y, &check.sentence, end, if loud { Style::new() } else { theme.muted() });
-    if selected {
-        c.select(y);
+        c.meter(SENTENCE, y, METER, share, accent);
     }
 }
 
-pub fn hints(app: &App) -> Vec<Hint> {
+/// The keys while the list has them.
+pub fn hints(app: &App, pane: Rect) -> Vec<Hint> {
     let lang = app.lang;
     let mut hints = Vec::new();
-    if !app.checks.is_empty() {
-        hints.push(("↑↓", lang.t("select", "pilih")));
-        hints.push(("Enter", lang.t("open", "buka")));
+    if let Some(check) = app.selected_check() {
+        hints.push(Hint::arrows(lang.t("select", "pilih")));
+        if !app.wide() {
+            hints.push(Hint::new("Enter", KeyCode::Enter, lang.t("open", "buka")));
+        } else {
+            hints.extend(Hint::numbers(check.detail.actions.len(), lang));
+            if detail::list(check, lang, pane).scrolls() {
+                hints.push(Hint::new("→", KeyCode::Right, lang.t("read on", "baca terus")));
+            }
+        }
     }
-    hints.push(("Tab", lang.t("next page", "halaman lain")));
-    hints.push(("q", lang.t("quit", "keluar")));
+    hints.push(Hint::next_page(lang));
     hints
-}
-
-/// "ASUS TUF Gaming F15 FX506HC_FX506HC" is shown as "ASUS TUF Gaming F15".
-pub fn short_model(model: &str) -> String {
-    let model = model.split('_').next().unwrap_or_default();
-    let mut words: Vec<&str> = Vec::new();
-    for word in model.split_whitespace() {
-        // Some makers put their name in front of a name that already has it.
-        if words.first().is_some_and(|vendor| vendor.eq_ignore_ascii_case(word)) {
-            continue;
-        }
-        let used: usize = words.iter().map(|w| width(w) + 1).sum();
-        if !words.is_empty() && used + width(word) > MODEL_WIDTH {
-            break;
-        }
-        words.push(word);
-    }
-    fit(&words.join(" "), MODEL_WIDTH)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixtures::{app, checks, key, keys, render, screen, with_checks};
+    use super::super::fixtures::{app, checks, footer, key, keys, page, render, screen, with_checks};
     use super::*;
     use crate::lang::Lang::{En, Id};
     use ratatui::style::Color;
 
     #[test]
-    fn health_looks_like_the_design() {
+    fn the_list_beside_the_pane_has_meters() {
         let app = with_checks(app(En), checks());
         assert_eq!(
-            screen(app, 100, 28),
+            screen(app, 100, 24),
             "
-   Health    Clean up    History                                              ASUS TUF Gaming F15
-   ──────
 
-   2 things need attention
-
-   Needs attention
-   ▲ Cooling         Gets hot under heavy work                           ━━━━━━━━━╸          95°C
-   ▲ Battery         Holds much less than when new                       ━━━━━╸━━━━           56%
-
-   Suggestions
-   ● Power profile   Makes the laptop hot and loud                                    Performance
-   ● Boot partition  Needs a one-time repair                                            not clean
-   ● Updates         Some apps can be updated                                           5 updates
-
-   Good
-   ✓ Memory          Enough room, 6.9 GB free                            ━━━━━╸━━━━           55%
-   ✓ Disk            Enough room, 109 GB free                            ━━━━━━━╸━━           76%
-   ✓ SSD             Wear is still low                                   ━━╸━━━━━━━           23%
-   ✓ WiFi            Stable for the last 7 days                                         0 crashes
-   ✓ System          All services are running                                            0 failed
+    Health     Clean up     History                                           ASUS TUF Gaming F15
 
 
+    2 things need attention                   Gets hot under heavy work                    95°C
+                                              The CPU reaches 95°C, then slows itself down so
+  ▌ ▲ Cooling         ━━━━━━━━━╸   95°C       it won't get hotter.
+    ▲ Battery         ━━━━━╸━━━━    56%       Heavy work such as builds takes longer.
+
+    Suggestions                               What you can do
+    ● Power profile         Performance       1 Use the Balanced power       applies right away
+    ● Boot partition          not clean         profile
+    ● Updates                 5 updates       2 Clean the dust from the fans         open guide
+                                              3 Replace the thermal paste            open guide
+    Good                                      4 Test again                           30 seconds
+    ✓ Memory          ━━━━━╸━━━━    55%
+    ✓ Disk            ━━━━━━━╸━━    76%       Measurements
+    ✓ SSD             ━━╸━━━━━━━    23%       Temperature     95°C       should stay below 90°C
+    ✓ WiFi                    0 crashes       under load
+    ✓ System                   0 failed       CPU speed       3,400 MHz  should reach 4,100 MHz
 
 
+    ↑↓ select    1-4 do it    → read on    Tab next page    ? all keys    q quit
 
-
-
-   ↑↓ select    Enter open    Tab next page    q quit
 "
         );
     }
 
     #[test]
-    fn a_small_terminal_uses_the_same_columns() {
+    fn a_narrow_window_has_sentences_in_place_of_meters() {
         let app = with_checks(app(En), checks());
         assert_eq!(
             screen(app, 80, 24),
             "
-   Health    Clean up    History                          ASUS TUF Gaming F15
-   ──────
 
-   2 things need attention
+    Health     Clean up     History                       ASUS TUF Gaming F15
 
-   Needs attention
-   ▲ Cooling         Gets hot under heavy work       ━━━━━━━━━╸          95°C
-   ▲ Battery         Holds much less than when new   ━━━━━╸━━━━           56%
+    2 things need attention
 
-   Suggestions
-   ● Power profile   Makes the laptop hot and loud                Performance
-   ● Boot partition  Needs a one-time repair                        not clean
-   ● Updates         Some apps can be updated                       5 updates
+  ▌ ▲ Cooling         Gets hot under heavy work                          95°C
+    ▲ Battery         Holds much less than when new                       56%
 
-   Good
-   ✓ Memory          Enough room, 6.9 GB free        ━━━━━╸━━━━           55%
-   ✓ Disk            Enough room, 109 GB free        ━━━━━━━╸━━           76%
-   ✓ SSD             Wear is still low               ━━╸━━━━━━━           23%
-   ✓ WiFi            Stable for the last 7 days                     0 crashes
-   ✓ System          All services are running                        0 failed
+    Suggestions
+    ● Power profile   Makes the laptop hot and loud               Performance
+    ● Boot partition  Needs a one-time repair                       not clean
+    ● Updates         Some apps can be updated                      5 updates
 
+    Good
+    ✓ Memory          Enough room, 6.9 GB free                            55%
+    ✓ Disk            Enough room, 109 GB free                            76%
+    ✓ SSD             Wear is still low                                   23%
+    ✓ WiFi            Stable for the last 7 days                    0 crashes
+    ✓ System          All services are running                       0 failed
 
 
-   ↑↓ select    Enter open    Tab next page    q quit
+
+    ↑↓ select    Enter open    Tab next page    ? all keys    q quit
+
 "
         );
     }
@@ -246,16 +241,16 @@ mod tests {
         let mut list = checks();
         list[0].urgent = true;
         let mut a = with_checks(app(En), list);
-        let buffer = render(&mut a, 100, 28);
-        assert_eq!(buffer[(3, 6)].fg, Color::Red);
-        assert_eq!(buffer[(94, 6)].fg, Color::Red);
-        assert_eq!(buffer[(3, 7)].fg, Color::Yellow);
-        assert_eq!(buffer[(3, 3)].fg, Color::Reset);
+        let buffer = render(&mut a, 80, 24);
+        assert_eq!(buffer[(4, 5)].fg, Color::Red);
+        assert_eq!(buffer[(76, 5)].fg, Color::Red);
+        assert_eq!(buffer[(4, 6)].fg, Color::Yellow);
+        assert_eq!(buffer[(4, 3)].fg, Color::Reset);
 
         let good: Vec<Check> = checks().into_iter().filter(|c| c.level == Level::Good).collect();
         let mut open: Check = good[0].clone();
         (open.id, open.level) = ("cooling", Level::NotChecked);
-        let headline = |list| render(&mut with_checks(app(En), list), 100, 28)[(3, 3)].fg;
+        let headline = |list| render(&mut with_checks(app(En), list), 80, 24)[(4, 3)].fg;
         assert_eq!(headline(good.clone()), Color::Green);
         assert_eq!(headline([vec![open.clone()], good].concat()), Color::Green);
         assert_eq!(headline(vec![open]), Color::Reset, "nothing has been checked yet");
@@ -268,9 +263,9 @@ mod tests {
             let mut a = with_checks(app(En), checks());
             a.theme = theme;
             let meter = |a: &mut App| {
-                let page = screen_lines(a, 80, 24);
+                let page = page(a, 113, 33);
                 let line = page.iter().find(|l| l.contains("✓ SSD")).cloned().unwrap_or_default();
-                line.chars().skip(53).take(10).collect::<String>()
+                line.chars().skip(SENTENCE.into()).take(METER.into()).collect::<String>()
             };
             assert_eq!(meter(&mut a), unselected);
             keys(&mut a, KeyCode::Down, 7);
@@ -281,7 +276,9 @@ mod tests {
     #[test]
     fn the_selection_stays_on_its_line_when_lines_arrive_above() {
         let all = checks();
-        let mut a = with_checks(app(En), all[5..7].to_vec());
+        let mut a = app(En);
+        a.data = crate::model::Data::default();
+        a.set_checks(all[5..7].to_vec(), String::new());
         assert_eq!(a.selected.index(&a.check_ids()), 0);
         // Not moved yet, so the first line is selected, whichever that is.
         a.set_checks(all[4..7].to_vec(), String::new());
@@ -300,26 +297,39 @@ mod tests {
     }
 
     #[test]
+    fn new_lines_never_move_what_the_user_looks_at() {
+        for (w, h) in [(80, 16), (100, 16)] {
+            let all = checks();
+            let mut a = with_checks(app(En), all[1..].to_vec());
+            render(&mut a, w, h);
+            keys(&mut a, KeyCode::Down, 6);
+            let row = |a: &mut App| page(a, w, h).iter().position(|l| l.contains("SSD"));
+            let before = row(&mut a);
+            assert!(before.is_some());
+            a.set_checks(all, String::new());
+            assert_eq!(row(&mut a), before, "{w}x{h}");
+        }
+    }
+
+    #[test]
     fn a_long_list_scrolls_with_the_selection_and_keeps_the_headline() {
         let mut a = with_checks(app(En), checks());
-        let top = screen_lines(&mut a, 80, 16);
-        assert_eq!(top[3], "   2 things need attention");
-        assert_eq!(top[5], "   Needs attention");
+        let top = page(&mut a, 80, 16);
+        assert_eq!(top[0], "2 things need attention");
+        assert!(top[2].starts_with("▲ Cooling"));
         assert!(!top.iter().any(|l| l.contains("System")));
 
         key(&mut a, KeyCode::End);
-        let bottom = screen_lines(&mut a, 80, 16);
-        assert_eq!(bottom[3], "   2 things need attention");
-        assert!(bottom[13].contains("✓ System"), "{bottom:#?}");
-        assert_eq!(bottom[14], "");
-        assert!(bottom[15].contains("q quit"));
+        let bottom = page(&mut a, 80, 16);
+        assert_eq!(bottom[0], "2 things need attention");
+        assert!(bottom.last().is_some_and(|l| l.starts_with("✓ System")), "{bottom:#?}");
 
         keys(&mut a, KeyCode::Up, 20);
-        assert_eq!(screen_lines(&mut a, 80, 16), top);
-    }
-
-    fn screen_lines(a: &mut App, w: u16, h: u16) -> Vec<String> {
-        super::super::fixtures::lines(&render(a, w, h))
+        assert_eq!(page(&mut a, 80, 16), top);
+        key(&mut a, KeyCode::PageDown);
+        assert_ne!(page(&mut a, 80, 16), top);
+        key(&mut a, KeyCode::PageUp);
+        assert_eq!(page(&mut a, 80, 16), top);
     }
 
     #[test]
@@ -329,18 +339,16 @@ mod tests {
             list[0].name = "Pendingin lama".into();
             list[0].sentence = "x".repeat(30);
             list[1].value = "Performance".into();
-            for (w, h) in [(60, 16), (72, 20), (80, 24), (100, 28), (180, 50)] {
+            for (w, h) in [(60, 16), (72, 20), (80, 24), (99, 30), (100, 24), (113, 33), (200, 50)] {
                 let mut a = with_checks(app(lang), list.clone());
-                for line in screen_lines(&mut a, w, h).iter().filter(|l| l.contains('▲') || l.contains('✓'))
-                {
+                let shown = page(&mut a, w, h);
+                let room = usize::from(a.layout().list().width);
+                for line in shown.iter().filter(|l| l.contains('▲') || l.contains('✓')) {
                     let cells: Vec<char> = line.chars().collect();
                     assert_eq!(cells[usize::from(SENTENCE) - 1], ' ', "{line}");
-                    assert!(cells.len() <= usize::from(w) - 3, "{line}");
+                    assert_eq!(cells.len(), room, "values end in one column: {line}");
                     // Between the name column and the value there is always a gap of two.
-                    assert!(
-                        line.trim_end().rsplit_once("  ").is_some_and(|(l, _)| l.chars().count() > 20),
-                        "{line}"
-                    );
+                    assert!(line.rsplit_once("  ").is_some_and(|(l, _)| l.chars().count() > 4), "{line}");
                 }
             }
         }
@@ -350,47 +358,54 @@ mod tests {
     fn nothing_is_claimed_before_the_readings_are_in() {
         let mut a = app(En);
         a.data = crate::model::Data::default();
-        let lines = screen_lines(&mut a, 80, 24);
-        assert_eq!(lines[3], "   Checking…");
-        assert_eq!(lines[23], "   Tab next page    q quit");
+        assert_eq!(page(&mut a, 80, 24)[0], "Checking…");
+        assert_eq!(footer(&mut a, 80, 24), "Tab next page    ? all keys    q quit");
         // Lines appear as they arrive, the headline waits.
         a.set_checks(checks()[..1].to_vec(), "1 thing needs attention".into());
-        let lines = screen_lines(&mut a, 80, 24);
-        assert_eq!(lines[3], "   Checking…");
-        assert!(lines[6].contains("Cooling"));
+        let lines = page(&mut a, 80, 24);
+        assert_eq!(lines[0], "Checking…");
+        assert!(lines[2].contains("Cooling"));
     }
 
     #[test]
-    fn only_the_selected_line_has_a_background_and_no_color_means_none() {
+    fn the_footer_offers_only_what_works_on_this_line() {
         let mut a = with_checks(app(En), checks());
-        let buffer = render(&mut a, 100, 28);
+        let rest = "Tab next page    ? all keys    q quit";
+        assert_eq!(footer(&mut a, 113, 33), format!("↑↓ select    1-4 do it    {rest}"));
+        key(&mut a, KeyCode::Down);
+        assert_eq!(footer(&mut a, 113, 33), format!("↑↓ select    {rest}"));
+        keys(&mut a, KeyCode::Down, 2);
+        assert_eq!(footer(&mut a, 113, 33), format!("↑↓ select    1 do it    {rest}"));
+        key(&mut a, KeyCode::Home);
+        assert_eq!(footer(&mut a, 113, 20), format!("↑↓ select    1-4 do it    → read on    {rest}"));
+        // The numbers are not on the screen in a narrow window.
+        assert_eq!(footer(&mut a, 80, 24), format!("↑↓ select    Enter open    {rest}"));
+        assert!(key(&mut a, KeyCode::Char('1')).is_empty() && a.message().is_none());
+    }
+
+    #[test]
+    fn only_what_is_selected_has_a_background_and_no_color_means_none() {
+        let mut a = with_checks(app(En), checks());
+        let buffer = render(&mut a, 80, 24);
         for (i, cell) in buffer.content.iter().enumerate() {
-            let (x, y) = (i % 100, i / 100);
-            let selected = y == 6 && (2..=97).contains(&x);
-            assert_eq!(cell.bg != Color::Reset, selected, "{x},{y}");
+            let (x, y) = (i % 80, i / 80);
+            let page_name = y == 1 && (2..=11).contains(&x);
+            let line = y == 5 && (2..=77).contains(&x);
+            assert_eq!(cell.bg != Color::Reset, page_name || line, "{x},{y}");
         }
+        assert_eq!(buffer[(2, 5)].symbol(), "▌");
 
         // Without mixed greys the line is one plain bar, whatever colours its texts have.
         for theme in [Theme::PLAIN, Theme::COLOURLESS] {
             a.theme = theme;
-            let buffer = render(&mut a, 100, 28);
-            for x in 2..=97 {
-                let cell = &buffer[(x, 6)];
+            let buffer = render(&mut a, 80, 24);
+            for x in 2..=77 {
+                let cell = &buffer[(x, 5)];
                 assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
                 assert!(cell.modifier.contains(Modifier::REVERSED) && !cell.modifier.contains(Modifier::DIM));
             }
             let coloured = buffer.content.iter().any(|c| c.fg != Color::Reset || c.bg != Color::Reset);
             assert_eq!(coloured, theme == Theme::PLAIN);
         }
-    }
-
-    #[test]
-    fn model_names_are_shortened() {
-        assert_eq!(short_model("ASUS TUF Gaming F15 FX506HC_FX506HC"), "ASUS TUF Gaming F15");
-        assert_eq!(short_model("HP HP EliteBook 840 G8"), "HP EliteBook 840 G8");
-        assert_eq!(short_model("ThinkPad X13"), "ThinkPad X13");
-        assert_eq!(short_model("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), "ABCDEFGHIJKLMNOPQRSTUVW…");
-        assert_eq!(short_model("_"), "");
-        assert_eq!(short_model(""), "");
     }
 }

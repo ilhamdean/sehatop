@@ -4,7 +4,8 @@ use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Modifier, Style};
 
 use super::canvas::Canvas;
-use super::scroll::List;
+use super::drawn::{Click, View};
+use super::scroll::{At, List};
 use super::text::{sentences, width, wrap};
 use crate::model::Release;
 
@@ -40,7 +41,7 @@ pub struct Dialog {
     /// Label of the first button; the second is always "Cancel".
     button: String,
     cancel_chosen: bool,
-    scroll: usize,
+    at: At,
     pub confirm: Confirm,
 }
 
@@ -61,7 +62,7 @@ impl Dialog {
             body: Body::Nothing,
             button: button.to_string(),
             cancel_chosen: false,
-            scroll: 0,
+            at: At::top(),
             confirm,
         }
     }
@@ -83,11 +84,19 @@ impl Dialog {
                 self.cancel_chosen = !self.cancel_chosen;
             }
             code => {
-                let layout = Layout::new(self, window, height);
-                (_, self.scroll) = layout.list().step(code, (0, self.scroll));
+                self.at = Layout::new(self, window, height).list().step(code, self.at);
             }
         }
         Answer::Open
+    }
+
+    /// Choose one of the two buttons.
+    pub fn choose(&mut self, cancel: bool) {
+        self.cancel_chosen = cancel;
+    }
+
+    pub fn scroll(&mut self, rows: isize, window: u16, height: u16) {
+        self.at = Layout::new(self, window, height).list().scroll(self.at, rows);
     }
 }
 
@@ -149,11 +158,12 @@ pub fn draw(dialog: &Dialog, c: &mut Canvas) {
     let (muted, plain) = (c.theme.muted(), Style::new());
     c.clear(left, top, w, h);
     c.frame(left, top, w, h, muted);
+    c.wheel(View::Dialog);
 
     let x = left + PAD;
     let end = left + w - PAD;
     c.put_fit(x, top + 2, &dialog.title, end, plain.add_modifier(Modifier::BOLD));
-    let first = layout.list().first((0, dialog.scroll));
+    let first = layout.list().first(dialog.at);
     let lines = layout.lines.iter().skip(first).take(layout.visible);
     for (y, line) in (top + 3..).zip(lines) {
         let stop = if line.second.is_empty() { end } else { left + DETAIL - 1 };
@@ -163,11 +173,13 @@ pub fn draw(dialog: &Dialog, c: &mut Canvas) {
 
     let y = top + h - 3;
     let styles = if dialog.cancel_chosen { (plain, c.theme.button()) } else { (c.theme.button(), plain) };
-    let after = c.put(x, y, &format!(" {} ", dialog.button), styles.0);
+    let ok = c.put(x, y, &format!(" {} ", dialog.button), styles.0);
+    c.click(x, y, ok - x, Click::Button { cancel: false });
     // Both labels keep their place when the choice moves, so only the colour changes.
-    let after = c.put(after + 1, y, c.lang.t(" Cancel ", " Batal "), styles.1);
+    let after = c.put(ok + 1, y, c.lang.t(" Cancel ", " Batal "), styles.1);
+    c.click(ok + 1, y, after - ok - 1, Click::Button { cancel: true });
     let mut hint = c.lang.t("←→ choose, Enter", "←→ pilih, Enter").to_string();
-    if layout.list().more(0) > 0 {
+    if layout.list().scrolls() {
         hint = format!("{}, {hint}", c.lang.t("↑↓ see all", "↑↓ gulir"));
     }
     if usize::from(after) + 1 + width(&hint) <= end.into() {
@@ -243,7 +255,7 @@ mod tests {
             for code in cancel {
                 assert!(key(&mut a, code).is_empty());
             }
-            assert!(a.dialog.is_none() && a.open.is_some());
+            assert!(a.dialog.is_none() && a.in_pane());
         }
         key(&mut a, KeyCode::Enter);
         keys(&mut a, KeyCode::Tab, 2);

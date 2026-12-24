@@ -1,0 +1,126 @@
+//! The footer: the keys that do something now, and the two that always do.
+
+use ratatui::crossterm::event::KeyCode;
+use ratatui::style::Modifier;
+
+use super::canvas::Canvas;
+use super::drawn::Click;
+use super::text::width;
+use crate::lang::Lang;
+
+/// A key and what it does.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hint {
+    key: String,
+    label: String,
+    /// The same with a click. Not every hint stands for a single key.
+    code: Option<KeyCode>,
+}
+
+const ARROWS: &str = "↑↓";
+
+impl Hint {
+    pub fn new(key: &str, code: KeyCode, label: impl Into<String>) -> Hint {
+        Hint { key: key.into(), label: label.into(), code: Some(code) }
+    }
+
+    pub fn arrows(label: &str) -> Hint {
+        Hint { key: ARROWS.into(), label: label.into(), code: None }
+    }
+
+    /// "1-4 do it", for the actions that have a number.
+    pub fn numbers(count: usize, lang: Lang) -> Option<Hint> {
+        let label = lang.t("do it", "jalankan").to_string();
+        match count.min(9) {
+            0 => None,
+            1 => Some(Hint { key: "1".into(), label, code: Some(KeyCode::Char('1')) }),
+            last => Some(Hint { key: format!("1-{last}"), label, code: None }),
+        }
+    }
+
+    pub fn back(lang: Lang) -> Hint {
+        Hint::new("Esc", KeyCode::Esc, lang.t("back", "kembali"))
+    }
+
+    pub fn next_page(lang: Lang) -> Hint {
+        Hint::new("Tab", KeyCode::Tab, lang.t("next page", "halaman lain"))
+    }
+
+    fn width(&self) -> usize {
+        width(&self.key) + 1 + width(&self.label)
+    }
+}
+
+/// Put these into one line of `room` cells, together with the two that are always there. Narrow
+/// windows get smaller gaps first, then fewer hints: what is easiest to guess goes first.
+fn fitting(mut hints: Vec<Hint>, room: usize, lang: Lang) -> (Vec<Hint>, u16) {
+    let fixed = [
+        Hint::new("?", KeyCode::Char('?'), lang.t("all keys", "semua tombol")),
+        Hint::new("q", KeyCode::Char('q'), lang.t("quit", "keluar")),
+    ];
+    loop {
+        let text: usize = hints.iter().chain(&fixed).map(Hint::width).sum();
+        let gaps = hints.len() + fixed.len() - 1;
+        let gap = (2..=4).rev().find(|gap| text + gaps * gap <= room);
+        if gap.is_some() || hints.is_empty() {
+            hints.extend(fixed);
+            return (hints, gap.unwrap_or(2) as u16);
+        }
+        let easy = |key: &str| hints.iter().position(|hint| hint.key == key);
+        hints.remove(easy("Tab").or(easy(ARROWS)).unwrap_or(hints.len() - 1));
+    }
+}
+
+pub fn draw(c: &mut Canvas, hints: Vec<Hint>) {
+    let (hints, gap) = fitting(hints, c.width().into(), c.lang);
+    let mut x = 0;
+    for hint in hints {
+        let after = c.put(x, 0, &hint.key, c.theme.blue().add_modifier(Modifier::BOLD));
+        let end = c.put(after + 1, 0, &hint.label, c.theme.muted());
+        if let Some(code) = hint.code {
+            c.click(x, 0, end - x, Click::Key(code));
+        } else if hint.key == ARROWS {
+            c.click(x, 0, 1, Click::Key(KeyCode::Up));
+            c.click(x + 1, 0, 1, Click::Key(KeyCode::Down));
+        }
+        x = end + gap;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lang::Lang::{En, Id};
+
+    fn shown(room: usize, lang: Lang) -> Vec<String> {
+        let hints = vec![
+            Hint::arrows(lang.t("select", "pilih")),
+            Hint::new("Enter", KeyCode::Enter, lang.t("do it", "jalankan")),
+            Hint::back(lang),
+            Hint::next_page(lang),
+        ];
+        let (hints, gap) = fitting(hints, room, lang);
+        let used: usize = hints.iter().map(Hint::width).sum();
+        let used = used + (hints.len() - 1) * usize::from(gap);
+        assert!(used <= room || hints.len() == 2, "{used} of {room}");
+        hints.into_iter().map(|hint| hint.key).collect()
+    }
+
+    #[test]
+    fn narrow_windows_keep_the_way_out_and_drop_what_is_easy_to_guess() {
+        assert_eq!(shown(100, En), ["↑↓", "Enter", "Esc", "Tab", "?", "q"]);
+        assert_eq!(shown(60, En), ["↑↓", "Enter", "Esc", "?", "q"]);
+        // The smallest window has 53 columns.
+        assert_eq!(shown(53, En), ["↑↓", "Enter", "Esc", "?", "q"]);
+        assert_eq!(shown(53, Id), ["Enter", "Esc", "?", "q"]);
+        for lang in [En, Id] {
+            assert_eq!(shown(10, lang), ["?", "q"], "always there");
+        }
+    }
+
+    #[test]
+    fn a_single_action_has_no_range() {
+        let key = |count| Hint::numbers(count, En).map(|hint| hint.key);
+        assert_eq!([0, 1, 4, 12].map(key), [None, Some("1".into()), Some("1-4".into()), Some("1-9".into())]);
+    }
+}

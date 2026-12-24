@@ -1,12 +1,16 @@
 //! The Clean up page: what takes up space, what will be freed, and the cleaning itself.
 
 use ratatui::crossterm::event::KeyCode;
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
-use super::app::{Effect, Selection};
-use super::canvas::{Canvas, Hint, LEFT, message_row, right_edge};
+use super::app::Effect;
+use super::canvas::Canvas;
 use super::dialog::{Confirm, Dialog};
+use super::drawn::{Click, View};
+use super::hint::Hint;
 use super::scroll::List;
+use super::selection::Selection;
 use super::text::{fit, width};
 use crate::clean::{CleanEvent, Item, ORDER, ScanEvent, Work};
 use crate::lang::Lang;
@@ -14,9 +18,11 @@ use crate::model::Space;
 use crate::util::tilde;
 
 /// First row of the list, and the columns of a line after its box.
-const TOP: u16 = 7;
-const NAME: u16 = 7;
-const NOTE: u16 = 27;
+const TOP: u16 = 4;
+const NAME: u16 = 4;
+const NOTE: u16 = 24;
+/// Cells of the box, "[x]".
+const BOX: u16 = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 enum State {
@@ -62,8 +68,6 @@ struct Run {
 pub struct CleanUp {
     lines: Vec<Line>,
     selected: Selection,
-    /// Rows scrolled past the last line that can be ticked.
-    extra: usize,
     scan_started: bool,
     scanning: bool,
     run: Option<Run>,
@@ -129,6 +133,7 @@ impl CleanUp {
             }
             ScanEvent::Item(item) => item,
         };
+        let before = self.selected_row();
         match self.lines.iter_mut().find(|l| l.item.key == item.key) {
             // Its size is part of a run or of a result now.
             Some(line) if line.state != State::Here => {}
@@ -145,7 +150,16 @@ impl CleanUp {
                 self.lines.insert(at, Line { item, ticked, touched: false, state: State::Here });
             }
         }
+        let row = self.selected_row();
         self.selected.follow(&self.keys());
+        self.selected.shift(before, row);
+    }
+
+    /// The row of the selected line.
+    fn selected_row(&self) -> usize {
+        let key = self.selected_line().map(|l| l.item.key);
+        let rows = self.rows(Lang::En);
+        rows.iter().position(|r| matches!(r, Row::Line(l) if Some(l.item.key) == key)).unwrap_or(0)
     }
 
     /// Lines to show. What takes no space is not worth a line.
@@ -185,17 +199,17 @@ impl CleanUp {
 
     /// Tick or untick the selected line. `false` when its size isn't known yet. A line that is out
     /// of view is shown first: nothing may change where nobody sees it.
-    pub fn toggle(&mut self, height: u16) -> bool {
-        let line = self.selected.index(&self.keys());
-        let list = list(&self.rows(Lang::En), height);
-        if !list.shows((line, self.extra)) {
-            self.extra = list.reveal(line).1;
+    pub fn toggle(&mut self, area: Rect) -> bool {
+        let keys = self.keys();
+        let at = self.selected.at(&keys);
+        let list = self.list(area);
+        if !list.shows(at, at.line) {
+            self.selected.go(&keys, list.reveal(at, at.line));
             return true;
         }
         let Some(key) = self.selected_line().map(|l| l.item.key) else { return true };
         // From now on this is the user's line, so it stays selected when lines arrive above it.
-        let keys = self.keys();
-        self.selected.set(&keys, self.selected.index(&keys));
+        self.selected.pin(&keys);
         let Some(line) = self.lines.iter_mut().find(|l| l.item.key == key) else { return true };
         if line.item.size.is_none() {
             return false;
@@ -205,14 +219,21 @@ impl CleanUp {
         true
     }
 
-    pub fn on_key(&mut self, code: KeyCode, height: u16) {
+    pub fn on_key(&mut self, code: KeyCode, area: Rect) {
         let keys = self.keys();
-        let now = self.selected.index(&keys);
-        let (next, extra) = list(&self.rows(Lang::En), height).step(code, (now, self.extra));
-        if next != now {
-            self.selected.set(&keys, next);
-        }
-        self.extra = extra;
+        self.selected.go(&keys, self.list(area).step(code, self.selected.at(&keys)));
+    }
+
+    /// Select the line with this number among those that can be selected.
+    pub fn select(&mut self, index: usize, area: Rect) {
+        let keys = self.keys();
+        self.selected.go(&keys, self.list(area).pick(self.selected.at(&keys), index));
+        self.selected.pin(&keys);
+    }
+
+    pub fn scroll(&mut self, rows: isize, area: Rect) {
+        let keys = self.keys();
+        self.selected.go(&keys, self.list(area).scroll(self.selected.at(&keys), rows));
     }
 
     pub fn dialog(&self, lang: Lang) -> Dialog {
@@ -276,7 +297,6 @@ impl CleanUp {
             line.state = State::Here;
         }
         self.freed = None;
-        self.extra = 0;
         run.waiting = background.is_empty();
         self.run = Some(run);
         if background.is_empty() { self.ask_password() } else { vec![Effect::Clean(background)] }
@@ -344,11 +364,11 @@ impl CleanUp {
         std::mem::take(&mut self.just_finished)
     }
 
-    /// The error on the selected line, when the line is too short for it.
-    pub fn selected_error(&self, window: u16) -> Option<&str> {
+    /// The error on the selected line, when the line is too short for it. `room` is its width.
+    pub fn selected_error(&self, room: u16) -> Option<&str> {
         let line = self.selected_line().filter(|_| !self.cleaning())?;
         // Two blanks and "measuring…" is the most that can stand behind the note.
-        let room = right_edge(window).saturating_sub(NOTE + 12);
+        let room = room.saturating_sub(NOTE + 12);
         match &line.state {
             State::Failed(why) if width(why) > room.into() => Some(why),
             _ => None,
@@ -375,44 +395,52 @@ impl CleanUp {
         rows
     }
 
-    pub fn hints(&self, lang: Lang, height: u16) -> Vec<Hint> {
-        let next = ("Tab", lang.t("next page", "halaman lain"));
+    fn list(&self, area: Rect) -> List {
+        list(&self.rows(Lang::En), area.height)
+    }
+
+    pub fn hints(&self, lang: Lang, area: Rect) -> Vec<Hint> {
         let mut hints = Vec::new();
         if self.waiting() {
-            hints.push(("Enter", lang.t("go on", "lanjutkan")));
+            hints.push(Hint::new("Enter", KeyCode::Enter, lang.t("go on", "lanjutkan")));
         } else if self.cleaning() {
-            return vec![next];
+            // Nothing to choose until it is done.
         } else if self.has_selectable() {
-            hints.push(("↑↓", lang.t("select", "pilih")));
-            hints.push((lang.t("Space", "Spasi"), lang.t("tick", "centang")));
-            hints.push(("Enter", lang.t("clean", "bersihkan")));
-        } else if list(&self.rows(lang), height).more(0) > 0 {
-            hints.push(("↑↓", lang.t("scroll", "gulir")));
+            let space = lang.t("Space", "Spasi");
+            hints.push(Hint::arrows(lang.t("select", "pilih")));
+            hints.push(Hint::new(space, KeyCode::Char(' '), lang.t("tick", "centang")));
+            hints.push(Hint::new("Enter", KeyCode::Enter, lang.t("clean", "bersihkan")));
+        } else if self.list(area).scrolls() {
+            hints.push(Hint::arrows(lang.t("scroll", "gulir")));
         }
-        hints.push(next);
-        hints.push(("q", lang.t("quit", "keluar")));
+        hints.push(Hint::next_page(lang));
         hints
     }
 
     pub fn draw(&self, c: &mut Canvas, disk: Option<Space>) {
+        c.wheel(View::List);
         self.draw_summary(c, disk);
         let rows = self.rows(c.lang);
-        let height = space(c.height());
         let list = list(&rows, c.height());
+        let keys = self.keys();
         // During a run the line that is being cleaned stays in view, afterwards the selection.
         let selected = self.selected_line().map(|l| l.item.key).filter(|_| !self.cleaning());
         let working = rows.iter().position(|r| matches!(r, Row::Line(l) if l.state == State::Cleaning));
         let first = match working {
             Some(row) => list.around(row),
-            None => list.first((self.selected.index(&self.keys()), self.extra)),
+            None => list.first(self.selected.at(&keys)),
         };
-        for (y, row) in (TOP..).zip(rows.iter().skip(first).take(height)) {
+        for (y, row) in (TOP..).zip(rows.iter().skip(first).take(space(c.height()))) {
             match row {
                 Row::Blank => {}
                 Row::Title(text) => c.title(y, text),
                 Row::Line(line) => {
-                    let selected = selected == Some(line.item.key);
-                    draw_line(c, y, line, selected);
+                    draw_line(c, y, line, selected == Some(line.item.key));
+                    let index = keys.iter().position(|key| *key == line.item.key);
+                    if let Some(index) = index.filter(|_| !self.cleaning()) {
+                        c.click_lines(y, 1, Click::Line(index));
+                        c.click(0, y, BOX, Click::Tick(index));
+                    }
                 }
             }
         }
@@ -437,7 +465,7 @@ impl CleanUp {
         } else {
             lang.t("Nothing to clean", "Tidak ada yang perlu dibersihkan").into()
         };
-        let Some(disk) = disk else { return c.headline(3, &headline, "", Style::new()) };
+        let Some(disk) = disk else { return c.headline(&headline, Style::new(), "", Style::new()) };
         let free = lang.size(disk.free);
         let aside = if total > 0 {
             let after = lang.size(disk.free.saturating_add(total));
@@ -445,7 +473,7 @@ impl CleanUp {
         } else {
             lang.t(format!("{free} free now"), format!("sisa disk {free}"))
         };
-        c.headline(3, &headline, &aside, Style::new());
+        c.headline(&headline, Style::new(), &aside, c.theme.muted());
         draw_bar(c, disk, total);
     }
 }
@@ -453,20 +481,20 @@ impl CleanUp {
 /// Used, about to be freed, and free, as one thin line with labels below.
 fn draw_bar(c: &mut Canvas, disk: Space, total: u64) {
     let (theme, lang) = (c.theme, c.lang);
-    let cells = c.right_edge().saturating_sub(LEFT);
+    let cells = c.width();
     // Used and free for normal users, the way `df` counts it; reserved blocks belong to neither.
     let all = (disk.used as f64 + disk.free as f64).max(1.0);
     let part = |bytes: u64| (f64::from(cells) * bytes as f64 / all).round() as u16;
     let used = part(disk.used.saturating_sub(total)).min(cells);
     let freed = part(total.min(disk.used)).min(cells - used);
-    c.put_times(LEFT, 4, "━", used, theme.used());
-    c.put_times(LEFT + used, 4, theme.freed_cell(), freed, theme.green());
-    c.put_times(LEFT + used + freed, 4, theme.rest_cell(), cells - used - freed, theme.rest());
-    let end = c.put(LEFT, 5, lang.t("used", "terpakai"), theme.muted());
+    c.put_times(0, 1, "━", used, theme.used());
+    c.put_times(used, 1, theme.freed_cell(), freed, theme.green());
+    c.put_times(used + freed, 1, theme.rest_cell(), cells - used - freed, theme.rest());
+    let end = c.put(0, 2, lang.t("used", "terpakai"), theme.muted());
     if freed > 0 {
         let label = lang.t("freed", "dikosongkan");
-        let last = c.right_edge().saturating_sub(width(label) as u16);
-        c.put((LEFT + used).min(last).max(end + 2), 5, label, theme.green());
+        let last = cells.saturating_sub(width(label) as u16);
+        c.put(used.min(last).max(end + 2), 2, label, theme.green());
     }
 }
 
@@ -476,7 +504,7 @@ fn draw_line(c: &mut Canvas, y: u16, line: &Line, selected: bool) {
     let bold = |style: Style, on: bool| if on { style.add_modifier(Modifier::BOLD) } else { style };
     if line.cleanable() {
         let ticked = line.state == State::Done || (line.ticked && line.item.size.is_some());
-        let x = c.put(LEFT, y, "[", muted);
+        let x = c.put(0, y, "[", muted);
         let x = c.put(x, y, if ticked { "x" } else { " " }, bold(theme.green(), true));
         c.put(x, y, "]", muted);
     }
@@ -486,7 +514,7 @@ fn draw_line(c: &mut Canvas, y: u16, line: &Line, selected: bool) {
         Some(bytes) => (lang.size(bytes), plain),
         None => (lang.t("measuring…", "menghitung…").to_string(), muted),
     };
-    let end = c.put_right(c.right_edge(), y, &fit(&size, 12), style).saturating_sub(2);
+    let end = c.put_right(c.width(), y, &fit(&size, 12), style).saturating_sub(2);
     let (note, style) = match &line.state {
         State::Here => (line.item.note.as_str(), muted),
         State::Cleaning => (lang.t("cleaning…", "membersihkan…"), theme.blue()),
@@ -495,28 +523,29 @@ fn draw_line(c: &mut Canvas, y: u16, line: &Line, selected: bool) {
     };
     c.put_fit(NOTE, y, note, end, style);
     if selected {
-        c.select(y);
+        c.select(y, 1, true);
     }
 }
 
 fn space(height: u16) -> usize {
-    message_row(height).saturating_sub(TOP).into()
+    height.saturating_sub(TOP).into()
 }
 
 fn list(rows: &[Row], height: u16) -> List {
     let lines = rows.iter().enumerate().filter(|(_, row)| matches!(row, Row::Line(l) if l.selectable()));
-    List::new(rows.len(), space(height), lines.map(|(y, _)| y).collect())
+    List::new(rows.len(), space(height), lines.map(|(y, _)| y..y + 1).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::app::{App, Event, Page};
-    use super::super::fixtures::{app, item, items, key, keys, lines, render, screen};
+    use super::super::fixtures::{self, app, item, items, key, keys, lines, mouse, render, screen};
     use super::super::theme::Theme;
     use super::*;
     use crate::clean::Job;
     use crate::lang::Lang::{En, Id};
     use crate::model::Reading;
+    use ratatui::crossterm::event::MouseEventKind;
 
     /// The Clean up page with these lines, all of them already sent.
     fn opened(lang: Lang, items: Vec<Item>) -> App {
@@ -530,7 +559,15 @@ mod tests {
     }
 
     fn page(a: &mut App) -> Vec<String> {
-        lines(&render(a, 100, 28))
+        fixtures::page(a, 100, 28)
+    }
+
+    fn bar(a: &mut App) -> String {
+        fixtures::bar(a, 100, 28)
+    }
+
+    fn footer(a: &mut App) -> String {
+        fixtures::footer(a, 100, 28)
     }
 
     #[test]
@@ -538,34 +575,34 @@ mod tests {
         assert_eq!(
             screen(opened(En, items()), 100, 28),
             "
-   Health    Clean up    History                                              ASUS TUF Gaming F15
-             ────────
 
-   28.6 GB will be freed                                            109 GB free now, 138 GB after
-   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-   used                                                              freed
-
-   Safe to clean
-   [x] Rust build output   Rebuilt on the next build                                      14.1 GB
-   [x] Docker build cache  Rebuilt on the next build                                      10.7 GB
-   [ ] Docker images       Gone until downloaded or built again                            8.4 GB
-   [ ] System logs         Old logs are gone for good                                      5.4 GB
-   [x] Go build cache      Rebuilt automatically                                           3.8 GB
-
-   Check these yourself, not deleted from here
-       Flatpak apps        Remove unused ones in your app store                           15.6 GB
-       Steam               Remove games in Steam                                       measuring…
-       Docker volumes      May hold databases from old projects                            7.3 GB
+    Health     Clean up     History                                           ASUS TUF Gaming F15
 
 
+    28.6 GB will be freed                                           109 GB free now, 138 GB after
+    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    used                                                             freed
 
+    Safe to clean
+  ▌ [x] Rust build output   Rebuilt on the next build                                     14.1 GB
+    [x] Docker build cache  Rebuilt on the next build                                     10.7 GB
+    [ ] Docker images       Gone until downloaded or built again                           8.4 GB
+    [ ] System logs         Old logs are gone for good                                     5.4 GB
+    [x] Go build cache      Rebuilt automatically                                          3.8 GB
+
+    Check these yourself, not deleted from here
+        Flatpak apps        Remove unused ones in your app store                          15.6 GB
+        Steam               Remove games in Steam                                      measuring…
+        Docker volumes      May hold databases from old projects                           7.3 GB
 
 
 
 
 
 
-   ↑↓ select    Space tick    Enter clean    Tab next page    q quit
+
+    ↑↓ select    Space tick    Enter clean    Tab next page    ? all keys    q quit
+
 "
         );
     }
@@ -574,9 +611,9 @@ mod tests {
     fn without_colour_the_parts_of_the_bar_have_different_shapes() {
         let mut a = opened(En, items());
         a.theme = Theme::COLOURLESS;
-        let bar = page(&mut a)[4].trim().to_string();
+        let bar = page(&mut a)[1].trim().to_string();
         let parts = ["━", "═", "─"].map(|cell| bar.matches(cell).count());
-        assert_eq!(parts.iter().sum::<usize>(), 94, "{bar}");
+        assert_eq!(parts.iter().sum::<usize>(), 93, "{bar}");
         assert!(parts.iter().all(|n| *n > 0), "{bar}");
         assert!(bar.starts_with('━') && bar.ends_with('─'), "{bar}");
     }
@@ -585,22 +622,24 @@ mod tests {
     fn the_question_looks_like_the_design() {
         let mut a = opened(En, items());
         key(&mut a, KeyCode::Enter);
-        let shown = page(&mut a)[7..20].join("\n");
+        let shown = page(&mut a)[1..16].join("\n");
         assert_eq!(
             shown,
-            "   Safe to clean╭──────────────────────────────────────────────────────────────────╮
-   [x] Rust buil│                                                                  │      14.1 GB
-   [x] Docker bu│  Clean 28.6 GB?                                                  │      10.7 GB
-   [ ] Docker im│  All of it can be rebuilt. Your project files stay as they are.  │       8.4 GB
-   [ ] System lo│                                                                  │       5.4 GB
-   [x] Go build │  Rust build output   delete the target folder                    │       3.8 GB
-                │  Docker build cache  docker builder prune -a -f                  │
-   Check these y│  Go build cache      go clean -cache                             │
-       Flatpak a│                                                                  │      15.6 GB
-       Steam    │                                                                  │   measuring…
-       Docker vo│   Clean   Cancel                               ←→ choose, Enter  │       7.3 GB
-                │                                                                  │
-                ╰──────────────────────────────────────────────────────────────────╯"
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+used                                                             freed
+            ╭──────────────────────────────────────────────────────────────────╮
+Safe to clea│                                                                  │
+[x] Rust bui│  Clean 28.6 GB?                                                  │      14.1 GB
+[x] Docker b│  All of it can be rebuilt. Your project files stay as they are.  │      10.7 GB
+[ ] Docker i│                                                                  │       8.4 GB
+[ ] System l│  Rust build output   delete the target folder                    │       5.4 GB
+[x] Go build│  Docker build cache  docker builder prune -a -f                  │       3.8 GB
+            │  Go build cache      go clean -cache                             │
+Check these │                                                                  │
+    Flatpak │                                                                  │      15.6 GB
+    Steam   │   Clean   Cancel                               ←→ choose, Enter  │   measuring…
+    Docker v│                                                                  │       7.3 GB
+            ╰──────────────────────────────────────────────────────────────────╯"
         );
     }
 
@@ -698,40 +737,40 @@ mod tests {
     fn ticks_change_the_total() {
         let mut a = opened(En, items());
         key(&mut a, KeyCode::Char(' '));
-        assert!(page(&mut a)[3].starts_with("   14.5 GB will be freed"));
-        assert!(page(&mut a)[8].starts_with("   [ ] Rust build output"));
+        assert!(page(&mut a)[0].starts_with("14.5 GB will be freed"));
+        assert!(page(&mut a)[5].starts_with("[ ] Rust build output"));
         keys(&mut a, KeyCode::Down, 1);
         key(&mut a, KeyCode::Char(' '));
         key(&mut a, KeyCode::End);
         key(&mut a, KeyCode::Char(' '));
         // While sizes are still coming in, one of them may tick its line.
-        assert!(page(&mut a)[3].starts_with("   Measuring…"));
+        assert!(page(&mut a)[0].starts_with("Measuring…"));
         a.on_event(Event::Scan(ScanEvent::Done));
         let shown = page(&mut a);
-        assert!(shown[3].starts_with("   Nothing is ticked"));
-        assert!(shown[3].ends_with("109 GB free now"));
-        assert_eq!(shown[5], "   used");
+        assert!(shown[0].starts_with("Nothing is ticked"));
+        assert!(shown[0].ends_with("109 GB free now"));
+        assert_eq!(shown[2], "used");
         // Nothing to ask then.
         assert!(key(&mut a, KeyCode::Enter).is_empty());
         assert!(a.dialog.is_none());
-        assert_eq!(page(&mut a)[26], "   Tick something with Space first");
+        assert_eq!(bar(&mut a), "Tick something with Space first");
     }
 
     #[test]
     fn a_late_size_ticks_its_line_unless_the_user_did_something_else() {
         let mut a = opened(En, vec![item("rust", None, true), item("go", Some(10), true)]);
-        assert!(page(&mut a)[8].starts_with("   [ ]"), "an unknown size can't be ticked yet");
+        assert!(page(&mut a)[5].starts_with("[ ]"), "an unknown size can't be ticked yet");
         key(&mut a, KeyCode::Char(' '));
-        assert_eq!(page(&mut a)[26], "   Still measuring this one");
+        assert_eq!(bar(&mut a), "Still measuring this one");
         a.on_event(Event::Scan(ScanEvent::Item(item("rust", Some(5_000_000_000), true))));
-        assert!(page(&mut a)[8].starts_with("   [x]"));
-        assert!(page(&mut a)[3].starts_with("   5.0 GB will be freed"));
+        assert!(page(&mut a)[5].starts_with("[x]"));
+        assert!(page(&mut a)[0].starts_with("5.0 GB will be freed"));
 
         // Unticked by the user: a corrected size must not tick it again.
         key(&mut a, KeyCode::Char(' '));
         a.on_event(Event::Scan(ScanEvent::Item(item("rust", Some(6_000_000_000), true))));
-        assert!(page(&mut a)[8].starts_with("   [ ]"));
-        assert!(page(&mut a)[8].ends_with("6.0 GB"));
+        assert!(page(&mut a)[5].starts_with("[ ]"));
+        assert!(page(&mut a)[5].ends_with("6.0 GB"));
     }
 
     #[test]
@@ -744,17 +783,17 @@ mod tests {
         assert!(!page(&mut a).iter().any(|l| l.contains("rust ")));
         a.on_event(Event::Scan(ScanEvent::Item(item("go", Some(3_000_000_000), false))));
         key(&mut a, KeyCode::Char(' '));
-        assert!(page(&mut a)[3].starts_with("   3.0 GB will be freed"), "go is still selected");
+        assert!(page(&mut a)[0].starts_with("3.0 GB will be freed"), "go is still selected");
     }
 
     #[test]
     fn a_tidy_laptop_has_nothing_to_clean() {
-        for (lang, text) in [(En, "   Nothing to clean"), (Id, "   Tidak ada yang perlu dibersihkan")] {
+        for (lang, text) in [(En, "Nothing to clean"), (Id, "Tidak ada yang perlu dibersihkan")] {
             let mut a = opened(lang, vec![item("go", Some(0), true)]);
-            assert!(page(&mut a)[3].starts_with(lang.t("   Measuring…", "   Menghitung…")));
+            assert!(page(&mut a)[0].starts_with(lang.t("Measuring…", "Menghitung…")));
             a.on_event(Event::Scan(ScanEvent::Done));
-            assert!(page(&mut a)[3].starts_with(text));
-            assert!(!page(&mut a)[27].contains("Enter"));
+            assert!(page(&mut a)[0].starts_with(text));
+            assert!(!footer(&mut a).contains("Enter"));
             assert!(key(&mut a, KeyCode::Enter).is_empty() && a.dialog.is_none());
         }
     }
@@ -777,18 +816,18 @@ mod tests {
         assert_eq!(sent.iter().map(|i| i.key).collect::<Vec<_>>(), ["rust", "docker-build", "go"]);
 
         a.on_event(Event::Clean(CleanEvent::Started("rust")));
-        assert!(page(&mut a)[8].contains("[x] Rust build output   cleaning…"));
+        assert!(page(&mut a)[5].contains("[x] Rust build output   cleaning…"));
         // No second run, no page of its own, and no way out in the middle of it.
         assert!(key(&mut a, KeyCode::Enter).is_empty() && a.dialog.is_none());
         assert!(key(&mut a, KeyCode::Char('q')).is_empty());
-        assert_eq!(page(&mut a)[26], "   Still cleaning, please wait");
-        assert_eq!(page(&mut a)[27], "   Tab next page");
+        assert_eq!(bar(&mut a), "Still cleaning, please wait");
+        assert_eq!(footer(&mut a), "Tab next page    ? all keys    q quit");
         key(&mut a, KeyCode::Tab);
         assert_eq!(a.page, Page::History);
         a.on_event(Event::Clean(CleanEvent::Finished("rust", Ok(()))));
         key(&mut a, KeyCode::BackTab);
-        assert!(page(&mut a)[8].contains("[x] Rust build output   done"));
-        assert!(page(&mut a)[3].starts_with("   34.0 GB will be freed"));
+        assert!(page(&mut a)[5].contains("[x] Rust build output   done"));
+        assert!(page(&mut a)[0].starts_with("34.0 GB will be freed"));
 
         a.on_event(Event::Clean(CleanEvent::Finished("docker-build", Err("Docker is not running".into()))));
         a.on_event(Event::Clean(CleanEvent::Finished("go", Ok(()))));
@@ -802,9 +841,9 @@ mod tests {
         assert_eq!(a.on_event(Event::CleanedInTerminal(vec![("journal", Ok(()))])), [Effect::Read]);
         let shown = page(&mut a);
         // 14.1 + 3.8 + 5.4; the line that failed doesn't count.
-        assert!(shown[3].starts_with("   23.3 GB freed"), "{shown:#?}");
-        assert!(shown[9].starts_with("   [ ] Docker build cache  Docker is not running"));
-        assert!(shown[11].contains("[x] System logs         done"));
+        assert!(shown[0].starts_with("23.3 GB freed"), "{shown:#?}");
+        assert!(shown[6].starts_with("[ ] Docker build cache  Docker is not running"));
+        assert!(shown[8].contains("[x] System logs         done"));
         assert_eq!(key(&mut a, KeyCode::Char('q')), [Effect::Quit]);
     }
 
@@ -831,47 +870,47 @@ mod tests {
         disk.root = Some(Space { total: 493, used: 322_400_000_000, free: 137_600_000_000, pct: 70.0 });
         a.on_event(Event::Reading(Reading::Disk(disk)));
         let shown = page(&mut a);
-        assert!(shown[3].starts_with("   28.6 GB freed") && shown[3].ends_with("138 GB free now"));
-        assert!(shown[11].starts_with("   [ ] System logs         Stopped, or ended with an error"));
+        assert!(shown[0].starts_with("28.6 GB freed") && shown[0].ends_with("138 GB free now"));
+        assert!(shown[8].starts_with("[ ] System logs         Stopped, or ended with an error"));
         // Finished lines can't be selected again: the first line that is left are the images.
         key(&mut a, KeyCode::Home);
         key(&mut a, KeyCode::Char(' '));
         let shown = page(&mut a);
-        assert!(shown[3].starts_with("   8.4 GB will be freed"), "{shown:#?}");
-        assert!(shown[10].starts_with("   [x] Docker images"));
+        assert!(shown[0].starts_with("8.4 GB will be freed"), "{shown:#?}");
+        assert!(shown[7].starts_with("[x] Docker images"));
     }
 
     #[test]
     fn the_footer_only_offers_keys_that_do_something() {
-        let all = "   ↑↓ select    Space tick    Enter clean    Tab next page    q quit";
+        let all = "↑↓ select    Space tick    Enter clean    Tab next page    ? all keys    q quit";
         let mut a = opened(En, vec![item("rust", Some(9), true), item("go", Some(8), true)]);
         a.on_event(Event::Scan(ScanEvent::Done));
-        assert_eq!(page(&mut a)[27], all);
+        assert_eq!(footer(&mut a), all);
         key(&mut a, KeyCode::Enter);
         key(&mut a, KeyCode::Enter);
         a.on_event(Event::Clean(CleanEvent::Finished("rust", Ok(()))));
         a.on_event(Event::Clean(CleanEvent::Finished("go", Err("go is not running".into()))));
         a.on_event(Event::Clean(CleanEvent::AllDone));
         // The line that failed can be tried again.
-        assert_eq!(page(&mut a)[27], all);
+        assert_eq!(footer(&mut a), all);
         key(&mut a, KeyCode::Char(' '));
         key(&mut a, KeyCode::Enter);
         key(&mut a, KeyCode::Enter);
         a.on_event(Event::Clean(CleanEvent::Finished("go", Ok(()))));
         a.on_event(Event::Clean(CleanEvent::AllDone));
-        assert_eq!(page(&mut a)[27], "   Tab next page    q quit");
+        assert_eq!(footer(&mut a), "Tab next page    ? all keys    q quit");
         assert!(key(&mut a, KeyCode::Char(' ')).is_empty() && key(&mut a, KeyCode::Enter).is_empty());
-        assert!(a.dialog.is_none() && page(&mut a)[26].is_empty());
+        assert!(a.dialog.is_none() && bar(&mut a).is_empty());
 
         // Without a line to select the page can still be too long for the window.
         let look: Vec<Item> = items().into_iter().filter(|i| i.job.is_none()).cycle().take(3).collect();
         let mut a = opened(En, look);
         a.on_event(Event::Scan(ScanEvent::Done));
-        assert_eq!(page(&mut a)[27], "   Tab next page    q quit");
-        for key in ["models", "playwright", "downloads", "docker-containers"] {
+        assert_eq!(footer(&mut a), "Tab next page    ? all keys    q quit");
+        for key in ["models", "playwright", "downloads", "docker-containers", "trash"] {
             a.on_event(Event::Scan(ScanEvent::Item(Item { job: None, ..item(key, Some(9), false) })));
         }
-        assert_eq!(lines(&render(&mut a, 60, 16))[15], "   ↑↓ scroll    Tab next page    q quit");
+        assert_eq!(fixtures::footer(&mut a, 60, 16), "↑↓ scroll    Tab next page    ? all keys    q quit");
     }
 
     #[test]
@@ -894,12 +933,12 @@ mod tests {
     fn the_password_is_only_asked_while_the_user_is_on_this_page() {
         let sudo = Effect::CleanInTerminal(vec![("journal", "sudo journalctl --vacuum-size=200M".into())]);
         let (a, _) = cleaning();
-        let mut a = super::super::fixtures::with_checks(a, super::super::fixtures::checks());
-        assert_eq!(page(&mut a)[26], "   It asks for your password at the end");
+        let mut a = fixtures::with_checks(a, fixtures::checks());
+        assert_eq!(bar(&mut a), "It asks for your password at the end");
         key(&mut a, KeyCode::BackTab);
         assert_eq!(a.page, Page::Health);
         assert!(a.on_event(Event::Clean(CleanEvent::AllDone)).is_empty(), "no prompt over another page");
-        assert_eq!(page(&mut a)[26], "   Cleaning needs your password, open Clean up");
+        assert_eq!(bar(&mut a), "Cleaning needs your password, open Clean up");
 
         // Nothing is running, so a test can start, and it isn't interrupted either.
         for code in [KeyCode::Enter, KeyCode::Char('4')] {
@@ -910,13 +949,12 @@ mod tests {
         assert!(a.on_event(Event::StressDone(None)).is_empty());
 
         assert!(key(&mut a, KeyCode::Tab).is_empty(), "the prompt doesn't jump at somebody passing by");
-        let shown = page(&mut a);
-        assert_eq!(shown[26], "   The last step needs your password, press Enter");
-        assert_eq!(shown[27], "   Enter go on    Tab next page    q quit");
+        assert_eq!(bar(&mut a), "The last step needs your password, press Enter");
+        assert_eq!(footer(&mut a), "Enter go on    Tab next page    ? all keys    q quit");
         assert_eq!(key(&mut a, KeyCode::Enter), [sudo]);
         assert!(key(&mut a, KeyCode::Enter).is_empty(), "only once");
         a.on_event(Event::CleanedInTerminal(vec![("journal", Ok(()))]));
-        assert!(page(&mut a)[3].starts_with("   5.4 GB freed"));
+        assert!(page(&mut a)[0].starts_with("5.4 GB freed"));
 
         // Somebody who wants to leave instead can do that.
         let (mut a, _) = cleaning();
@@ -934,20 +972,20 @@ mod tests {
         key(&mut a, KeyCode::Enter);
         a.on_event(Event::Clean(CleanEvent::Finished("rust", Err(why.into()))));
         a.on_event(Event::Clean(CleanEvent::AllDone));
-        let shown = lines(&render(&mut a, 80, 24));
-        assert!(shown[8].contains("…  9 B"), "{shown:#?}");
-        assert_eq!(format!("{} {}", shown[21].trim(), shown[22].trim()), why);
+        let shown = fixtures::page(&mut a, 80, 24);
+        assert!(shown[5].contains("…  9 B"), "{shown:#?}");
+        assert_eq!(fixtures::bar(&mut a, 80, 24), format!("✗ {why}"));
     }
 
     #[test]
     fn space_never_ticks_a_line_that_is_out_of_view() {
-        // In the smallest window six finished lines hide the first one that is left.
-        let keys = ["rust", "docker-build", "go", "npm", "pnpm", "pip", "thumbnails"];
+        // In the smallest window seven finished lines stand above the first one that is left.
+        let keys = ["rust", "docker-build", "go", "npm", "pnpm", "pip", "conda", "thumbnails"];
         let mut a = opened(En, keys.map(|k| item(k, Some(1_500_000_000), k != "thumbnails")).to_vec());
         a.on_event(Event::Scan(ScanEvent::Done));
         key(&mut a, KeyCode::Enter);
         key(&mut a, KeyCode::Enter);
-        for k in &keys[..6] {
+        for k in &keys[..7] {
             a.on_event(Event::Clean(CleanEvent::Finished(k, Ok(()))));
         }
         a.on_event(Event::Clean(CleanEvent::AllDone));
@@ -955,6 +993,8 @@ mod tests {
             let shown = lines(&render(a, 60, 16));
             shown.iter().find(|l| l.contains("thumbnails")).map(|l| l.contains("[x]"))
         };
+        assert_eq!(ticks(&mut a), Some(false));
+        mouse(&mut a, MouseEventKind::ScrollUp, (10, 8));
         assert_eq!(ticks(&mut a), None);
         key(&mut a, KeyCode::Char(' '));
         assert_eq!(ticks(&mut a), Some(false), "shown first");
@@ -976,17 +1016,17 @@ mod tests {
             for (w, h) in [(60, 16), (80, 24), (100, 28)] {
                 a.resize(w, h);
                 keys(&mut a, KeyCode::End, 1);
-                let shown = lines(&render(&mut a, w, h));
-                let last = &shown[usize::from(h) - 3];
+                let shown = fixtures::page(&mut a, w, h);
+                let last = shown.last().unwrap();
                 assert!(last.contains("7.3 GB") || last.contains("7,3 GB"), "{shown:#?}");
                 for line in shown.iter().filter(|l| l.contains("nnn")) {
                     let cells: Vec<char> = line.chars().collect();
-                    assert_eq!(cells[26], ' ', "{line}");
-                    assert!(cells.len() <= usize::from(w) - 3, "{line}");
+                    assert_eq!(cells[23], ' ', "{line}");
+                    assert!(cells.len() <= usize::from(w) - 7, "{line}");
                     assert!(line.rsplit_once("  ").is_some_and(|(l, _)| l.contains("nnn")), "{line}");
                 }
                 key(&mut a, KeyCode::Home);
-                assert!(lines(&render(&mut a, w, h))[7].starts_with(lang.t("   Safe", "   Aman")));
+                assert!(fixtures::page(&mut a, w, h)[4].starts_with(lang.t("Safe", "Aman")));
             }
         }
     }

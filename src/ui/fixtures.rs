@@ -3,9 +3,13 @@
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 
-use super::app::{App, Effect, draw};
+use super::app::{App, Effect, Page};
+use super::drawn::Click;
+use super::frame::draw;
+use super::layout::{Focus, Layout};
 use super::theme::Theme;
 use crate::checks::{Action, ActionKind, Check, Detail, Level, Measurement};
 use crate::clean::{Item, Job, Work};
@@ -37,19 +41,35 @@ pub fn keys(app: &mut App, code: KeyCode, times: usize) {
     }
 }
 
-/// Open the page behind this check.
+/// Select this check and give the keys to its details.
 pub fn open(app: &mut App, id: &str) {
     let ids = app.check_ids();
     let index = ids.iter().position(|i| *i == id).expect("a check of the fixtures");
-    app.selected.set(&ids, index);
-    key(app, KeyCode::Enter);
+    app.focus = Focus::List;
+    app.select_check(app.selected.at(&ids).with_line(index));
+    key(app, KeyCode::Right);
 }
 
+/// Draw one frame, the way the runtime does.
 pub fn render(app: &mut App, width: u16, height: u16) -> Buffer {
     app.resize(width, height);
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-    terminal.draw(|frame| draw(app, frame)).unwrap();
+    let mut drawn = None;
+    terminal.draw(|frame| drawn = Some(draw(app, frame))).unwrap();
+    (app.drawn, app.dirty) = (drawn.unwrap(), false);
     terminal.backend().buffer().clone()
+}
+
+/// Something with the mouse at this place of the last frame.
+pub fn mouse(app: &mut App, kind: MouseEventKind, (column, row): (u16, u16)) -> Vec<Effect> {
+    app.on_mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE })
+}
+
+/// Look at the window as it is now and click on this.
+pub fn click(app: &mut App, what: Click) -> Vec<Effect> {
+    render(app, app.width, app.height);
+    let place = app.drawn.place(what).unwrap_or_else(|| panic!("{what:?} is not on the screen"));
+    mouse(app, MouseEventKind::Down(MouseButton::Left), place.into())
 }
 
 /// The text of every row, without blanks at the end.
@@ -57,6 +77,34 @@ pub fn lines(buffer: &Buffer) -> Vec<String> {
     let width = usize::from(buffer.area.width);
     let row = |cells: &[ratatui::buffer::Cell]| cells.iter().map(|c| c.symbol()).collect::<String>();
     buffer.content.chunks(width).map(|cells| row(cells).trim_end().to_string()).collect()
+}
+
+/// The rows in this part of the next frame.
+fn part(app: &mut App, width: u16, height: u16, area: fn(&Layout) -> Rect) -> Vec<String> {
+    let buffer = render(app, width, height);
+    let area = area(&app.layout());
+    let row = |y| (area.left()..area.right()).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+    (area.top()..area.bottom()).map(|y| row(y).trim_end().to_string()).collect()
+}
+
+/// Everything between header and footer, or the list when a pane stands beside it.
+pub fn page(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    part(app, width, height, if app.page == Page::Health { Layout::list } else { |layout| layout.page })
+}
+
+/// The details of the selected check, in the pane or as a page.
+pub fn pane(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    part(app, width, height, Layout::pane)
+}
+
+pub fn footer(app: &mut App, width: u16, height: u16) -> String {
+    part(app, width, height, |layout| layout.footer).concat()
+}
+
+/// The line above the footer, however many rows it takes.
+pub fn bar(app: &mut App, width: u16, height: u16) -> String {
+    let rows = part(app, width, height, |layout| layout.bar);
+    rows.iter().map(|row| row.trim()).collect::<Vec<_>>().join(" ")
 }
 
 /// The whole screen as one text that starts and ends with a line break.

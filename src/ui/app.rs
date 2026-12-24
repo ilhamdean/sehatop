@@ -1,31 +1,28 @@
-//! What the app shows and how it reacts. No terminal, thread, clock or file in here: keys and
-//! events go in, `Effect`s come out, and the runtime carries them out.
+//! What the app shows and how it reacts to news. No terminal, thread, clock or file in here: keys
+//! and events go in, `Effect`s come out, and the runtime carries them out. `input` has the keys.
 
 use std::collections::VecDeque;
 
-use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::style::Style;
 use serde_json::Value;
 
-use super::canvas::{Canvas, Hint, LEFT, MIN_SIZE, message_row, right_edge};
 use super::cleanup::CleanUp;
-use super::detail::{self, Open};
-use super::dialog::{self, Answer, Confirm, Dialog};
+use super::detail::Pane;
+use super::dialog::Dialog;
+use super::drawn::Drawn;
 use super::health;
 use super::history::HistoryPage;
-use super::sheet::Sheet;
-use super::test_run::{STRESS_SECONDS, TestRun};
-use super::text::{fit, sentences, width};
+use super::layout::{Focus, Layout, MIN_SIZE, text_width};
+use super::message::{Message, Tone};
+use super::selection::Selection;
+use super::test_run::TestRun;
 use super::theme::Theme;
-use crate::bench::{self, DISK_TEST_WRITES_GB, Sample, Speed, StressResult};
-use crate::checks::{Action, ActionKind, Check};
+use crate::bench::{self, Sample, Speed, StressResult};
+use crate::checks::{Action, Check};
 use crate::clean::{CleanEvent, Item, ScanEvent};
 use crate::history::{Entry, Trend};
 use crate::lang::Lang;
 use crate::model::{Data, Reading, Release, Sensors, Smart};
 use crate::update::{RUNNING, Version};
-use crate::util::tilde;
 
 /// The chart shows two minutes, one reading per second.
 pub const CHART_SECONDS: usize = 120;
@@ -113,40 +110,6 @@ pub enum Event {
     Updated(Result<Version, String>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tone {
-    Plain,
-    Good,
-    Bad,
-}
-
-/// Keeps the selection on the same line while lines come and go around it.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Selection {
-    /// `None` until the user moves: then the first line is selected, whichever that is.
-    id: Option<&'static str>,
-    index: usize,
-}
-
-impl Selection {
-    pub fn index(&self, ids: &[&'static str]) -> usize {
-        let found = self.id.and_then(|id| ids.iter().position(|i| *i == id));
-        found.unwrap_or(self.index.min(ids.len().saturating_sub(1)))
-    }
-
-    pub fn set(&mut self, ids: &[&'static str], index: usize) {
-        self.index = index.min(ids.len().saturating_sub(1));
-        self.id = ids.get(self.index).copied();
-    }
-
-    /// The list changed. If the selected line is gone, its neighbour takes over.
-    pub fn follow(&mut self, ids: &[&'static str]) {
-        if self.id.is_some() {
-            self.set(ids, self.index(ids));
-        }
-    }
-}
-
 pub struct App {
     pub lang: Lang,
     pub theme: Theme,
@@ -155,6 +118,8 @@ pub struct App {
     pub page: Page,
     /// Something visible changed since the last frame.
     pub dirty: bool,
+    /// What stood where on the last frame.
+    pub drawn: Drawn,
 
     pub data: Data,
     pub entries: Vec<Entry>,
@@ -164,18 +129,22 @@ pub struct App {
     pub checks: Vec<Check>,
     headline: String,
     pub selected: Selection,
-    /// The page behind a line of the Health page.
-    pub open: Option<Open>,
+    /// The side of the Health page that has the keys.
+    pub focus: Focus,
+    /// The details of the selected check.
+    pub pane: Pane,
     /// A test that is running, or whose result is still on the screen.
     pub test: Option<TestRun>,
     pub cleanup: CleanUp,
     pub history: HistoryPage,
 
     pub dialog: Option<Dialog>,
-    message: Option<(Tone, String)>,
-    applying: bool,
+    /// The list of all keys lies on top of everything.
+    pub help: bool,
+    pub(super) message: Option<Message>,
+    pub(super) applying: bool,
     /// The new sehatop that is being downloaded.
-    updating: Option<Version>,
+    pub(super) updating: Option<Version>,
     reading: bool,
     /// Something changed while the collectors were running, so they have to run once more.
     read_again: bool,
@@ -198,17 +167,20 @@ impl App {
             height: 0,
             page: Page::Health,
             dirty: true,
+            drawn: Drawn::default(),
             data: Data::default(),
             entries,
             temperatures: VecDeque::with_capacity(CHART_SECONDS),
             checks: Vec::new(),
             headline: String::new(),
             selected: Selection::default(),
-            open: None,
+            focus: Focus::List,
+            pane: Pane::default(),
             test: None,
             cleanup: CleanUp::default(),
             history: HistoryPage::default(),
             dialog: None,
+            help: false,
             message: None,
             applying: false,
             updating: None,
@@ -236,35 +208,77 @@ impl App {
         }
     }
 
-    fn too_small(&self) -> bool {
+    pub fn too_small(&self) -> bool {
         self.width < MIN_SIZE.0 || self.height < MIN_SIZE.1
     }
 
+    /// Where everything is now. A message takes its rows from the page.
+    pub fn layout(&self) -> Layout {
+        let room = text_width(self.width);
+        let bar = self.message().map_or(0, |message| message.height(room, self.lang));
+        Layout::new(self.width, self.height, bar)
+    }
+
+    /// Is there room for a list and a pane?
+    pub fn wide(&self) -> bool {
+        Layout::new(self.width, self.height, 0).split.is_some()
+    }
+
+    /// The keys act on the pane, or on its page in a narrow window. A test and a guide always
+    /// have them, because they are there to be read.
+    pub fn in_pane(&self) -> bool {
+        self.test.is_some() || self.pane.guide.is_some() || self.focus == Focus::Pane
+    }
+
     pub fn set_checks(&mut self, checks: Vec<Check>, headline: String) {
+        let place = |app: &App| {
+            let index = app.selected.index(&app.check_ids());
+            (app.selected_check().map(|check| check.id), health::row_of(&app.checks, index))
+        };
+        let (id, row) = place(self);
         let action = self.selected_action().map(|a| a.label.clone());
         self.checks = checks;
         self.headline = headline;
         self.selected.follow(&self.check_ids());
-        self.follow_action(action.as_deref());
+        if !self.checking() {
+            // The first line is only a guess until everything is in. From then on the user reads.
+            self.selected.pin(&self.check_ids());
+        }
+        let (now, new_row) = place(self);
+        self.selected.shift(row, new_row);
+        if now == id {
+            self.follow_action(action.as_deref());
+        } else {
+            // A guide can still be read to its end.
+            self.pane = Pane { guide: self.pane.guide.take(), ..Pane::default() };
+            self.focus = Focus::List;
+            self.close_question();
+        }
         self.dirty = true;
     }
 
     fn selected_action(&self) -> Option<&Action> {
-        self.open_check()?.detail.actions.get(self.open.as_ref()?.action)
+        self.selected_check()?.detail.actions.get(self.pane.at.line)
     }
 
-    /// Stay on this action while others come and go around it. If it is gone, or its whole page,
-    /// a question about it makes no sense any more.
+    /// Stay on this action while others come and go around it. If it is gone, a question about it
+    /// makes no sense any more.
     fn follow_action(&mut self, label: Option<&str>) {
-        let actions = self.open_check().map(|check| &check.detail.actions);
-        let at = actions.and_then(|all| all.iter().position(|a| Some(a.label.as_str()) == label));
-        let count = actions.map(Vec::len);
-        match (&mut self.open, count) {
-            (Some(open), Some(count)) => open.action = at.unwrap_or(open.action.min(count.saturating_sub(1))),
-            _ => self.open = None,
+        let Some(check) = self.selected_check() else { return };
+        let actions = &check.detail.actions;
+        let at = actions.iter().position(|a| Some(a.label.as_str()) == label);
+        let last = actions.len().saturating_sub(1);
+        if self.pane.entered {
+            self.pane.at.line = at.unwrap_or(self.pane.at.line.min(last));
         }
-        // Clean up asks its own question.
-        if at.is_none() && self.page == Page::Health {
+        if at.is_none() {
+            self.close_question();
+        }
+    }
+
+    /// Clean up asks its own question, which has nothing to do with the checks.
+    fn close_question(&mut self) {
+        if self.page == Page::Health {
             self.dialog = None;
         }
     }
@@ -278,9 +292,8 @@ impl App {
         self.checks.iter().map(|c| c.id).collect()
     }
 
-    pub fn open_check(&self) -> Option<&Check> {
-        let open = self.open.as_ref()?;
-        self.checks.iter().find(|c| c.id == open.id)
+    pub fn selected_check(&self) -> Option<&Check> {
+        self.checks.get(self.selected.index(&self.check_ids()))
     }
 
     /// The first sentence of the Health page.
@@ -294,7 +307,7 @@ impl App {
         !(self.all_readings_in || self.data.complete())
     }
 
-    fn testing(&self) -> bool {
+    pub fn testing(&self) -> bool {
         self.test.as_ref().is_some_and(TestRun::running)
     }
 
@@ -308,87 +321,9 @@ impl App {
         self.reading || self.applying || self.updating.is_some() || self.working()
     }
 
-    /// Is the live chart, or anything else that follows the sensors, on the screen?
-    fn shows_sensors(&self) -> bool {
-        self.page == Page::Health
-            && match (&self.test, &self.open) {
-                (Some(test), _) => test.limit.is_some(),
-                (None, Some(open)) => {
-                    open.guide.is_none()
-                        && self.open_check().is_some_and(|c| c.detail.temperature_limit.is_some())
-                }
-                (None, None) => false,
-            }
-    }
-
-    // ---------------------------------------------------------------- keys
-
-    pub fn on_key(&mut self, key: KeyEvent) -> Vec<Effect> {
-        if key.kind == KeyEventKind::Release {
-            return Vec::new();
-        }
-        self.dirty = true;
-        let held =
-            key.modifiers.intersection(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
-        match (key.code, held) {
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) => return self.quit(),
-            (KeyCode::Char('q'), held) if held.is_empty() => return self.quit(),
-            (_, held) if !held.is_empty() => return Vec::new(),
-            _ => {}
-        }
-        if self.too_small() {
-            return Vec::new();
-        }
-        // Keys act on the page as the user sees it, which a long message has made shorter.
-        let height = self.page_height();
-        self.message = None;
-        if self.dialog.is_some() {
-            return self.dialog_key(key.code);
-        }
-        if self.testing() {
-            return self.test_key(key.code);
-        }
-        match key.code {
-            KeyCode::Tab | KeyCode::Right => self.turn_page(1),
-            KeyCode::BackTab | KeyCode::Left => self.turn_page(Page::ALL.len() - 1),
-            KeyCode::Char('r') => self.reload(),
-            code => match self.page {
-                Page::Health if self.test.is_some() => {
-                    if matches!(code, KeyCode::Esc | KeyCode::Enter) {
-                        self.test = None;
-                    }
-                    Vec::new()
-                }
-                Page::Health if self.open.is_some() => self.detail_key(code, height),
-                Page::Health => self.health_key(code, height),
-                Page::CleanUp => self.cleanup_key(code, height),
-                Page::History => {
-                    self.history.on_key(code, self.lang, self.width, height);
-                    Vec::new()
-                }
-            },
-        }
-    }
-
-    fn quit(&mut self) -> Vec<Effect> {
-        // What still waits for a password simply doesn't run then.
-        if self.cleanup.cleaning() && !self.cleanup.waiting() {
-            self.say(
-                Tone::Plain,
-                self.lang.t("Still cleaning, please wait", "Masih membersihkan, tunggu sebentar"),
-            );
-            return Vec::new();
-        }
-        vec![Effect::Quit]
-    }
-
-    fn turn_page(&mut self, steps: usize) -> Vec<Effect> {
-        let now = Page::ALL.iter().position(|p| *p == self.page).unwrap_or(0);
-        self.go(Page::ALL[(now + steps) % Page::ALL.len()])
-    }
-
-    fn go(&mut self, page: Page) -> Vec<Effect> {
+    pub fn go(&mut self, page: Page) -> Vec<Effect> {
         self.page = page;
+        self.message = None;
         if page != Page::CleanUp || !self.cleanup.start_scan() {
             return Vec::new();
         }
@@ -396,8 +331,9 @@ impl App {
         vec![Effect::Scan]
     }
 
-    fn reload(&mut self) -> Vec<Effect> {
+    pub fn reload(&mut self) -> Vec<Effect> {
         self.refreshing = true;
+        self.message = None;
         let mut effects = self.read();
         if self.page == Page::CleanUp && self.cleanup.restart_scan() {
             self.work_begins();
@@ -417,7 +353,7 @@ impl App {
         vec![Effect::Read]
     }
 
-    fn work_begins(&mut self) {
+    pub fn work_begins(&mut self) {
         self.spoiled |= self.reading;
     }
 
@@ -426,196 +362,6 @@ impl App {
     fn catch_up(&mut self) -> Vec<Effect> {
         let idle_missing = self.spoiled && !self.working();
         if !self.reading && (self.read_again || idle_missing) { self.read() } else { Vec::new() }
-    }
-
-    fn health_key(&mut self, code: KeyCode, height: u16) -> Vec<Effect> {
-        let ids = self.check_ids();
-        let now = self.selected.index(&ids);
-        let next = health::step(self, code, now, height);
-        if next != now || code == KeyCode::Enter {
-            self.selected.set(&ids, next);
-        }
-        if code == KeyCode::Enter {
-            self.open = ids.get(now).map(|id| Open::new(id));
-        }
-        Vec::new()
-    }
-
-    fn detail_key(&mut self, code: KeyCode, height: u16) -> Vec<Effect> {
-        let Some(open) = &mut self.open else { return Vec::new() };
-        if let Some(guide) = &mut open.guide {
-            if code == KeyCode::Esc {
-                open.guide = None;
-            } else {
-                guide.on_key(code, self.width, height);
-            }
-            return Vec::new();
-        }
-        let now = (open.action, open.extra);
-        let Some(list) = self.open_check().map(|check| detail::list(self, check, height)) else {
-            return Vec::new();
-        };
-        let next = match code {
-            KeyCode::Esc => {
-                self.open = None;
-                return Vec::new();
-            }
-            KeyCode::Char(c @ '1'..='9') => return self.run_action(c as usize - '1' as usize),
-            KeyCode::Enter if list.shows(now) => return self.run_action(now.0),
-            // Nothing runs before the user could see what it is.
-            KeyCode::Enter => list.reveal(now.0),
-            code => list.step(code, now),
-        };
-        if let Some(open) = &mut self.open {
-            (open.action, open.extra) = next;
-        }
-        Vec::new()
-    }
-
-    fn run_action(&mut self, index: usize) -> Vec<Effect> {
-        let lang = self.lang;
-        let Some(action) = self.open_check().and_then(|c| c.detail.actions.get(index)).cloned() else {
-            return Vec::new();
-        };
-        if let Some(open) = self.open.as_mut().filter(|open| open.action != index) {
-            (open.action, open.extra) = (index, 0);
-        }
-        let run = lang.t("Run", "Jalankan");
-        let start = lang.t("Start", "Mulai");
-        self.dialog = Some(match action.kind {
-            ActionKind::Apply(commands) => {
-                // One at a time: two changes to the same setting would race each other.
-                if std::mem::replace(&mut self.applying, true) {
-                    return Vec::new();
-                }
-                return vec![Effect::Apply(commands)];
-            }
-            ActionKind::Guide { title, steps } => {
-                if let Some(open) = &mut self.open {
-                    open.guide = Some(Sheet::steps(title, &steps));
-                }
-                return Vec::new();
-            }
-            ActionKind::OpenCleanUp => return self.go(Page::CleanUp),
-            ActionKind::Terminal { command, note } => {
-                Dialog::new(action.label, note, run, Confirm::Terminal(command.clone())).command(command)
-            }
-            ActionKind::ReadSmart { device } => {
-                let note = lang.t(
-                    "Reads what the SSD recorded about itself. It asks for your password.",
-                    "Membaca catatan kondisi dari SSD-nya sendiri. Nanti diminta kata sandi.",
-                );
-                let command = format!("sudo smartctl -j -a {device}");
-                Dialog::new(action.label, note.into(), run, Confirm::ReadSmart(device)).command(command)
-            }
-            ActionKind::StressTest | ActionKind::DiskTest if self.cleanup.working() => {
-                let text = lang.t(
-                    "Wait until Clean up is done, then start the test",
-                    "Tunggu halaman Bersihkan selesai, baru mulai tesnya",
-                );
-                self.say(Tone::Plain, text);
-                return Vec::new();
-            }
-            ActionKind::StressTest => {
-                let title = lang.t("Start the load test?", "Mulai tes beban?");
-                let note = lang.t(
-                    format!("The laptop will get hot and loud for {STRESS_SECONDS} seconds."),
-                    format!("Laptop akan panas dan bising selama {STRESS_SECONDS} detik."),
-                );
-                Dialog::new(title.into(), note, start, Confirm::StressTest)
-            }
-            ActionKind::DiskTest => {
-                let title = lang.t("Start the disk speed test?", "Mulai tes kecepatan disk?");
-                let gb = lang.num(DISK_TEST_WRITES_GB, 1);
-                let note = lang.t(
-                    format!("It writes about {gb} GB to the disk and takes about a minute."),
-                    format!("Tes ini menulis sekitar {gb} GB ke disk, kira-kira satu menit."),
-                );
-                Dialog::new(title.into(), note, start, Confirm::DiskTest)
-            }
-            ActionKind::UpdateSehatop(_) if self.updating.is_some() => return Vec::new(),
-            ActionKind::UpdateSehatop(release) => {
-                let file = tilde(&release.file);
-                let note = lang.t(
-                    format!("Downloads the new version from GitHub and checks it. Then it replaces {file}."),
-                    format!("Mengunduh versi baru dari GitHub dan mengeceknya. Lalu {file} diganti."),
-                );
-                let update = lang.t("Update", "Perbarui");
-                Dialog::new(action.label, note, update, Confirm::UpdateSehatop(release))
-            }
-        });
-        Vec::new()
-    }
-
-    fn cleanup_key(&mut self, code: KeyCode, height: u16) -> Vec<Effect> {
-        if self.cleanup.cleaning() {
-            return if code == KeyCode::Enter { self.cleanup.ask_password() } else { Vec::new() };
-        }
-        let lang = self.lang;
-        match code {
-            KeyCode::Char(' ') => {
-                if !self.cleanup.toggle(height) {
-                    self.say(Tone::Plain, lang.t("Still measuring this one", "Yang ini masih dihitung"));
-                }
-            }
-            KeyCode::Enter if !self.cleanup.has_selectable() => {}
-            KeyCode::Enter if self.cleanup.chosen().is_empty() => {
-                self.say(Tone::Plain, lang.t("Tick something with Space first", "Centang dulu dengan Spasi"));
-            }
-            KeyCode::Enter => self.dialog = Some(self.cleanup.dialog(lang)),
-            code => self.cleanup.on_key(code, height),
-        }
-        Vec::new()
-    }
-
-    fn dialog_key(&mut self, code: KeyCode) -> Vec<Effect> {
-        let Some(dialog) = &mut self.dialog else { return Vec::new() };
-        match dialog.on_key(code, self.width, self.height) {
-            Answer::Open => return Vec::new(),
-            Answer::Cancelled => self.dialog = None,
-            Answer::Confirmed => {
-                if let Some(dialog) = self.dialog.take() {
-                    return self.confirmed(dialog.confirm);
-                }
-            }
-        }
-        Vec::new()
-    }
-
-    fn confirmed(&mut self, confirm: Confirm) -> Vec<Effect> {
-        match confirm {
-            Confirm::Clean(keys) => {
-                self.work_begins();
-                self.cleanup.start(&keys)
-            }
-            Confirm::Terminal(command) => vec![Effect::Terminal(command)],
-            Confirm::ReadSmart(device) => vec![Effect::ReadSmart(device)],
-            Confirm::StressTest => {
-                let limit = self.open_check().and_then(|check| check.detail.temperature_limit);
-                self.start_test(TestRun::stress(limit), Effect::StressTest)
-            }
-            Confirm::DiskTest => self.start_test(TestRun::disk(), Effect::DiskTest),
-            Confirm::UpdateSehatop(release) => {
-                self.updating = Some(release.version);
-                vec![Effect::UpdateSehatop(release)]
-            }
-        }
-    }
-
-    fn start_test(&mut self, test: TestRun, effect: Effect) -> Vec<Effect> {
-        self.test = Some(test);
-        self.work_begins();
-        vec![effect]
-    }
-
-    fn test_key(&mut self, code: KeyCode) -> Vec<Effect> {
-        match &mut self.test {
-            Some(test) if code == KeyCode::Esc && !test.stopping => {
-                test.stopping = true;
-                vec![Effect::StopTest]
-            }
-            _ => Vec::new(),
-        }
     }
 
     // -------------------------------------------------------------- events
@@ -636,7 +382,7 @@ impl App {
                     self.temperatures.pop_front();
                 }
                 self.temperatures.push_back(sensors.temp_c);
-                self.dirty |= self.shows_sensors();
+                self.dirty |= self.drawn.live;
                 Vec::new()
             }
             Event::Saved(Ok(entry)) => {
@@ -789,7 +535,11 @@ impl App {
         } else if self.page == Page::CleanUp {
             self.cleanup.ask_password()
         } else {
-            // A password prompt must not take the screen away from another page or a test.
+            // A password prompt must not take the screen away from another page or a test. The
+            // line above the footer tells it instead, so no old result may stand there.
+            if self.cleanup.waiting() {
+                self.message = None;
+            }
             self.catch_up()
         }
     }
@@ -801,8 +551,8 @@ impl App {
         self.catch_up()
     }
 
-    fn say(&mut self, tone: Tone, text: impl Into<String>) {
-        self.message = Some((tone, text.into()));
+    pub fn say(&mut self, tone: Tone, text: impl Into<String>) {
+        self.message = Some(Message::new(tone, text));
     }
 
     /// The last words in the terminal when the user has left during an update, which stops it.
@@ -821,8 +571,8 @@ impl App {
     }
 
     /// The text above the footer.
-    pub fn message(&self) -> Option<(Tone, String)> {
-        let plain = |text: &str| Some((Tone::Plain, text.to_string()));
+    pub fn message(&self) -> Option<Message> {
+        let plain = |text: &str| Some(Message::new(Tone::Plain, text));
         if self.message.is_some() {
             self.message.clone()
         } else if self.cleanup.waiting() {
@@ -849,35 +599,9 @@ impl App {
         } else if self.refreshing {
             plain(self.lang.t("Reading everything again…", "Membaca ulang semuanya…"))
         } else if self.page == Page::CleanUp {
-            self.cleanup.selected_error(self.width).map(|why| (Tone::Bad, why.to_string()))
+            self.cleanup.selected_error(text_width(self.width)).map(|why| Message::new(Tone::Bad, why))
         } else {
             None
-        }
-    }
-
-    /// The message in as many lines as it needs. The names of the pages always stay in view.
-    fn message_lines(&self) -> Option<(Tone, Vec<String>)> {
-        let (tone, text) = self.message()?;
-        let mut lines = sentences(&text, right_edge(self.width).saturating_sub(LEFT).into());
-        lines.truncate(message_row(self.height).saturating_sub(2).into());
-        Some((tone, lines))
-    }
-
-    /// The height that the pages have. From its second line on, a message makes them shorter.
-    pub fn page_height(&self) -> u16 {
-        let lines = self.message_lines().map_or(0, |(_, lines)| lines.len());
-        self.height - lines.saturating_sub(1) as u16
-    }
-
-    fn hints(&self) -> Vec<Hint> {
-        match self.page {
-            Page::Health if self.test.is_some() => {
-                self.test.iter().flat_map(|t| t.hints(self.lang)).collect()
-            }
-            Page::Health if self.open.is_some() => detail::hints(self),
-            Page::Health => health::hints(self),
-            Page::CleanUp => self.cleanup.hints(self.lang, self.page_height()),
-            Page::History => self.history.hints(self.lang, self.width, self.page_height()),
         }
     }
 }
@@ -886,65 +610,18 @@ fn save(kind: &'static str, value: &impl serde::Serialize) -> Vec<Effect> {
     serde_json::to_value(value).map_or(Vec::new(), |data| vec![Effect::Save { kind, data }])
 }
 
-/// Draw one frame. Reads the state and changes nothing.
-pub fn draw(app: &App, frame: &mut Frame) {
-    let mut c = Canvas::new(frame, app.theme, app.lang);
-    if app.too_small() {
-        return draw_too_small(&mut c);
-    }
-    let model = app.data.system.as_ref().and_then(|s| s.model.as_deref()).unwrap_or_default();
-    c.header(app.page, &health::short_model(model));
-    c.set_height(app.page_height());
-    match app.page {
-        Page::Health => match (&app.test, &app.open) {
-            (Some(test), _) => test.draw(&mut c, &app.temperatures),
-            (None, Some(_)) => detail::draw(app, &mut c),
-            (None, None) => health::draw(app, &mut c),
-        },
-        Page::CleanUp => app.cleanup.draw(&mut c, app.data.disk.as_ref().and_then(|d| d.root)),
-        Page::History => app.history.draw(&mut c),
-    }
-    if let Some((tone, lines)) = app.message_lines() {
-        let style = match tone {
-            Tone::Plain => Style::new(),
-            Tone::Good => c.theme.green(),
-            Tone::Bad => c.theme.red(),
-        };
-        for (y, line) in (c.message_row()..).zip(&lines) {
-            c.put(LEFT, y, line, style);
-        }
-    }
-    c.set_height(app.height);
-    c.footer(&app.hints());
-    if let Some(dialog) = &app.dialog {
-        c.fade();
-        dialog::draw(dialog, &mut c);
-    }
-}
-
-fn draw_too_small(c: &mut Canvas) {
-    let (w, h) = MIN_SIZE;
-    let text = c.lang.t(
-        format!("Please make this window larger ({w}×{h} or more)"),
-        format!("Perbesar dulu jendela ini (minimal {w}×{h})"),
-    );
-    let text = fit(&text, c.width().into());
-    let x = c.width().saturating_sub(width(&text) as u16) / 2;
-    c.put(x, c.height() / 2, &text, Style::new());
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::fixtures::{
-        app, checks, items, key, keys, lines, notes, open, release, render, trends, with_checks,
-    };
+    use ratatui::crossterm::event::KeyCode;
+
+    use super::super::fixtures::{app, checks, items, key, keys, lines, open, release, render, with_checks};
     use super::*;
     use crate::clean::ScanEvent;
     use crate::lang::Lang::{En, Id};
-    use crate::model::{self, Cpu, Disk, Updates};
+    use crate::model::{self, Cpu, Updates};
 
-    fn press(app: &mut App, code: KeyCode, held: KeyModifiers) -> Vec<Effect> {
-        app.on_key(KeyEvent::new(code, held))
+    fn told(a: &App) -> Option<(Tone, String)> {
+        a.message().map(|m| (m.tone, m.text))
     }
 
     /// Every collector's answer, the first CPU reading without its idle temperature.
@@ -1015,7 +692,7 @@ mod tests {
     fn reading_again_keeps_the_idle_temperature_until_the_new_one_is_in() {
         let mut a = app(En);
         assert_eq!(key(&mut a, KeyCode::Char('r')), [Effect::Read]);
-        assert_eq!(a.message().map(|m| m.1), Some("Reading everything again…".into()));
+        assert_eq!(a.message().map(|m| m.text), Some("Reading everything again…".into()));
         let first = Cpu { temp_idle_c: None, temp_c: Some(70.0), ..Cpu::default() };
         a.on_event(Event::Reading(Reading::Cpu(first)));
         let cpu = a.data.cpu.clone().unwrap();
@@ -1026,7 +703,7 @@ mod tests {
         assert!(a.on_event(Event::Applied(Ok(()))).is_empty());
         assert!(a.on_event(Event::ReadingsDone).contains(&Effect::Read));
         assert!(!a.on_event(Event::ReadingsDone).contains(&Effect::Read));
-        key(&mut a, KeyCode::Home);
+        key(&mut a, KeyCode::Esc);
         assert_eq!(a.message(), None);
         assert!(!a.busy());
     }
@@ -1110,68 +787,17 @@ mod tests {
     }
 
     #[test]
-    fn a_test_does_not_start_while_clean_up_is_busy() {
-        for lang in [En, Id] {
-            let mut a = with_checks(app(lang), checks());
-            key(&mut a, KeyCode::Tab);
-            key(&mut a, KeyCode::BackTab);
-            for (check, number) in [("cooling", '4'), ("ssd", '1')] {
-                a.open = None;
-                open(&mut a, check);
-                assert!(key(&mut a, KeyCode::Char(number)).is_empty() && a.dialog.is_none());
-                let message = lang.t("   Wait until Clean up is done", "   Tunggu halaman Bersihkan selesai");
-                let page = lines(&render(&mut a, 60, 16));
-                assert!(page[14].starts_with(message) && !page[14].contains('…'), "{page:#?}");
-            }
-            a.on_event(Event::Scan(ScanEvent::Done));
-            key(&mut a, KeyCode::Char('1'));
-            assert!(a.dialog.is_some());
-        }
-    }
-
-    #[test]
-    fn tab_and_arrows_go_round_the_pages_and_search_only_once() {
-        let mut a = with_checks(app(En), checks());
-        assert_eq!(key(&mut a, KeyCode::Right), [Effect::Scan]);
-        assert_eq!(a.page, Page::CleanUp);
-        assert!(key(&mut a, KeyCode::Tab).is_empty());
-        assert_eq!(a.page, Page::History);
-        key(&mut a, KeyCode::Tab);
-        assert_eq!(a.page, Page::Health);
-        key(&mut a, KeyCode::Left);
-        assert_eq!(a.page, Page::History);
-        assert!(key(&mut a, KeyCode::BackTab).is_empty(), "the search is already running");
-        assert_eq!(a.page, Page::CleanUp);
-    }
-
-    #[test]
-    fn q_and_ctrl_c_quit_from_everywhere() {
-        let mut a = with_checks(app(En), checks());
-        open(&mut a, "boot");
-        key(&mut a, KeyCode::Enter);
-        assert!(a.dialog.is_some());
-        assert_eq!(press(&mut a, KeyCode::Char('c'), KeyModifiers::CONTROL), [Effect::Quit]);
-        assert_eq!(key(&mut a, KeyCode::Char('q')), [Effect::Quit]);
-        a.resize(20, 5);
-        assert_eq!(key(&mut a, KeyCode::Char('q')), [Effect::Quit]);
-        // Held keys are not the plain keys: Alt+Enter must not confirm anything.
-        a.resize(100, 28);
-        assert!(press(&mut a, KeyCode::Enter, KeyModifiers::ALT).is_empty());
-        assert!(a.dialog.is_some());
-    }
-
-    #[test]
     fn results_of_actions_are_shown_and_read_again() {
         let mut a = with_checks(app(En), checks());
         assert_eq!(a.on_event(Event::Applied(Err("asusctl did not answer".into()))), [Effect::Read]);
         let page = lines(&render(&mut a, 80, 24));
-        assert_eq!(page[22], "   asusctl did not answer");
+        assert_eq!(page[20], "    ✗ asusctl did not answer");
         a.on_event(Event::ReadingsDone);
         assert_eq!(a.on_event(Event::TerminalDone(Ok(()))), [Effect::Read]);
-        assert_eq!(a.message(), Some((Tone::Good, "Done".into())));
+        assert_eq!(told(&a), Some((Tone::Good, "Done".into())));
 
         assert!(a.on_event(Event::Saved(Err("Permission denied".into()))).is_empty());
-        assert_eq!(a.message(), Some((Tone::Bad, "Could not save the history: Permission denied".into())));
+        assert_eq!(told(&a), Some((Tone::Bad, "Could not save the history: Permission denied".into())));
 
         let smart = Smart { percentage_used: Some(23.0), ..Smart::default() };
         let effects = a.on_event(Event::SmartRead(Ok(smart)));
@@ -1179,45 +805,6 @@ mod tests {
             matches!(&effects[..], [Effect::Save { kind: "smart", data }] if data["percentage_used"] == 23.0),
             "{effects:?}"
         );
-    }
-
-    #[test]
-    fn reading_the_ssd_asks_first_and_shows_the_command() {
-        for lang in [En, Id] {
-            let mut a = with_checks(app(lang), checks());
-            open(&mut a, "ssd");
-            key(&mut a, KeyCode::Char('2'));
-            let page = lines(&render(&mut a, 80, 24)).join("\n");
-            assert!(page.contains("sudo smartctl -j -a /dev/nvme0"), "{page}");
-            assert!(
-                page.contains(lang.t("It asks for your password.", "Nanti diminta kata sandi.")),
-                "{page}"
-            );
-            assert_eq!(key(&mut a, KeyCode::Enter), [Effect::ReadSmart("/dev/nvme0".into())]);
-        }
-    }
-
-    #[test]
-    fn updating_sehatop_asks_first_and_runs_once() {
-        for lang in [En, Id] {
-            let mut a = with_checks(app(lang), checks());
-            open(&mut a, "updates");
-            key(&mut a, KeyCode::Enter);
-            let page = lines(&render(&mut a, 60, 16)).join("\n");
-            for text in ["sehatop", "0.3.1", "GitHub", "/usr/local/bin/sehatop"] {
-                assert!(page.contains(text), "{text}\n{page}");
-            }
-            assert!(!a.busy());
-            assert_eq!(key(&mut a, KeyCode::Enter), [Effect::UpdateSehatop(release())]);
-            assert!(a.busy());
-            // The message comes back after another one, and a second start does nothing.
-            for code in [KeyCode::Enter, KeyCode::Char('1')] {
-                assert!(key(&mut a, code).is_empty() && a.dialog.is_none());
-                let page = lines(&render(&mut a, 60, 16));
-                let text = lang.t("   Downloading sehatop 0.3.1…", "   Mengunduh sehatop 0.3.1…");
-                assert_eq!(page[14], text);
-            }
-        }
     }
 
     #[test]
@@ -1229,7 +816,7 @@ mod tests {
             keys(&mut a, KeyCode::Enter, 2);
             let why = "GitHub can't be reached. Check your internet connection.";
             assert_eq!(a.on_event(Event::Updated(Err(why.into()))), [Effect::Refresh]);
-            assert_eq!(a.message(), Some((Tone::Bad, why.into())));
+            assert_eq!(told(&a), Some((Tone::Bad, why.into())));
             assert_eq!(a.data.release, Some(release()), "still there to try again");
             // Reading everything again doesn't forget it either.
             assert_eq!(key(&mut a, KeyCode::Char('r')), [Effect::Read]);
@@ -1246,57 +833,11 @@ mod tests {
             assert_eq!((a.data.release.is_none(), a.busy()), (true, false));
             let page = lines(&render(&mut a, 80, 24));
             let text = lang.t(
-                "   sehatop 0.3.1 is installed. Close and open it to use it.",
-                "   sehatop 0.3.1 sudah terpasang. Tutup lalu buka lagi untuk memakainya.",
+                "    ✓ sehatop 0.3.1 is installed. Close and open it to use it.",
+                "    ✓ sehatop 0.3.1 sudah terpasang. Tutup lalu buka lagi untuk memakainya.",
             );
-            assert_eq!(page[22], text);
+            assert_eq!(page[20], text);
         }
-    }
-
-    #[test]
-    fn a_long_message_can_be_read_completely_in_every_window() {
-        for lang in [En, Id] {
-            for trouble in crate::update::troubles() {
-                let text = trouble.text(lang);
-                for mut a in views(lang).into_iter().filter(|a| a.dialog.is_none()) {
-                    a.on_event(Event::Updated(Err(text.clone())));
-                    for (w, h) in [(60, 16), (64, 18), (80, 24), (100, 28)] {
-                        let page = lines(&render(&mut a, w, h));
-                        let shown = page.join("\n");
-                        // The page ends where the message starts, and the footer is still there.
-                        let start = usize::from(message_row(a.page_height()));
-                        let message: Vec<_> =
-                            page[start..usize::from(h) - 1].iter().map(|l| l.trim()).collect();
-                        assert_eq!(message.join(" "), text, "{w}x{h}\n{shown}");
-                        assert!((1..=3).contains(&message.len()), "{w}x{h}\n{shown}");
-                        assert!(!page[usize::from(h) - 1].is_empty(), "{w}x{h}\n{shown}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_message_without_end_leaves_the_rest_of_the_window_alone() {
-        let mut a = with_checks(app(En), checks());
-        a.on_event(Event::Applied(Err("much too long ".repeat(200))));
-        let page = lines(&render(&mut a, 60, 16));
-        assert!(page[0].contains("Health") && page[2].is_empty(), "{page:#?}");
-        assert!(page[15].ends_with("q quit"), "{page:#?}");
-    }
-
-    #[test]
-    fn enter_runs_nothing_that_a_long_message_hides() {
-        let mut a = with_checks(app(En), checks());
-        a.resize(60, 16);
-        open(&mut a, "updates");
-        a.on_event(Event::Applied(Err("word ".repeat(100))));
-        let hidden = lines(&render(&mut a, 60, 16)).join("\n");
-        assert!(!hidden.contains("Update sehatop"), "{hidden}");
-        assert!(key(&mut a, KeyCode::Enter).is_empty() && a.dialog.is_none(), "now it is in view");
-        assert!(lines(&render(&mut a, 60, 16)).join("\n").contains("Update sehatop"));
-        key(&mut a, KeyCode::Enter);
-        assert!(a.dialog.is_some());
     }
 
     #[test]
@@ -1315,123 +856,6 @@ mod tests {
             assert!(done.contains("sehatop 0.3.1") && !done.contains(still), "{done}");
             a.on_event(Event::Updated(Err("no".into())));
             assert_eq!(a.stopped_update(None), None, "it was over already");
-        }
-    }
-
-    #[test]
-    fn a_tiny_window_only_asks_for_more_room() {
-        for (lang, text) in [(En, "Please make this window larger"), (Id, "Perbesar dulu jendela ini")] {
-            for (w, h) in [(59, 16), (60, 15), (100, 3)] {
-                let mut a = with_checks(app(lang), checks());
-                let page = lines(&render(&mut a, w, h));
-                let filled: Vec<_> = page.iter().filter(|l| !l.is_empty()).collect();
-                assert_eq!(filled.len(), 1, "{page:#?}");
-                assert!(filled[0].contains(text));
-                assert!(key(&mut a, KeyCode::Enter).is_empty() && a.open.is_none());
-            }
-            // Even without room for the sentence nothing may break.
-            for (w, h) in [(1, 1), (10, 2)] {
-                render(&mut with_checks(app(lang), checks()), w, h);
-            }
-        }
-    }
-
-    /// Every page and view of the app, as the keys that lead there.
-    fn views(lang: Lang) -> Vec<App> {
-        use KeyCode::{BackTab, Char, Enter, Tab};
-        let ways: [&[KeyCode]; 14] = [
-            &[],
-            &[Enter],
-            &[Enter, Char('2')],
-            &[Enter, Char('4')],
-            &[Enter, Char('4'), Enter],
-            &[Tab],
-            &[Tab, Enter],
-            &[Tab, Enter, Enter],
-            &[BackTab],
-            &[BackTab, Enter],
-            &[Char('j'), Char('j'), Char('j'), Enter],
-            &[Char('j'), Char('j'), Char('j'), Enter, Enter],
-            &[Char('j'), Char('j'), Char('j'), Char('j'), Enter],
-            &[Char('j'), Char('j'), Char('j'), Char('j'), Enter, Enter],
-        ];
-        ways.iter()
-            .map(|way| {
-                let mut a = with_checks(app(lang), checks());
-                a.set_history(trends(), "Disk use is up since 12 Dec".into(), notes());
-                for item in items() {
-                    a.on_event(Event::Scan(ScanEvent::Item(item)));
-                }
-                for code in *way {
-                    key(&mut a, *code);
-                }
-                a
-            })
-            .collect()
-    }
-
-    /// What is different on this laptop, and its history.
-    type Laptop<'a> = (fn(&mut Disk), &'a [Entry]);
-
-    /// The page of the SSD and the question behind its first action, with the real texts: the health
-    /// is known, the program for it is missing, and nobody knows how to install it, without and with
-    /// an old reading.
-    fn ssd_views(lang: Lang) -> Vec<App> {
-        let old = Entry {
-            ts: "2026-12-08T09:30:00+08:00".into(),
-            kind: "smart".into(),
-            data: serde_json::json!({"percentage_used": 23, "media_errors": 0, "unsafe_shutdowns": 363}),
-            source: None,
-        };
-        let laptops: [Laptop; 4] = [
-            (|d| d.smart = Some(Smart { percentage_used: Some(25.0), ..Smart::default() }), &[]),
-            (
-                |d| {
-                    d.has_smartctl = false;
-                    d.smartctl_install = Some("sudo zypper install smartmontools".into());
-                },
-                &[],
-            ),
-            (|d| d.has_smartctl = false, &[]),
-            (|d| d.has_smartctl = false, &[old]),
-        ];
-        let view = |(edit, history): Laptop, asks: bool| {
-            let mut data = model::sample();
-            edit(data.disk.as_mut().unwrap());
-            let mut a = with_checks(app(lang), crate::checks::evaluate(&data, history, lang));
-            open(&mut a, "ssd");
-            if asks {
-                key(&mut a, KeyCode::Enter);
-            }
-            a
-        };
-        laptops.into_iter().flat_map(|laptop| [view(laptop, false), view(laptop, true)]).collect()
-    }
-
-    #[test]
-    fn every_view_fits_every_window_in_both_languages() {
-        for lang in [En, Id] {
-            for mut a in views(lang).into_iter().chain(ssd_views(lang)) {
-                for (w, h) in [(60, 16), (64, 18), (80, 24), (100, 28), (200, 60)] {
-                    let page = lines(&render(&mut a, w, h));
-                    let shown = page.join("\n");
-                    if a.dialog.is_none() {
-                        // The row above the footer belongs to messages, and there is none now.
-                        assert_eq!(page[usize::from(h) - 2], "", "{w}x{h}\n{shown}");
-                    } else {
-                        assert!(shown.contains(lang.t("Cancel", "Batal")), "{w}x{h}\n{shown}");
-                    }
-                    let footer = page[usize::from(h) - 1].trim();
-                    let ends = [
-                        lang.t("quit", "keluar"),
-                        lang.t("back", "kembali"),
-                        lang.t("stop", "hentikan"),
-                        lang.t("next page", "halaman lain"),
-                    ];
-                    assert!(ends.iter().any(|end| footer.ends_with(end)), "{w}x{h}: {footer}");
-                    assert!(page[0].contains("ASUS TUF"), "{w}x{h}: {}", page[0]);
-                }
-            }
         }
     }
 }

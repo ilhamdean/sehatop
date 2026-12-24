@@ -1,17 +1,20 @@
 //! The History page: then and now, a chart of the selected line, and the latest notes.
 
 use ratatui::crossterm::event::KeyCode;
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
-use super::canvas::{Canvas, Hint, NAME, message_row};
+use super::canvas::Canvas;
 use super::chart::{self, CHART_ROWS};
-use super::scroll::List;
+use super::drawn::{Click, View};
+use super::hint::Hint;
+use super::scroll::{At, List};
 use super::sheet::{NOTE, Sheet};
 use crate::history::Trend;
 use crate::lang::Lang;
 
 /// Header of the table; the lines follow below it.
-const TOP: u16 = 5;
+const TOP: u16 = 2;
 /// Notes shown on the page itself.
 const LATEST: usize = 3;
 
@@ -20,7 +23,7 @@ pub struct HistoryPage {
     trends: Vec<Trend>,
     headline: String,
     notes: Vec<(String, String)>,
-    selected: usize,
+    at: At,
     /// The page with all notes, when it is open.
     all_notes: Option<Sheet>,
 }
@@ -34,72 +37,83 @@ struct Columns {
 }
 
 impl Columns {
-    fn new(right: u16) -> Columns {
-        match right {
-            90.. => Columns { before: 32, day: Some(40), now: 54, change: 70 },
-            75.. => Columns { before: 29, day: Some(37), now: 46, change: 56 },
-            _ => Columns { before: 29, day: None, now: 37, change: 44 },
+    fn new(width: u16) -> Columns {
+        match width {
+            86.. => Columns { before: 27, day: Some(35), now: 49, change: 65 },
+            71.. => Columns { before: 24, day: Some(32), now: 41, change: 51 },
+            // One blank after the longest name, or the last column would be cut.
+            _ => Columns { before: 23, day: None, now: 30, change: 37 },
         }
     }
 }
 
 impl HistoryPage {
     pub fn set(&mut self, trends: Vec<Trend>, headline: String, notes: Vec<(String, String)>) {
-        self.selected = self.selected.min(trends.len().saturating_sub(1));
+        self.at.line = self.at.line.min(trends.len().saturating_sub(1));
         (self.trends, self.headline, self.notes) = (trends, headline, notes);
     }
 
-    pub fn on_key(&mut self, code: KeyCode, lang: Lang, width: u16, height: u16) {
+    pub fn on_key(&mut self, code: KeyCode, lang: Lang, area: Rect) {
         if let Some(sheet) = &mut self.all_notes {
-            if code == KeyCode::Esc {
+            if matches!(code, KeyCode::Esc | KeyCode::Left) {
                 self.all_notes = None;
             } else {
-                sheet.on_key(code, width, height);
+                sheet.on_key(code, area);
             }
-        } else if code == KeyCode::Enter {
+        } else if matches!(code, KeyCode::Enter | KeyCode::Right) {
             if !self.notes.is_empty() {
                 self.all_notes = Some(Sheet::notes(notes_title(lang).into(), &self.notes));
             }
         } else {
-            let list = self.table(usize::from(message_row(height).saturating_sub(TOP + 1)));
-            (self.selected, _) = list.step(code, (self.selected, 0));
+            self.at = self.table(area.height).step(code, self.at);
         }
     }
 
-    pub fn hints(&self, lang: Lang, width: u16, height: u16) -> Vec<Hint> {
+    pub fn select(&mut self, index: usize, area: Rect) {
+        self.at = self.table(area.height).pick(self.at, index);
+    }
+
+    pub fn scroll(&mut self, rows: isize, area: Rect) {
+        match &mut self.all_notes {
+            Some(sheet) => sheet.scroll(rows, area),
+            None => self.at = self.table(area.height).scroll(self.at, rows),
+        }
+    }
+
+    pub fn hints(&self, lang: Lang, area: Rect) -> Vec<Hint> {
         if let Some(sheet) = &self.all_notes {
-            return sheet.hints(lang, width, height);
+            return sheet.hints(lang, area);
         }
         let mut hints = Vec::new();
         if !self.trends.is_empty() {
-            hints.push(("↑↓", lang.t("select", "pilih")));
+            hints.push(Hint::arrows(lang.t("select", "pilih")));
         }
         if !self.notes.is_empty() {
-            hints.push(("Enter", lang.t("see all notes", "lihat semua catatan")));
+            hints.push(Hint::new("Enter", KeyCode::Enter, lang.t("all notes", "semua catatan")));
         }
-        hints.push(("Tab", lang.t("next page", "halaman lain")));
-        hints.push(("q", lang.t("quit", "keluar")));
+        hints.push(Hint::next_page(lang));
         hints
     }
 
     pub fn draw(&self, c: &mut Canvas) {
+        c.wheel(View::List);
         if let Some(sheet) = &self.all_notes {
             return sheet.draw(c);
         }
-        let end = message_row(c.height());
+        let end = c.height();
         let mut y = TOP;
         if self.trends.is_empty() {
             let text = c.lang.t(
                 "Numbers appear here after the first days",
                 "Angkanya muncul di sini setelah beberapa hari",
             );
-            c.headline(3, text, "", Style::new());
+            c.headline(text, Style::new(), "", Style::new());
         } else {
-            c.headline(3, &self.headline, "", Style::new());
-            y = self.draw_table(c, y, end) + 1;
+            c.headline(&self.headline, Style::new(), "", Style::new());
+            y = self.draw_table(c, y) + 1;
         }
         // When the window is short the notes go first, then the chart.
-        let trend = self.trends.get(self.selected).filter(|t| !t.bars.is_empty());
+        let trend = self.trends.get(self.at.line).filter(|t| !t.bars.is_empty());
         let chart = 1 + CHART_ROWS + 2;
         if let Some(trend) = trend
             && y + chart <= end
@@ -112,32 +126,34 @@ impl HistoryPage {
         if !latest.is_empty() && y + 1 + latest.len() as u16 <= end {
             c.title(y, notes_title(c.lang));
             for (y, (day, text)) in (y + 1..).zip(latest) {
-                c.put_fit(NAME, y, day, NOTE - 1, c.theme.muted());
-                c.put_fit(NOTE, y, text, c.right_edge(), Style::new());
+                c.put_fit(0, y, day, NOTE - 1, c.theme.muted());
+                c.put_fit(NOTE, y, text, c.width(), Style::new());
             }
         }
     }
 
-    fn table(&self, height: usize) -> List {
-        List::new(self.trends.len(), height, (0..self.trends.len()).collect())
+    /// The lines of the table on a page of this height.
+    fn table(&self, height: u16) -> List {
+        let space = height.saturating_sub(TOP + 1).into();
+        List::new(self.trends.len(), space, (0..self.trends.len()).map(|y| y..y + 1).collect())
     }
 
     /// Returns the row after the last line.
-    fn draw_table(&self, c: &mut Canvas, y: u16, end: u16) -> u16 {
-        let (lang, theme, right) = (c.lang, c.theme, c.right_edge());
+    fn draw_table(&self, c: &mut Canvas, y: u16) -> u16 {
+        let (lang, theme, right) = (c.lang, c.theme, c.width());
         let at = Columns::new(right);
         let muted = theme.muted();
-        c.put_fit(at.before, y, lang.t("Before", "Sebelumnya"), at.now - 1, muted);
-        c.put_fit(at.now, y, lang.t("Now", "Sekarang"), at.change - 1, muted);
+        c.put_fit(at.before, y, lang.t("Before", "Dulu"), at.now - 1, muted);
+        c.put_fit(at.now, y, lang.t("Now", "Kini"), at.change - 1, muted);
         c.put_fit(at.change, y, lang.t("Change", "Perubahan"), right, muted);
         let mut y = y + 1;
-        let height = usize::from(end.saturating_sub(y));
-        let first = self.table(height).first((self.selected, 0));
+        let height = usize::from(c.height().saturating_sub(y));
+        let first = self.table(c.height()).first(self.at);
         for (i, trend) in self.trends.iter().enumerate().skip(first).take(height) {
-            let selected = i == self.selected;
+            let selected = i == self.at.line;
             let plain = Style::new();
             let name = if selected { plain.add_modifier(Modifier::BOLD) } else { plain };
-            c.put_fit(NAME, y, &trend.name, at.before - 1, name);
+            c.put_fit(0, y, &trend.name, at.before - 1, name);
             let (before, day) = trend.before.as_ref().map_or(("-", ""), |(v, d)| (v, d));
             c.put_fit(at.before, y, before, at.day.unwrap_or(at.now) - 1, plain);
             if let Some(x) = at.day {
@@ -146,8 +162,9 @@ impl HistoryPage {
             c.put_fit(at.now, y, trend.now.as_deref().unwrap_or("-"), at.change - 1, plain);
             c.put_fit(at.change, y, &trend.change, right, if trend.hot { theme.yellow() } else { muted });
             if selected {
-                c.select(y);
+                c.select(y, 1, true);
             }
+            c.click_lines(y, 1, Click::Line(i));
             y += 1;
         }
         y
@@ -161,7 +178,7 @@ fn notes_title(lang: Lang) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::super::app::App;
-    use super::super::fixtures::{app, key, keys, lines, notes, render, screen, trends};
+    use super::super::fixtures::{app, footer, key, keys, notes, page, render, screen, trends};
     use super::*;
     use crate::lang::Lang::{En, Id};
     use ratatui::style::Color;
@@ -176,20 +193,20 @@ mod tests {
     #[test]
     fn history_looks_like_the_design() {
         assert_eq!(
-            screen(opened(En), 100, 28),
+            screen(opened(En), 99, 33),
             "
-   Health    Clean up    History                                              ASUS TUF Gaming F15
-                         ───────
 
-   Disk use is up since 12 Dec
+    Health     Clean up     History                                          ASUS TUF Gaming F15
 
-                                Before                Now             Change
-     Disk used                  60%     12 Dec        76%             up 16 points
-     Battery capacity           55.7%   12 Dec        55.7%           no change
-     SSD wear                   23%     8 Dec         -               not checked since
-     Temperature under load     95°C    9 Dec         -               not tested since
+    Disk use is up since 12 Dec
 
-   Disk used, 10 to 23 Dec
+                               Before                Now             Change
+  ▌ Disk used                  60%     12 Dec        76%             up 16 points
+    Battery capacity           55.7%   12 Dec        55.7%           no change
+    SSD wear                   23%     8 Dec         -               not checked since
+    Temperature under load     95°C    9 Dec         -               not tested since
+
+    Disk used, 10 to 23 Dec
      100%
                                                                  ▁▁▁   ▂▂▂   ▃▃▃   ▄▄▄   ▄▄▄
            ▆▆▆   ▅▅▅   ▅▅▅   ▅▅▅   ▆▆▆   ▆▆▆   ▇▇▇   ███   ▇▇▇   ███   ███   ███   ███   ███
@@ -199,13 +216,18 @@ mod tests {
            ─────────────────────────────────────────────────────────────────────────────────
            10    11    12    13    14    15    16    17    18    19    20    21    22    23
 
-   Notes
-     12 Dec   Health saved
-     9 Dec    Load test reached 95°C, sehatop installed
-     8 Dec    Disk speed test and SSD check
+    Notes
+    12 Dec   Health saved
+    9 Dec    Load test reached 95°C, sehatop installed
+    8 Dec    Disk speed test and SSD check
 
 
-   ↑↓ select    Enter see all notes    Tab next page    q quit
+
+
+
+
+    ↑↓ select    Enter all notes    Tab next page    ? all keys    q quit
+
 "
         );
     }
@@ -213,34 +235,34 @@ mod tests {
     #[test]
     fn short_windows_drop_the_notes_first_and_then_the_chart() {
         let mut a = opened(En);
-        let small = lines(&render(&mut a, 80, 24));
-        assert_eq!(small[6], "     Disk used               60%     12 Dec   76%       up 16 points");
-        assert!(small[11].contains("Disk used, 10 to 23 Dec"));
-        assert!(small[19].contains("10  11  12") && small[19].ends_with("23"));
+        let small = page(&mut a, 80, 24);
+        assert_eq!(small[3], "Disk used               60%     12 Dec   76%       up 16 points");
+        assert!(small[8].contains("Disk used, 10 to 23 Dec"));
+        assert!(small[16].contains("10  11  12") && small[16].ends_with("23"));
         assert!(!small.iter().any(|l| l.contains("Health saved")));
 
-        let tiny = lines(&render(&mut a, 60, 16));
+        let tiny = page(&mut a, 60, 16);
         assert!(!tiny.iter().any(|l| l.contains("10 to 23") || l.contains("█")));
-        assert!(tiny[9].contains("Temperature under load") && tiny[9].contains("not tested s…"));
+        assert_eq!(tiny[6], "Temperature under load 95°C   -      not tested since");
     }
 
     #[test]
     fn the_chart_follows_the_selection_and_the_last_bar_is_bright() {
         let mut a = opened(En);
         let buffer = render(&mut a, 100, 28);
-        let bar = |x: u16| (buffer[(x, 17)].fg, buffer[(x, 17)].modifier.contains(Modifier::DIM));
+        let bar = |x: u16| (buffer[(x, 18)].fg, buffer[(x, 18)].modifier.contains(Modifier::DIM));
         assert_eq!(bar(11), (Color::Blue, true));
         assert_eq!(bar(89), (Color::Blue, false));
 
         key(&mut a, KeyCode::Down);
-        let page = lines(&render(&mut a, 100, 28));
-        assert!(page[11].contains("Battery capacity, 10 to 23 Dec"));
+        let shown = page(&mut a, 100, 28);
+        assert!(shown[8].contains("Battery capacity, 10 to 23 Dec"));
         // Nothing was measured on the 12th: a gap in the bars, but its day is still there.
-        assert_eq!(page[17].chars().skip(11).take(21).collect::<String>(), "███   ███         ███");
-        assert!(page[19].contains("11    12    13"));
+        assert_eq!(shown[14].chars().skip(7).take(21).collect::<String>(), "███   ███         ███");
+        assert!(shown[16].contains("11    12    13"));
         // This line has no chart, so the notes move up.
         key(&mut a, KeyCode::End);
-        assert_eq!(lines(&render(&mut a, 100, 28))[11], "   Notes");
+        assert_eq!(page(&mut a, 100, 28)[8], "Notes");
     }
 
     #[test]
@@ -250,14 +272,14 @@ mod tests {
             (1..=40).rev().map(|i| (format!("{i} Dec"), format!("Note number {i}"))).collect();
         a.set_history(trends(), String::new(), many);
         key(&mut a, KeyCode::Enter);
-        let page = lines(&render(&mut a, 80, 24));
-        assert_eq!(page[3], "   Notes");
-        assert_eq!(page[5], "     40 Dec   Note number 40");
-        assert_eq!(page[23], "   ↑↓ scroll    Esc back");
+        let shown = page(&mut a, 80, 24);
+        assert_eq!(shown[0], "Notes");
+        assert_eq!(shown[2], "40 Dec   Note number 40");
+        assert_eq!(footer(&mut a, 80, 24), "↑↓ scroll    Esc back    Tab next page    ? all keys    q quit");
         keys(&mut a, KeyCode::Down, 60);
-        assert_eq!(lines(&render(&mut a, 80, 24))[21], "     1 Dec    Note number 1");
+        assert_eq!(page(&mut a, 80, 24).last().unwrap(), "1 Dec    Note number 1");
         key(&mut a, KeyCode::Esc);
-        assert!(lines(&render(&mut a, 80, 24))[5].contains("Before"));
+        assert!(page(&mut a, 80, 24)[2].contains("Before"));
     }
 
     #[test]
@@ -266,16 +288,16 @@ mod tests {
             let mut a = app(lang);
             key(&mut a, KeyCode::BackTab);
             key(&mut a, KeyCode::Enter);
-            let page = lines(&render(&mut a, 60, 16));
+            let shown = page(&mut a, 60, 16);
             assert_eq!(
-                page[3].trim(),
+                shown[0].trim(),
                 lang.t(
                     "Numbers appear here after the first days",
                     "Angkanya muncul di sini setelah beberapa hari"
                 )
             );
-            assert!(page[4..15].iter().all(String::is_empty));
-            assert!(!page[15].contains("Enter"));
+            assert!(shown[1..].iter().all(String::is_empty));
+            assert!(!footer(&mut a, 60, 16).contains("Enter"));
         }
     }
 
@@ -290,11 +312,11 @@ mod tests {
                 list[0].now = Some("100.0%".into());
                 list[0].change = "x".repeat(40);
                 a.set_history(list, "h".repeat(200), Vec::new());
-                let page = lines(&render(&mut a, w, h));
-                let row = &page[6];
+                let shown = page(&mut a, w, h);
+                let row = &shown[3];
                 assert!(row.contains("load ") && row.matches("100.0% ").count() == 2, "{row}");
-                assert_eq!(row.chars().count(), usize::from(w) - 3, "{row}");
-                assert_eq!(page[3].chars().count(), usize::from(w) - 3);
+                assert_eq!(row.chars().count(), usize::from(w) - 7, "{row}");
+                assert_eq!(shown[0].chars().count(), usize::from(w) - 7);
             }
         }
     }

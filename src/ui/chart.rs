@@ -1,81 +1,95 @@
-//! The two charts: the live temperature as a thin line, and one bar per day or test.
+//! The two charts: the live temperature as a filled area, and one bar per day or test.
 
 use std::collections::VecDeque;
 
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 
 use super::app::CHART_SECONDS;
 use super::canvas::Canvas;
 use super::text::width;
 use crate::history::Trend;
 
-/// Height of a chart, without its title and labels below.
+/// Height of the bars, without the title and the labels below.
 pub const CHART_ROWS: u16 = 6;
+/// The live temperature takes the space that is left, within these limits.
+const LEAST_ROWS: u16 = 4;
+const MOST_ROWS: u16 = 8;
 
 /// The range a laptop CPU moves in: it idles above 40° and protects itself at about 100°.
 const LOW: f64 = 40.0;
 const HIGH: f64 = 100.0;
 
-/// Left edge of the temperature line and of the bars. The labels end two columns before.
-const LINE_X: u16 = 10;
-const BARS_X: u16 = 11;
+/// Left edge of the bars. The labels end two columns before.
+const BARS_X: u16 = 7;
 const BAR: u16 = 3;
 
-/// The last two minutes, newest at the right, with a dashed line at the limit.
-pub fn temperature(c: &mut Canvas, y: u16, samples: &VecDeque<Option<f64>>, limit: f64) {
+/// The last two minutes, newest at the right, with a dashed line at the limit. Starts with its
+/// title in row `y` and ends before row `end`, or is left out when there is too little space.
+pub fn temperature(c: &mut Canvas, y: u16, end: u16, samples: &VecDeque<Option<f64>>, limit: f64) {
+    let rows = end.saturating_sub(y + 1).min(MOST_ROWS);
+    if rows < LEAST_ROWS {
+        return;
+    }
+    c.live();
+    let (theme, right) = (c.theme, c.width());
     c.title(y, c.lang.t("Temperature, last 2 minutes", "Suhu 2 menit terakhir"));
-    let top = y + 1;
-    // Room for "limit 100°C" at the right edge.
-    let cells = c.right_edge().saturating_sub(25);
-    let share = ((HIGH - limit) / (HIGH - LOW)).clamp(0.0, 1.0);
-    let limit_row = top + ((f64::from(CHART_ROWS) * share) as u16).min(CHART_ROWS - 1);
-    c.put_times(LINE_X, limit_row, "┄", cells, c.theme.quiet(c.theme.yellow()));
     let degrees = c.lang.num(limit, 0);
     let note = c.lang.t(format!("limit {degrees}°C"), format!("batas {degrees}°C"));
-    c.put_right(c.right_edge(), limit_row, &note, c.theme.muted());
-    c.put_right(LINE_X - 2, top, &format!("{HIGH}°"), c.theme.muted());
-    c.put_right(LINE_X - 2, top + CHART_ROWS - 1, &format!("{LOW}°"), c.theme.muted());
+    c.put_right(right, y, &note, theme.quiet(theme.yellow()));
 
+    let bottom = y + rows;
+    let limit_row = bottom - (share(limit) * f64::from(rows)).ceil().max(1.0) as u16 + 1;
+    c.put_times(0, limit_row, "╌", right, theme.quiet(theme.yellow()));
     let samples: Vec<Option<f64>> = samples.iter().copied().collect();
-    for (row, dots) in (top..).zip(trace(&samples, cells.into())) {
-        for (x, mask) in (LINE_X..).zip(dots) {
-            if let Some(dots) = char::from_u32(0x2800 + u32::from(mask)).filter(|_| mask != 0) {
-                c.put(x, row, dots.encode_utf8(&mut [0; 4]), c.theme.blue());
+    for (x, value) in (0..).zip(per_column(&samples, right.into())) {
+        let Some(value) = value else { continue };
+        let filled = eighths(share(value), rows);
+        for (row, block) in (y + 1..=bottom).rev().zip(blocks(filled)) {
+            let hot = value > limit && is_hot(bottom - row, rows, filled, limit);
+            let colour = if hot { theme.yellow() } else { theme.blue() };
+            c.put(x, row, block, theme.quiet(colour));
+            if row == limit_row && block == "█" && !theme.coloured() {
+                // Nothing but this line would tell where the limit is.
+                c.put(x, row, "╌", Style::new().add_modifier(Modifier::REVERSED | Modifier::DIM));
             }
         }
     }
 }
 
-/// Braille dots of the line: one mask per cell, row by row. Two minutes always fill the whole
-/// width, so the line starts further right while the app is still young.
-fn trace(samples: &[Option<f64>], cells: usize) -> Vec<Vec<u8>> {
-    const DOTS: [[u8; 4]; 2] = [[1, 2, 4, 64], [8, 16, 32, 128]];
-    let rows = usize::from(CHART_ROWS);
-    let last = rows * 4 - 1;
+/// Is this cell of a column above the limit? The highest one always is when the value is, however
+/// little it is above.
+fn is_hot(row: u16, rows: u16, filled: u32, limit: f64) -> bool {
+    let middle = LOW + (f64::from(row) + 0.5) * (HIGH - LOW) / f64::from(rows);
+    middle > limit || u32::from(row) == filled.div_ceil(8) - 1
+}
+
+fn share(temperature: f64) -> f64 {
+    ((temperature - LOW) / (HIGH - LOW)).clamp(0.0, 1.0)
+}
+
+/// Height in eighths of a cell. A measured value always shows, however small.
+fn eighths(share: f64, rows: u16) -> u32 {
+    ((share * f64::from(rows * 8)).round() as u32).max(1)
+}
+
+/// The cells of a column of this height, from the bottom up.
+fn blocks(eighths: u32) -> impl Iterator<Item = &'static str> {
+    const BLOCKS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+    (0..eighths.div_ceil(8)).map(move |row| BLOCKS[(eighths - row * 8).min(8) as usize - 1])
+}
+
+/// One value per column. Two minutes always fill the whole width, so the chart starts further
+/// right while the app is still young.
+fn per_column(samples: &[Option<f64>], columns: usize) -> Vec<Option<f64>> {
     let missing = CHART_SECONDS.saturating_sub(samples.len());
-    let columns = cells * 2;
-    let mut grid = vec![vec![0; cells]; rows];
-    let mut before: Option<usize> = None;
-    for column in 0..columns {
+    let value = |column: usize| {
         let from = column * CHART_SECONDS / columns;
         let to = ((column + 1) * CHART_SECONDS / columns).max(from + 1);
         // When several seconds share a column the hottest one counts, so no peak is lost.
-        let value = (from..to)
-            .filter_map(|second| samples.get(second.checked_sub(missing)?).copied().flatten())
-            .reduce(f64::max);
-        let Some(value) = value else {
-            before = None;
-            continue;
-        };
-        let share = 1.0 - (value.clamp(LOW, HIGH) - LOW) / (HIGH - LOW);
-        let dot = ((last as f64 * share).round() as usize).min(last);
-        let other = before.unwrap_or(dot);
-        for d in dot.min(other)..=dot.max(other) {
-            grid[d / 4][column / 2] |= DOTS[column % 2][d % 4];
-        }
-        before = Some(dot);
-    }
-    grid
+        let seconds = (from..to).filter_map(|second| samples.get(second.checked_sub(missing)?).copied());
+        seconds.flatten().reduce(f64::max)
+    };
+    (0..columns).map(value).collect()
 }
 
 /// One bar per day or test, the last one bright. Needs `CHART_ROWS` and two rows below them.
@@ -84,7 +98,7 @@ pub fn bars(c: &mut Canvas, top: u16, trend: &Trend) {
     let bottom = top + CHART_ROWS - 1;
     c.put_right(BARS_X - 2, top, &trend.high.1, theme.muted());
     c.put_right(BARS_X - 2, bottom, &trend.low.1, theme.muted());
-    let room = c.right_edge().saturating_sub(BARS_X);
+    let room = c.width().saturating_sub(BARS_X);
     let (shown, gap) = spacing(&trend.bars, room);
     let bars = &trend.bars[trend.bars.len() - shown..];
     let Some(last) = shown.checked_sub(1) else { return };
@@ -92,20 +106,19 @@ pub fn bars(c: &mut Canvas, top: u16, trend: &Trend) {
     c.put_times(BARS_X, bottom + 1, "─", x(last) + BAR - BARS_X, theme.rest());
     for (i, (_, value)) in bars.iter().enumerate() {
         let style = if i == last { theme.blue() } else { theme.quiet(theme.blue()) };
-        let mut eighths = value.map_or(0, |v| height(v, trend.low.0, trend.high.0));
-        for row in (top..=bottom).rev() {
-            let Some(block) = char::from_u32(0x2580 + eighths.min(8)).filter(|_| eighths > 0) else { break };
-            c.put_times(x(i), row, block.encode_utf8(&mut [0; 4]), BAR, style);
-            eighths = eighths.saturating_sub(8);
+        let Some(value) = value else { continue };
+        let filled = height(*value, trend.low.0, trend.high.0);
+        for (row, block) in (top..=bottom).rev().zip(blocks(filled)) {
+            c.put_times(x(i), row, block, BAR, style);
         }
     }
     labels(c, bottom + 2, bars, x);
 }
 
-/// Height of a bar in eighths of a cell. A measured value always shows, however small.
+/// Height of a bar in eighths of a cell.
 fn height(value: f64, low: f64, high: f64) -> u32 {
     let share = if high > low { ((value - low) / (high - low)).clamp(0.0, 1.0) } else { 0.0 };
-    ((share * f64::from(CHART_ROWS * 8)).round() as u32).max(1)
+    eighths(share, CHART_ROWS)
 }
 
 /// How many of the newest bars fit, and the gap between them. Wide labels get wider gaps.
@@ -121,7 +134,7 @@ fn spacing(bars: &[(String, Option<f64>)], room: u16) -> (usize, u16) {
 
 /// From the newest to the oldest; a label that would touch its neighbour is left out.
 fn labels(c: &mut Canvas, y: u16, bars: &[(String, Option<f64>)], x: impl Fn(usize) -> u16) {
-    let mut end = c.right_edge();
+    let mut end = c.width();
     for (i, (label, _)) in bars.iter().enumerate().rev() {
         let last = i + 1 == bars.len();
         let wide = width(label) as u16;
@@ -139,32 +152,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_line_covers_two_minutes_with_the_newest_at_the_right() {
-        // 60 cells have 120 dot columns, one per second.
-        let grid = trace(&[Some(100.0), Some(40.0)], 60);
-        assert!(grid.iter().all(|row| row[..59].iter().all(|m| *m == 0)));
-        assert_eq!(grid[0][59], 1 | 8 | 16 | 32 | 128, "first at the top, then down");
-        assert_eq!(grid[5][59], 8 | 16 | 32 | 128);
+    fn the_area_covers_two_minutes_with_the_newest_at_the_right() {
+        let columns = per_column(&[Some(100.0), Some(40.0)], 60);
+        assert!(columns[..59].iter().all(Option::is_none));
+        assert_eq!(columns[59], Some(100.0), "the hottest of the two seconds");
+        // Wider than one column per second.
+        let columns = per_column(&[Some(70.0)], 240);
+        assert_eq!(columns.iter().flatten().count(), 2);
     }
 
     #[test]
     fn missing_readings_leave_a_gap() {
         let mut samples = vec![Some(70.0); 120];
         samples[10..20].fill(None);
-        let grid = trace(&samples, 60);
-        let has_dots = |x: usize| grid.iter().any(|row| row[x] != 0);
-        assert!(has_dots(4) && !has_dots(5) && !has_dots(9) && has_dots(10));
-        assert!(trace(&[], 60).iter().flatten().all(|m| *m == 0));
+        let columns = per_column(&samples, 60);
+        assert!(columns[4].is_some() && columns[5..10].iter().all(Option::is_none) && columns[10].is_some());
+        assert!(per_column(&[], 60).iter().all(Option::is_none));
     }
 
     #[test]
-    fn narrow_charts_keep_the_peak_and_values_outside_the_range_stay_inside() {
-        let mut samples = vec![Some(60.0); 120];
-        samples[61] = Some(140.0);
-        samples[..4].fill(Some(-5.0));
-        let grid = trace(&samples, 26);
-        assert!(grid[0].iter().any(|m| *m != 0));
-        assert!(grid[5][0] != 0);
+    fn columns_are_as_high_as_their_value() {
+        let column = |value, rows| blocks(eighths(share(value), rows)).collect::<String>();
+        assert_eq!(column(100.0, 6), "██████");
+        assert_eq!(column(140.0, 6), "██████");
+        assert_eq!(column(65.0, 6), "██▄");
+        assert_eq!(column(-5.0, 6), "▁", "a measured value always shows");
+    }
+
+    #[test]
+    fn only_the_part_above_the_limit_is_hot() {
+        let hot = |value: f64, rows: u16| -> Vec<u16> {
+            let filled = eighths(share(value), rows);
+            (0..filled.div_ceil(8) as u16).filter(|row| is_hot(*row, rows, filled, 90.0)).collect()
+        };
+        assert_eq!(hot(95.0, 6), [5]);
+        assert_eq!(hot(95.0, 8), [7]);
+        assert_eq!(hot(91.0, 8), [6], "a little above still shows");
+        assert_eq!(hot(100.0, 4), [3]);
     }
 
     #[test]

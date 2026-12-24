@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event as input;
 use serde_json::Value;
 
-use super::app::{App, Effect, Event, draw};
+use super::app::{App, Effect, Event};
+use super::frame::draw;
 use super::terminal::{Screen, read_visibly, restore, run_visibly, say, wait_for_enter};
 use super::test_run::STRESS_SECONDS;
 use super::theme::Theme;
@@ -191,18 +192,19 @@ impl Runtime {
             // Asking the terminal again could give another size than the one this frame has.
             let size = frame.area();
             app.resize(size.width, size.height);
-            draw(app, frame);
+            app.drawn = draw(app, frame);
         })?;
         app.dirty = false;
         Ok(())
     }
 
-    /// Wait for a key, then take everything that is already there.
+    /// Wait for a key or a click, then take everything that is already there.
     fn keys(&mut self, mut wait: Duration) -> io::Result<Vec<Effect>> {
         let mut effects = Vec::new();
         while input::poll(wait)? {
             match input::read()? {
                 input::Event::Key(key) => effects.extend(self.app.on_key(key)),
+                input::Event::Mouse(mouse) => effects.extend(self.app.on_mouse(mouse)),
                 input::Event::Resize(..) => self.app.dirty = true,
                 _ => {}
             }
