@@ -55,7 +55,7 @@ fn draw_page(app: &App, layout: &Layout, c: &mut Canvas) {
             let disk = app.data.disk.as_ref().and_then(|d| d.root);
             app.cleanup.draw(&mut c.part(layout.page), disk);
         }
-        (Page::History, _) => app.history.draw(&mut c.part(layout.page)),
+        (Page::History, _) => app.history.draw(layout, c),
     }
 }
 
@@ -64,7 +64,7 @@ fn hints(app: &App, layout: &Layout) -> Vec<Hint> {
         Page::Health if app.in_pane() => detail::hints(app, layout.pane()),
         Page::Health => health::hints(app, layout.pane()),
         Page::CleanUp => app.cleanup.hints(app.lang, layout.page),
-        Page::History => app.history.hints(app.lang, layout.page),
+        Page::History => app.history.hints(app.lang, layout),
     }
 }
 
@@ -125,12 +125,14 @@ fn draw_too_small(c: &mut Canvas) {
 #[cfg(test)]
 mod tests {
     use ratatui::crossterm::event::KeyCode;
+    use ratatui::style::Color;
 
     use super::super::app::{Effect, Event};
     use super::super::fixtures::{
-        app, bar, checks, click, footer, items, key, lines, notes, open, render, trends, with_checks,
+        app, bar, checks, click, footer, items, key, lines, notes, open, render, trends_in, with_checks,
     };
     use super::super::message::{Tone, Undo};
+    use super::super::theme::Theme;
     use super::*;
     use crate::clean::ScanEvent;
     use crate::history::Entry;
@@ -179,7 +181,7 @@ mod tests {
         ways.iter()
             .map(|way| {
                 let mut a = with_checks(app(lang), checks());
-                a.set_history(trends(), "Disk use is up since 12 Dec".into(), notes());
+                a.set_history(trends_in(lang), "Disk use is up since 12 Dec".into(), notes());
                 for item in items() {
                     a.on_event(Event::Scan(ScanEvent::Item(item)));
                 }
@@ -286,6 +288,27 @@ mod tests {
                             .take((split.pane.x - split.list.right()).into())
                             .collect();
                         assert_eq!(between.trim_matches([' ', '▌', '│']), "", "{w}x{h}\n{shown}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_behind_a_dialog_keeps_its_colour() {
+        for theme in [app(En).theme, Theme::PLAIN] {
+            for mut a in views(En) {
+                (a.theme, a.help) = (theme, a.dialog.is_none());
+                let buffer = render(&mut a, 113, 33);
+                let corner = |symbol| {
+                    let at = buffer.content.iter().position(|cell| cell.symbol() == symbol).unwrap();
+                    buffer.pos_of(at)
+                };
+                let (from, to) = (corner("╭"), corner("╯"));
+                for y in 0..33 {
+                    for x in (0..113).filter(|x| !(from.1..=to.1).contains(&y) || *x < from.0 || *x > to.0) {
+                        let colour = buffer[(x, y)].fg;
+                        assert!(matches!(colour, Color::Reset | Color::Rgb(..)), "{x}, {y}: {colour}");
                     }
                 }
             }

@@ -2,15 +2,14 @@
 
 use std::collections::VecDeque;
 
+use chrono::{Datelike, NaiveDate};
 use ratatui::style::{Modifier, Style};
 
 use super::app::CHART_SECONDS;
 use super::canvas::Canvas;
 use super::text::width;
-use crate::history::Trend;
+use crate::history::Chart;
 
-/// Height of the bars, without the title and the labels below.
-pub const CHART_ROWS: u16 = 6;
 /// The live temperature takes the space that is left, within these limits.
 const LEAST_ROWS: u16 = 4;
 const MOST_ROWS: u16 = 8;
@@ -19,9 +18,31 @@ const MOST_ROWS: u16 = 8;
 const LOW: f64 = 40.0;
 const HIGH: f64 = 100.0;
 
-/// Left edge of the bars. The labels end two columns before.
-const BARS_X: u16 = 7;
-const BAR: u16 = 3;
+/// Bars start here, two columns after the labels of the scale: "100%".
+const BARS_X: u16 = 6;
+/// At the right of the bars: two blank columns and the label of the limit, "80%".
+const LIMIT_WIDTH: u16 = 5;
+/// Rows of the bars. Less shows no difference between two of them. With more they turn into towers,
+/// unless there are many of them in a wide window.
+const LEAST_BAR_ROWS: u16 = 4;
+const MOST_BAR_ROWS: u16 = 14;
+const ROWS_PER_COLUMN: f64 = 0.25;
+/// With fewer rows every one of them counts.
+const ROOMY_BAR_ROWS: u16 = 6;
+/// The line below the bars, and the days.
+const BELOW_BARS: u16 = 2;
+/// Rows of the smallest chart.
+pub const LEAST_HEIGHT: u16 = LEAST_BAR_ROWS + BELOW_BARS;
+/// Wider bars look like blocks.
+const MOST_BAR: u16 = 3;
+/// About two weeks. The bars get wider only when this many days are in view.
+const LEAST_DAYS: usize = 12;
+/// From one test to the next, when there are only a few: enough for a day and its month.
+const MOST_STEP: u16 = 8;
+/// One or two readings are no chart. The sentence above it says it better.
+const LEAST_READINGS: usize = 3;
+/// Between the days below the bars, counted from one start to the next.
+const LEAST_LABEL_STEP: u16 = 5;
 
 /// The last two minutes, newest at the right, with a dashed line at the limit. Starts with its
 /// title in row `y` and ends before row `end`, or is left out when there is too little space.
@@ -92,58 +113,150 @@ fn per_column(samples: &[Option<f64>], columns: usize) -> Vec<Option<f64>> {
     (0..columns).map(value).collect()
 }
 
-/// One bar per day or test, the last one bright. Needs `CHART_ROWS` and two rows below them.
-pub fn bars(c: &mut Canvas, top: u16, trend: &Trend) {
+/// How wide the bars are, how far apart, and how many of the newest are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Spacing {
+    bar: u16,
+    gap: u16,
+    shown: usize,
+}
+
+impl Spacing {
+    fn new(chart: &Chart, room: u16) -> Spacing {
+        let fits = |step: u16| usize::from((room + 1) / step);
+        let count = chart.bars.len();
+        if let Some(days) = chart.days {
+            // Every day of the change should be in view. When that is hopeless, more days than
+            // that don't help, and wider bars look better.
+            let needed = days.max(LEAST_DAYS);
+            let bar = (1..=MOST_BAR).rev().find(|bar| fits(bar + 1) >= needed).unwrap_or(2);
+            return Spacing { bar, gap: 1, shown: fits(bar + 1).min(count) };
+        }
+        let shown = fits(3).min(count);
+        let step = ((room + 1) / (shown as u16).max(1)).min(MOST_STEP);
+        let bar = (step - 1).min(MOST_BAR);
+        Spacing { bar, gap: step - bar, shown }
+    }
+
+    fn step(self) -> u16 {
+        self.bar + self.gap
+    }
+
+    /// Left edge of this bar. The newest one always ends at the right.
+    fn x(self, i: usize, room: u16) -> u16 {
+        BARS_X + room - self.bar - (self.shown - 1 - i) as u16 * self.step()
+    }
+}
+
+/// What a value looks like in a chart of this many rows.
+struct Scale<'a> {
+    chart: &'a Chart,
+    rows: u16,
+}
+
+impl Scale<'_> {
+    fn share(&self, value: f64) -> f64 {
+        ((value - self.chart.low) / (self.chart.high - self.chart.low)).clamp(0.0, 1.0)
+    }
+
+    /// The row with the line at the limit, from the bottom up.
+    fn limit(&self) -> u16 {
+        ((self.share(self.chart.limit) * f64::from(self.rows)) as u16).min(self.rows - 1)
+    }
+
+    /// Height of a bar in eighths of a cell, or in whole cells of eight. It reaches the line only
+    /// when the value does.
+    fn height(&self, value: f64, whole: bool) -> u32 {
+        let height = eighths(self.share(value), self.rows);
+        let (height, least) = if whole { (((height + 4) / 8).max(1) * 8, 8) } else { (height, 1) };
+        let limit = u32::from(self.limit()) * 8;
+        if value < self.chart.limit { height.min(limit) } else { height.max(limit + least) }
+    }
+
+    /// Is this row of a bar on the wrong side of the limit?
+    fn is_hot(&self, row: u16, value: f64) -> bool {
+        self.chart.worse_above && value >= self.chart.limit && row >= self.limit()
+    }
+}
+
+/// One bar per day or test, the newest one at the right and bright, with a scale, the days, and a
+/// dotted line where the Health page starts to warn. It has the rows from `y` to `end` (not
+/// included). `false`: there are too few readings for a chart.
+pub fn bars(c: &mut Canvas, y: u16, end: u16, chart: &Chart) -> bool {
+    let room = c.width().saturating_sub(BARS_X + LIMIT_WIDTH);
+    let spacing = Spacing::new(chart, room);
+    let bars = &chart.bars[chart.bars.len() - spacing.shown..];
+    if bars.iter().filter(|(_, value)| value.is_some()).count() < LEAST_READINGS {
+        return false;
+    }
+    let space = end.saturating_sub(y + BELOW_BARS);
+    if space < LEAST_BAR_ROWS {
+        return true;
+    }
+    let most = MOST_BAR_ROWS.max((f64::from(room) * ROWS_PER_COLUMN) as u16);
+    // Blank rows above it are nice to have, but not in place of the chart.
+    let air = if space >= most + 2 { 2 } else { u16::from(space > ROOMY_BAR_ROWS) };
+    let (y, rows) = (y + air, (space - air).min(most));
     let theme = c.theme;
-    let bottom = top + CHART_ROWS - 1;
-    c.put_right(BARS_X - 2, top, &trend.high.1, theme.muted());
-    c.put_right(BARS_X - 2, bottom, &trend.low.1, theme.muted());
-    let room = c.width().saturating_sub(BARS_X);
-    let (shown, gap) = spacing(&trend.bars, room);
-    let bars = &trend.bars[trend.bars.len() - shown..];
-    let Some(last) = shown.checked_sub(1) else { return };
-    let x = |i: usize| BARS_X + i as u16 * (BAR + gap);
-    c.put_times(BARS_X, bottom + 1, "─", x(last) + BAR - BARS_X, theme.rest());
+    let scale = Scale { chart, rows };
+    let bottom = y + rows - 1;
+    let label = |value: f64| format!("{}{}", value.round(), chart.unit);
+    let middle = (chart.low + chart.high) / 2.0;
+    c.put_right(BARS_X - 2, y, &label(chart.high), theme.muted());
+    c.put_right(BARS_X - 2, bottom, &label(chart.low), theme.muted());
+    // In a lower chart it would stand right above the lowest one.
+    if rows >= ROOMY_BAR_ROWS {
+        c.put_right(BARS_X - 2, bottom + 1 - rows / 2, &label(middle), theme.muted());
+    }
+    let limit = bottom - scale.limit();
+    c.put_times(BARS_X, limit, "╌", room, theme.quiet(theme.yellow()));
+    c.put(BARS_X + room + 2, limit, &label(chart.limit), theme.quiet(theme.yellow()));
+
     for (i, (_, value)) in bars.iter().enumerate() {
-        let style = if i == last { theme.blue() } else { theme.quiet(theme.blue()) };
-        let Some(value) = value else { continue };
-        let filled = height(*value, trend.low.0, trend.high.0);
-        for (row, block) in (top..=bottom).rev().zip(blocks(filled)) {
-            c.put_times(x(i), row, block, BAR, style);
+        let Some(value) = *value else { continue };
+        let newest = i + 1 == bars.len();
+        // Without colours only a shape tells the newest one from the others.
+        let shaded = !newest && !theme.coloured();
+        for (row, block) in (0..).zip(blocks(scale.height(value, shaded))) {
+            let colour = if scale.is_hot(row, value) { theme.yellow() } else { theme.blue() };
+            let style = if newest { colour } else { theme.quiet(colour) };
+            let block = if shaded { "▒" } else { block };
+            c.put_times(spacing.x(i, room), bottom - row, block, spacing.bar, style);
         }
     }
-    labels(c, bottom + 2, bars, x);
+    c.put_times(BARS_X, bottom + 1, "─", room, theme.rest());
+    days(c, bottom + 2, chart, spacing, room);
+    true
 }
 
-/// Height of a bar in eighths of a cell.
-fn height(value: f64, low: f64, high: f64) -> u32 {
-    let share = if high > low { ((value - low) / (high - low)).clamp(0.0, 1.0) } else { 0.0 };
-    eighths(share, CHART_ROWS)
-}
+/// The days below the bars, from the newest to the oldest. One that would touch its neighbour is
+/// left out. The month stands where it changes.
+fn days(c: &mut Canvas, y: u16, chart: &Chart, spacing: Spacing, room: u16) {
+    let bars = &chart.bars[chart.bars.len() - spacing.shown..];
+    let Some(((newest, _), older)) = bars.split_last() else { return };
+    let name = |day: &NaiveDate| c.lang.day(&day.to_string());
+    let every = if chart.days.is_some() { LEAST_LABEL_STEP.div_ceil(spacing.step()).into() } else { 1 };
 
-/// How many of the newest bars fit, and the gap between them. Wide labels get wider gaps.
-fn spacing(bars: &[(String, Option<f64>)], room: u16) -> (usize, u16) {
-    let label = bars.iter().map(|(text, _)| width(text) as u16).max().unwrap_or(0);
-    let wanted = (label + 1).saturating_sub(BAR).max(3);
-    let fits = |gap: u16| usize::from((room + gap) / (BAR + gap));
-    match (1..=wanted).rev().find(|gap| fits(*gap) >= bars.len()) {
-        Some(gap) => (bars.len(), gap),
-        None => (fits(1).min(bars.len()), 1),
-    }
-}
-
-/// From the newest to the oldest; a label that would touch its neighbour is left out.
-fn labels(c: &mut Canvas, y: u16, bars: &[(String, Option<f64>)], x: impl Fn(usize) -> u16) {
-    let mut end = c.width();
-    for (i, (label, _)) in bars.iter().enumerate().rev() {
-        let last = i + 1 == bars.len();
-        let wide = width(label) as u16;
-        let at = if last { x(i).min(end.saturating_sub(wide)) } else { x(i) };
-        if label.is_empty() || at + wide > end {
+    let mut labels = vec![(spacing.x(older.len(), room), newest.day().to_string())];
+    let mut last = *newest;
+    for (i, (day, _)) in older.iter().enumerate().rev() {
+        // Several tests of one day need its name only once.
+        if (older.len() - i) % every != 0 || *day == last {
             continue;
         }
-        c.put(at, y, label, if last { Style::new() } else { c.theme.muted() });
-        end = at.saturating_sub(1);
+        let same_month = (day.year(), day.month()) == (last.year(), last.month());
+        let label = if same_month { day.day().to_string() } else { name(day) };
+        let x = spacing.x(i, room);
+        if labels.last().is_some_and(|(next, _)| x + width(&label) as u16 + 2 <= *next) {
+            labels.push((x, label));
+            last = *day;
+        }
+    }
+    let month = name(newest).split(' ').nth(1).unwrap_or_default().to_string();
+    c.put(BARS_X + room + 2, y, &month, c.theme.muted());
+    for (i, (x, label)) in labels.iter().enumerate() {
+        let style = if i == 0 { Style::new().add_modifier(Modifier::BOLD) } else { c.theme.muted() };
+        c.put(*x, y, label, style);
     }
 }
 
@@ -191,22 +304,81 @@ mod tests {
         assert_eq!(hot(100.0, 4), [3]);
     }
 
-    #[test]
-    fn bars_shrink_their_gaps_before_old_ones_are_dropped() {
-        let days = |n: usize, label: &str| vec![(label.to_string(), Some(1.0)); n];
-        assert_eq!(spacing(&days(14, "23"), 86), (14, 3));
-        assert_eq!(spacing(&days(14, "23"), 66), (14, 1));
-        assert_eq!(spacing(&days(14, "23"), 46), (11, 1));
-        assert_eq!(spacing(&days(3, "12 Dec"), 86), (3, 4));
-        assert_eq!(spacing(&[], 86).0, 0);
+    /// A chart with this many days or tests, the newest on 24 December.
+    fn chart(values: &[Option<f64>], days: Option<usize>) -> Chart {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let back = (0..values.len() as u64).rev().map(|back| today - chrono::Days::new(back));
+        Chart {
+            bars: back.zip(values.iter().copied()).collect(),
+            days,
+            low: 0.0,
+            high: 100.0,
+            limit: 80.0,
+            worse_above: true,
+            unit: "%",
+            wait: "",
+        }
     }
 
     #[test]
-    fn bar_heights_follow_the_scale() {
-        assert_eq!(height(76.0, 0.0, 100.0), 36);
-        assert_eq!(height(100.0, 0.0, 100.0), 48);
-        assert_eq!(height(0.0, 0.0, 100.0), 1);
-        assert_eq!(height(500.0, 0.0, 100.0), 48);
-        assert_eq!(height(5.0, 5.0, 5.0), 1);
+    fn bars_are_as_wide_as_the_days_of_the_change_allow() {
+        let spacing = |days: usize, room: u16| {
+            let s = Spacing::new(&chart(&[Some(1.0); 45], Some(days)), room);
+            assert_eq!(
+                (s.gap, s.x(s.shown - 1, room) + s.bar),
+                (1, BARS_X + room),
+                "the newest at the right"
+            );
+            assert!(s.x(0, room) >= BARS_X);
+            (s.bar, s.shown)
+        };
+        // Beside the pane of 100, 113 and 150 columns.
+        assert_eq!([38, 46, 76].map(|room| spacing(0, room)), [(2, 13), (2, 15), (3, 19)]);
+        // Thinner, so that the day of the comparison is in view.
+        assert_eq!([38, 46, 76].map(|room| spacing(17, room)), [(1, 19), (1, 23), (3, 19)]);
+        // It can't be in view anyway.
+        assert_eq!([38, 46, 76].map(|room| spacing(31, room)), [(2, 13), (2, 15), (1, 38)]);
+    }
+
+    #[test]
+    fn a_handful_of_tests_stays_apart_and_many_move_together() {
+        let spacing = |count: usize, room: u16| {
+            let s = Spacing::new(&chart(&vec![Some(1.0); count], None), room);
+            assert_eq!(s.x(count.min(s.shown) - 1, room) + s.bar, BARS_X + room);
+            assert!(s.x(0, room) >= BARS_X);
+            (s.bar, s.gap, s.shown)
+        };
+        assert_eq!(spacing(3, 76), (3, 5, 3));
+        assert_eq!(spacing(6, 46), (3, 4, 6));
+        assert_eq!(spacing(12, 46), (2, 1, 12));
+        assert_eq!(spacing(45, 46), (2, 1, 15), "the newest ones");
+        assert_eq!(Spacing::new(&chart(&[], None), 46).shown, 0);
+    }
+
+    #[test]
+    fn a_bar_reaches_the_line_only_when_its_value_does() {
+        for worse_above in [true, false] {
+            let chart = Chart { worse_above, ..chart(&[], None) };
+            for rows in LEAST_BAR_ROWS..=20 {
+                let scale = Scale { chart: &chart, rows };
+                let line = u32::from(scale.limit());
+                assert!(line < rows.into());
+                for whole in [true, false] {
+                    let cells = |value| scale.height(value, whole).div_ceil(8);
+                    assert!(cells(79.9) <= line && cells(80.0) > line, "{rows} rows");
+                    assert_eq!((cells(0.0), cells(100.0), cells(500.0)), (1, rows.into(), rows.into()));
+                }
+                let hot = |value| (0..rows).filter(|row| scale.is_hot(*row, value)).count();
+                assert_eq!((hot(79.9), hot(80.0) > 0), (0, worse_above));
+            }
+        }
+    }
+
+    #[test]
+    fn heights_follow_the_scale() {
+        let chart = chart(&[], None);
+        let scale = Scale { chart: &chart, rows: 10 };
+        assert_eq!([0.0, 25.0, 50.0, 100.0].map(|v| scale.height(v, false)), [1, 20, 40, 80]);
+        assert_eq!([0.0, 25.0, 50.0, 100.0].map(|v| scale.height(v, true)), [8, 24, 40, 80]);
     }
 }

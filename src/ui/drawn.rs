@@ -17,6 +17,8 @@ pub enum Click {
     Tick(usize),
     /// Run this action, like its number key.
     Action(usize),
+    /// Open all notes.
+    Notes,
     /// The first or the second button of the question.
     Button {
         cancel: bool,

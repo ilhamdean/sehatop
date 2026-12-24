@@ -20,6 +20,11 @@ mod release;
 mod updates;
 
 pub(crate) use cooling::{slow_test, too_slow};
+/// Where the lines of the Health page start to warn. The History page draws the same limits.
+pub(crate) use {
+    battery::WORN as BATTERY_LIMIT, cooling::HOT as HEAT_LIMIT, disk::FILLING_UP as DISK_LIMIT,
+    disk::WORN as WEAR_LIMIT,
+};
 
 /// Column widths of the Health page and the report, in characters.
 pub(crate) const NAME_WIDTH: usize = 14;

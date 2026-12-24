@@ -15,7 +15,7 @@ use crate::lang::Lang;
 const TOP: u16 = 2;
 
 /// Where the text of a note starts, after its day.
-pub const NOTE: u16 = 9;
+pub const NOTE: u16 = 8;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sheet {

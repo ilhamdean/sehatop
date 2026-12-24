@@ -71,7 +71,7 @@ impl App {
                 Page::Health => self.health_key(code, &layout),
                 Page::CleanUp => self.cleanup_key(code, &layout),
                 Page::History => {
-                    self.history.on_key(code, self.lang, layout.page);
+                    self.history.on_key(code, self.lang, &layout);
                     Vec::new()
                 }
             },
@@ -269,7 +269,8 @@ impl App {
                 self.cleanup.select(index, layout.page);
                 self.tick(&layout);
             }
-            (Click::Line(index), Page::History) => self.history.select(index, layout.page),
+            (Click::Line(index), Page::History) => self.history.select(index, self.lang, &layout),
+            (Click::Notes, _) => self.history.open_notes(self.lang),
             _ => {}
         }
         Vec::new()
@@ -314,7 +315,7 @@ impl App {
                 self.selected.go(&ids, list.scroll(self.selected.at(&ids), rows));
             }
             (_, Page::CleanUp) => self.cleanup.scroll(rows, layout.page),
-            (_, Page::History) => self.history.scroll(rows, layout.page),
+            (view, Page::History) => self.history.scroll(rows, view, self.lang, &layout),
         }
     }
 }
@@ -591,9 +592,9 @@ mod tests {
         click(&mut a, Click::Button { cancel: true });
 
         a.go(Page::History);
-        assert!(page(&mut a, 80, 24)[8].starts_with("Disk used, 10 to 23 Dec"));
+        assert!(page(&mut a, 80, 24)[7].starts_with("Disk used  "));
         click(&mut a, Click::Line(1));
-        assert!(page(&mut a, 80, 24)[8].starts_with("Battery capacity, 10 to 23 Dec"));
+        assert!(page(&mut a, 80, 24)[7].starts_with("Battery capacity  "));
     }
 
     #[test]
@@ -685,7 +686,8 @@ mod tests {
         let many = (1..=40).map(|i| (format!("{i} Dec"), format!("Note number {i}"))).collect();
         a.set_history(trends(), String::new(), many);
         a.go(Page::History);
-        key(&mut a, KeyCode::Right);
+        // The first one opens the selected line.
+        keys(&mut a, KeyCode::Right, 2);
         let top = page(&mut a, 60, 16);
         mouse(&mut a, MouseEventKind::ScrollDown, (10, 8));
         assert_eq!(page(&mut a, 60, 16)[2], top[5]);

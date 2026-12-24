@@ -1,10 +1,12 @@
 //! Made-up checks, trends and items for the tests of the app, with the numbers of the design.
 
+use chrono::NaiveDate;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use serde_json::json;
 
 use super::app::{App, Effect, Page};
 use super::drawn::Click;
@@ -13,7 +15,7 @@ use super::layout::{Focus, Layout};
 use super::theme::Theme;
 use crate::checks::{Action, ActionKind, Change, Check, Detail, Level, Measurement};
 use crate::clean::{Item, Job, Work};
-use crate::history::Trend;
+use crate::history::{self, Entry, Trend};
 use crate::lang::Lang;
 use crate::model::{self, Release};
 use crate::update::Version;
@@ -89,7 +91,7 @@ fn part(app: &mut App, width: u16, height: u16, area: fn(&Layout) -> Rect) -> Ve
 
 /// Everything between header and footer, or the list when a pane stands beside it.
 pub fn page(app: &mut App, width: u16, height: u16) -> Vec<String> {
-    part(app, width, height, if app.page == Page::Health { Layout::list } else { |layout| layout.page })
+    part(app, width, height, if app.page == Page::CleanUp { |layout| layout.page } else { Layout::list })
 }
 
 /// The details of the selected check, in the pane or as a page.
@@ -279,38 +281,37 @@ pub fn items() -> Vec<Item> {
     ]
 }
 
-pub fn trends() -> Vec<Trend> {
-    let day = |i: usize| (10 + i).to_string();
-    let used = [62., 61., 60., 61., 63., 62., 64., 66., 65., 68., 70., 72., 74., 76.];
-    let trend = |name: &str, before: (&str, &str), now: Option<&str>, change: &str| Trend {
-        name: name.into(),
-        before: Some((before.0.into(), before.1.into())),
-        now: now.map(String::from),
-        change: change.into(),
-        hot: false,
-        chart_title: format!("{name}, 10 to 23 Dec"),
-        bars: Vec::new(),
-        low: (0.0, "0%".into()),
-        high: (100.0, "100%".into()),
+/// Two weeks of snapshots, one check of the SSD and one load test, seen on 23 December.
+pub fn trends_in(lang: Lang) -> Vec<Trend> {
+    let used = [62., 61., 60., 61., 63., 62., 64., 66., 65., 68., 70., 72., 74.];
+    let entry = |day: usize, kind: &str, data| Entry {
+        ts: format!("2026-12-{day:02}T09:30:00+08:00"),
+        kind: kind.into(),
+        data,
+        source: None,
     };
-    let mut disk = trend("Disk used", ("60%", "12 Dec"), Some("76%"), "up 16 points");
-    disk.hot = true;
-    disk.bars = used.iter().enumerate().map(|(i, v)| (day(i), Some(*v))).collect();
-    let mut battery = trend("Battery capacity", ("55.7%", "12 Dec"), Some("55.7%"), "no change");
-    battery.bars = (0..14).map(|i| (day(i), (i != 2).then_some(55.7))).collect();
-    vec![
-        disk,
-        battery,
-        trend("SSD wear", ("23%", "8 Dec"), None, "not checked since"),
-        trend("Temperature under load", ("95°C", "9 Dec"), None, "not tested since"),
-    ]
+    let mut entries = vec![
+        entry(8, "smart", json!({"percentage_used": 23})),
+        entry(9, "stress", json!({"max_temp_c": 95})),
+    ];
+    entries.extend(used.iter().zip(10..).map(|(used, day)| {
+        // Nobody read the battery on the 12th.
+        let battery = (day != 12).then_some(55.7);
+        entry(day, "snapshot", json!({"disk_used_pct": used, "disk_total": 1, "battery_health_pct": battery}))
+    }));
+    let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+    history::trends_on(&entries, &model::sample(), lang, today)
+}
+
+pub fn trends() -> Vec<Trend> {
+    trends_in(Lang::En)
 }
 
 pub fn notes() -> Vec<(String, String)> {
     [
         ("12 Dec", "Health saved"),
         ("9 Dec", "Load test reached 95°C, sehatop installed"),
-        ("8 Dec", "Disk speed test and SSD check"),
+        ("8 Dec", "SSD check: 23% worn"),
         ("7 Dec", "Health saved"),
     ]
     .map(|(day, text)| (day.into(), text.into()))
