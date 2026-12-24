@@ -5,6 +5,11 @@
   </picture>
 </p>
 
+[![Release](https://img.shields.io/github/v/release/ilhamdean/sehatop?label=release&labelColor=45475a&color=1e66f5)](https://github.com/ilhamdean/sehatop/releases/latest)
+[![Tests](https://img.shields.io/github/actions/workflow/status/ilhamdean/sehatop/ci.yml?branch=main&label=tests&labelColor=45475a)](https://github.com/ilhamdean/sehatop/actions/workflows/ci.yml)
+[![Built with Rust](https://img.shields.io/badge/built_with-Rust-1e66f5?logo=rust&logoColor=white&labelColor=45475a)](https://www.rust-lang.org)
+[![License: MIT](https://img.shields.io/github/license/ilhamdean/sehatop?label=license&labelColor=45475a&color=1e66f5)](LICENSE)
+
 Runs in the terminal. The name comes from *sehat*, Indonesian for healthy.
 
 English · [Bahasa Indonesia](README.id.md)
