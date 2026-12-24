@@ -198,9 +198,11 @@ fn about(key: &str, can_clean: bool) -> (&'static str, &'static str) {
         ),
         ("node", _) => (
             "Packages of JavaScript projects that nobody touched for 30 days. To work on one again, \
-             run its install first, for example npm install. That needs the internet.",
+             run its install first, for example npm install. That needs the internet. Changes you \
+             made inside packages yourself are lost.",
             "Paket milik proyek JavaScript yang sudah 30 hari tidak dikerjakan. Kalau mau lanjut di \
-             proyeknya, jalankan install dulu, misalnya npm install. Itu butuh internet.",
+             proyeknya, jalankan install dulu, misalnya npm install. Itu butuh internet. Perubahan \
+             yang kamu buat sendiri di dalam paket akan hilang.",
         ),
         ("web", _) => (
             "Files that Next.js and Nuxt make while building, in projects that nobody touched for 30 \

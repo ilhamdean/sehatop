@@ -58,18 +58,19 @@ pub(super) fn is_modules_folder(path: &Path) -> bool {
 }
 
 /// When the packages in this `node_modules` were complete, or `None` when nothing says so. Scripts
-/// that change packages run right after the install, so they get an hour.
+/// that change packages run right after the install, so they get five minutes.
 pub(super) fn installed_at(modules: &Path) -> Option<SystemTime> {
     let notes = INSTALLED.iter().filter_map(|name| modules.join(name).symlink_metadata().ok());
-    Some(notes.filter_map(|meta| meta.modified().ok()).max()? + Duration::from_secs(3600))
+    Some(notes.filter_map(|meta| meta.modified().ok()).max()? + Duration::from_secs(5 * 60))
 }
 
-/// Is this code that was changed after the install? Then somebody repaired or tried something in a
-/// package, and that is nowhere else. Other files say nothing: some packages keep notes beside
-/// their code.
+/// Was this file of a package changed after the install? Then somebody repaired or tried something
+/// in it, and that is nowhere else. Tools leave notes too, in files with a dot or another ending.
 pub(super) fn is_changed(file: &Path, installed: SystemTime) -> bool {
-    let endings = ["js", "jsx", "ts", "tsx", "mjs", "cjs", "vue"];
-    file.extension().is_some_and(|ending| endings.iter().any(|e| ending == *e))
+    let endings = ["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "vue", "svelte", "css", "json"];
+    let is_note = file.file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
+    !is_note
+        && file.extension().is_some_and(|ending| endings.iter().any(|e| ending == *e))
         && file.symlink_metadata().and_then(|meta| meta.modified()).is_ok_and(|time| time > installed)
 }
 
