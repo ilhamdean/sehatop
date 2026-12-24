@@ -46,10 +46,18 @@ pub struct Cpu {
     /// Temperature at which the CPU protects itself, when the driver reports it.
     pub temp_max_c: Option<f64>,
     pub mhz: Option<f64>,
+    /// Highest speed of the fastest core.
     pub max_mhz: Option<f64>,
+    /// Guaranteed speed, averaged over all CPUs like `mhz`. Only with the `intel_pstate` driver.
+    pub base_mhz: Option<f64>,
     pub fan_cpu: Option<f64>,
     pub fan_gpu: Option<f64>,
+    /// Times the CPU was slowed down by heat since the start (Intel only).
     pub pkg_throttle: Option<f64>,
+    /// How long that was in all, in milliseconds (Intel only, since Linux 5.5).
+    pub pkg_throttle_ms: Option<f64>,
+    /// Seconds since the start without the time asleep, the clock that `pkg_throttle_ms` runs on.
+    pub awake_s: Option<f64>,
     pub governor: Option<String>,
     pub epp: Option<String>,
 }
@@ -305,9 +313,12 @@ pub fn sample() -> Data {
             temp_max_c: Some(100.0),
             mhz: Some(1993.5),
             max_mhz: Some(4500.0),
+            base_mhz: Some(2700.0),
             fan_cpu: Some(2300.0),
             fan_gpu: Some(2400.0),
             pkg_throttle: Some(268.0),
+            pkg_throttle_ms: None,
+            awake_s: Some(36_000.0),
             governor: some("powersave"),
             epp: some("balance_performance"),
         }),

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::bench;
+use crate::checks;
 use crate::lang::Lang;
 use crate::model::{Data, Logs, Space};
 use crate::util;
@@ -487,8 +488,12 @@ fn trends_on(entries: &[Entry], data: &Data, lang: Lang, today: NaiveDate) -> Ve
         wear.retain(|(day, _)| *day != today);
         wear.push((today, now));
     }
-    let heat: Vec<Point> =
-        load_tests(entries).iter().filter_map(|(e, max)| Some((e.date()?, *max))).collect();
+    // A CPU that was far too slow makes little heat, which would look like better cooling.
+    let heat: Vec<Point> = load_tests(entries)
+        .iter()
+        .filter(|(e, _)| checks::slow_test(e).is_none())
+        .filter_map(|(e, max)| Some((e.date()?, *max)))
+        .collect();
     [
         per_day(Topic::Disk, &disk, root.map(|r| r.pct), today, lang),
         per_day(Topic::Battery, &battery, health, today, lang),
@@ -621,6 +626,18 @@ fn note(entry: &Entry, lang: Lang) -> Option<String> {
 fn stress_note(entry: &Entry, lang: Lang) -> String {
     let max = entry.num("max_temp_c").map(|v| lang.num(v, 0));
     let stopped = entry.data.get("cancelled").and_then(Value::as_bool) == Some(true);
+    if let Some(slow) = checks::slow_test(entry).filter(|_| !stopped) {
+        let speed = format!("{} MHz", lang.num(slow.mhz, 0));
+        return match slow.on_purpose {
+            true => lang.t(
+                format!("Load test: only {speed} to save power"),
+                format!("Tes beban: cuma {speed} karena hemat daya"),
+            ),
+            false => {
+                lang.t(format!("Load test: held back at {speed}"), format!("Tes beban: tertahan di {speed}"))
+            }
+        };
+    }
     match (max, stopped) {
         (_, true) => lang.t("Load test stopped early", "Tes beban dihentikan").to_string(),
         (Some(max), _) => lang.t(format!("Load test reached {max}°C"), format!("Tes beban mencapai {max}°C")),
@@ -1090,6 +1107,59 @@ mod tests {
         assert_eq!((heat.before, heat.now.as_deref()), (pair("89°C", "19 Dec"), Some("90°C")));
         assert_eq!((heat.bars.len(), heat.bars[0].0.as_str()), (14, "7"));
         assert_eq!(heat.chart_title, "Temperature under load, 7 to 20 Dec");
+    }
+
+    /// A test that ran at 400 of the guaranteed 2,700 MHz, and got no hotter than 62°C.
+    fn slow_test(day: &str, on_ac: bool) -> Entry {
+        let data = json!({"max_temp_c": 62, "start_mhz": 400, "avg_mhz_late": 400, "base_mhz": 2700,
+            "throttle_events": 0, "on_ac": on_ac});
+        entry(day, "stress", data)
+    }
+
+    #[test]
+    fn a_cpu_that_was_far_too_slow_is_no_better_cooling() {
+        let test = |day, max| entry(day, "stress", json!({"max_temp_c": max}));
+        let summary = |entries: &[Entry]| {
+            let heat = trend(entries, Topic::Heat);
+            (heat.before, heat.now, heat.bars.len())
+        };
+        for on_ac in [true, false] {
+            let slow = |day| slow_test(day, on_ac);
+            // As the last one, between two others, and as the one to compare with.
+            let last = [test("2026-12-01", 90), test("2026-12-09", 95), slow("2026-12-20")];
+            assert_eq!(summary(&last), (pair("90°C", "1 Dec"), Some("95°C".into()), 2));
+            let between = [test("2026-12-01", 90), slow("2026-12-05"), test("2026-12-09", 95)];
+            assert_eq!(summary(&between), summary(&last));
+            let first = [slow("2026-12-05"), test("2026-12-09", 95)];
+            assert_eq!(summary(&first), (pair("95°C", "9 Dec"), None, 1));
+            let said = |entries: &[Entry]| headline(&trends_on(entries, &sample(), En, today()), En);
+            assert_eq!(said(&last), "It gets hotter under load than on 1 Dec");
+            assert_eq!(said(&first), "Nothing to compare yet");
+            let only = trends_on(&[slow("2026-12-05")], &sample(), En, today());
+            assert!(only.iter().all(|t| t.name != Topic::Heat.name(En)), "{only:?}");
+        }
+        // Without what the CPU can do, as in older tests, nobody can tell that it was slow.
+        let old = entry("2026-12-20", "stress", json!({"max_temp_c": 62, "avg_mhz_late": 400}));
+        assert_eq!(summary(&[test("2026-12-09", 95), old]).1, Some("62°C".into()));
+    }
+
+    #[test]
+    fn notes_say_why_a_load_test_was_slow() {
+        let mut stopped = slow_test("2026-12-22", true);
+        stopped.data["cancelled"] = json!(true);
+        let entries = [slow_test("2026-12-20", true), slow_test("2026-12-21", false), stopped];
+        let text =
+            |lang| -> Vec<String> { notes(&entries, lang).into_iter().map(|(_, note)| note).collect() };
+        assert_eq!(
+            text(En),
+            [
+                "Load test stopped early",
+                "Load test: only 400 MHz to save power",
+                "Load test: held back at 400 MHz"
+            ]
+        );
+        assert_eq!(text(Id)[1], "Tes beban: cuma 400 MHz karena hemat daya");
+        assert_eq!(text(Id)[2], "Tes beban: tertahan di 400 MHz");
     }
 
     #[test]
