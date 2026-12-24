@@ -9,7 +9,7 @@ use super::text::{width, wrap};
 const NAME: u16 = 24;
 const VALUE: u16 = 11;
 const GAP: u16 = 2;
-/// The name gives way first, but not further than this: most single words are shorter.
+/// Names are not made narrower than this: most single words are shorter.
 const MIN_NAME: u16 = 14;
 
 pub struct Line<'a> {
@@ -43,14 +43,18 @@ impl Columns {
         let note = widest(&mut lines.iter().map(|l| l.note));
         // A long value without a note may run into the last column.
         let beside = widest(&mut lines.iter().filter(|l| !l.note.is_empty()).map(|l| l.value));
-        let rest = (beside + GAP + note).max(value);
 
         let roomy = (NAME.max(name + GAP), VALUE.max(beside + GAP));
         if note > 0 && roomy.0 + roomy.1 + note <= room || note == 0 && roomy.0 + value <= room {
             return Columns { value: roomy.0, note: roomy.0 + roomy.1, end: room };
         }
-        let value = (name + GAP).min(room.saturating_sub(rest)).max(MIN_NAME.min(name) + GAP);
-        Columns { value, note: value + beside + GAP, end: room }
+        // Now names or notes take a second row. Whatever makes fewer rows is better, and whole names
+        // are, too. Only values are never broken.
+        let least = MIN_NAME.min(name);
+        let most = name.min(room.saturating_sub(value + GAP)).max(least);
+        let columns = |name| Columns { value: name + GAP, note: name + 2 * GAP + beside, end: room };
+        let rows = |columns: &Columns| lines.iter().map(|line| columns.rows(line).len()).sum::<usize>();
+        (least..=most).rev().map(columns).min_by_key(rows).unwrap_or(columns(least))
     }
 
     /// The rows of one line. Nothing is cut in the middle of a word.
@@ -98,22 +102,21 @@ mod tests {
     }
 
     #[test]
-    fn the_name_gives_way_first_and_nothing_is_lost() {
-        // First the free space goes, then the name takes a second row.
+    fn with_less_room_there_are_as_few_rows_as_possible_and_nothing_is_lost() {
+        // First the free space goes, then the note takes a second row.
         assert_eq!(
             text(&Columns::new(&[HEAT], 50), &HEAT),
             ["Temperature under load  95°C  should be below 90°C"]
         );
         assert_eq!(
             text(&Columns::new(&[HEAT, SPEED], 49), &HEAT),
-            ["Temperature under      95°C  should be below 90°C", "load"]
+            ["Temperature under load  95°C  should be below", "                              90°C"]
         );
-        // Only then the note does.
-        let long = Line { note: "should stay below 90°C all the time", ..HEAT };
-        assert_eq!(
-            text(&Columns::new(&[long], 49), &Line { note: "should stay below 90°C all the time", ..HEAT }),
-            ["Temperature     95°C  should stay below 90°C all", "under load            the time"]
-        );
+        // The names do when that is better for the whole table.
+        let short = |name| Line { name, note: "should be below 90°C", ..HEAT };
+        let columns = Columns::new(&[Line { note: "", ..HEAT }, short("Idle"), short("Now")], 45);
+        assert_eq!(text(&columns, &Line { note: "", ..HEAT }), ["Temperature under  95°C", "load"]);
+        assert_eq!(text(&columns, &short("Now")), ["Now                95°C  should be below 90°C"]);
     }
 
     #[test]
