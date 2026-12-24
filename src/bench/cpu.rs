@@ -312,6 +312,7 @@ mod tests {
     use super::*;
     use crate::checks::{self, Level};
     use crate::history::Entry;
+    use crate::known::Known;
 
     fn sensors(temp_c: Option<f64>, pkg_throttle: Option<f64>) -> Sensors {
         Sensors {
@@ -387,7 +388,7 @@ mod tests {
         let data = serde_json::to_value(StressResult { start_mhz, ..result }).unwrap();
         let test =
             Entry { ts: "2026-12-09T09:00:00+07:00".into(), kind: "stress".into(), data, source: None };
-        let checks = checks::evaluate(&crate::model::sample(), &[test], Lang::En);
+        let checks = checks::evaluate(&crate::model::sample(), &[test], &Known::default(), Lang::En);
         let line = checks.into_iter().find(|c| c.id == "cooling").unwrap();
         (line.level, line.sentence)
     }
@@ -543,7 +544,7 @@ mod tests {
             let data = serde_json::to_value(&result).unwrap();
             let test =
                 Entry { ts: "2026-12-09T09:00:00+07:00".into(), kind: "stress".into(), data, source: None };
-            let checks = checks::evaluate(&crate::model::sample(), &[test], Lang::En);
+            let checks = checks::evaluate(&crate::model::sample(), &[test], &Known::default(), Lang::En);
             let line = checks.into_iter().find(|c| c.id == "cooling").unwrap();
             assert_eq!(line.level, level, "{said}");
             let explained = said.strip_prefix("Reached 62°C. ").is_some_and(|s| line.detail.text == s);

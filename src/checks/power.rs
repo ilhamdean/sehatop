@@ -1,6 +1,6 @@
 //! Power profile, the ASUS service that can override it, and the graphics mode.
 
-use super::{Action, ActionKind, Check, Input, Level, Measurement, asks_password};
+use super::{Action, ActionKind, Change, Check, Input, Level, Measurement, asks_password};
 use crate::lang::Lang;
 use crate::model::{Data, Gpu, Power, ProfileTool};
 
@@ -23,42 +23,122 @@ enum Profile {
     Other,
 }
 
-fn current(power: &Power) -> Option<Profile> {
-    let name = power.profile.as_deref()?.to_lowercase();
-    Some(match name.as_str() {
+fn named(profile: &str) -> Profile {
+    match profile.to_lowercase().as_str() {
         "performance" => Profile::Performance,
         "balanced" => Profile::Balanced,
         "battery" | "power-saver" => Profile::Saver,
         _ => Profile::Other,
-    })
+    }
+}
+
+fn current(power: &Power) -> Option<Profile> {
+    power.profile.as_deref().map(named)
+}
+
+/// Whether the CPU is slower on purpose in the profile with this name.
+pub(super) fn saves_power(profile: &str) -> bool {
+    named(profile) == Profile::Saver
 }
 
 fn command(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| w.to_string()).collect()
 }
 
-fn applies_now(label: &str, commands: Vec<Vec<String>>, lang: Lang) -> Action {
+fn applies_now(label: &str, change: Change, lang: Lang) -> Action {
     Action {
         label: label.to_string(),
         hint: lang.t("applies right away", "langsung berlaku").to_string(),
-        kind: ActionKind::Apply(commands),
+        kind: ActionKind::Apply(change),
     }
+}
+
+/// The names of the profiles for setting them. `None` for a profile the tool doesn't know.
+fn name_for(tool: ProfileTool, profile: Profile) -> Option<&'static str> {
+    match (profile, tool) {
+        (Profile::Performance, _) => Some("performance"),
+        (Profile::Balanced, _) => Some("balanced"),
+        (Profile::Saver, ProfileTool::System76Power) => Some("battery"),
+        (Profile::Saver, ProfileTool::Powerprofilesctl) => Some("power-saver"),
+        (Profile::Other, _) => None,
+    }
+}
+
+fn set_profile(tool: ProfileTool, name: &str) -> Vec<String> {
+    match tool {
+        ProfileTool::System76Power => command(&["system76-power", "profile", name]),
+        ProfileTool::Powerprofilesctl => command(&["powerprofilesctl", "set", name]),
+    }
+}
+
+/// asusd's choice for the charger. It also switches to this profile at once, whether or not the
+/// charger is plugged in.
+fn set_on_charger(profile: &str) -> Vec<String> {
+    command(&["asusctl", "profile", "set", "-a", profile])
+}
+
+/// A profile as asusctl lists it. Its settings file and the kernel know some more, which not every
+/// version of asusctl accepts.
+fn asus_name(profile: Option<&str>) -> Option<&'static str> {
+    let names = ["Quiet", "Balanced", "Performance"];
+    names.into_iter().find(|name| profile.is_some_and(|p| p.eq_ignore_ascii_case(name)))
 }
 
 /// Switch to Balanced, if this laptop has a tool for it.
 fn use_balanced(power: &Power, lang: Lang) -> Option<Action> {
-    let commands = match power.tool? {
-        ProfileTool::System76Power => {
-            let mut all = vec![command(&["system76-power", "profile", "balanced"])];
-            if power.has_asusctl {
-                // asusd would otherwise go back to its own choice when the charger is plugged in.
-                all.push(command(&["asusctl", "profile", "set", "-a", "Balanced"]));
-            }
-            all
+    let tool = power.tool?;
+    let mut commands = vec![set_profile(tool, "balanced")];
+    let asusd_too = tool == ProfileTool::System76Power && power.has_asusctl;
+    if asusd_too {
+        // asusd would otherwise go back to its own choice when the charger is plugged in.
+        commands.push(set_on_charger("Balanced"));
+    }
+    let earlier = capitalised(power.profile.as_deref().unwrap_or_default());
+    let undo = || {
+        let mut commands = Vec::new();
+        if asusd_too {
+            // First, because asusd switches the profile as well.
+            commands.push(set_on_charger(asus_name(power.asusd.as_ref()?.on_ac.as_deref())?));
         }
-        ProfileTool::Powerprofilesctl => vec![command(&["powerprofilesctl", "set", "balanced"])],
+        commands.push(set_profile(tool, name_for(tool, current(power)?)?));
+        let done = lang.t(
+            format!("The power profile is {earlier} again."),
+            format!("Profil daya kembali ke {earlier}."),
+        );
+        Some(Box::new(Change { commands, done, undo: None }))
     };
-    Some(applies_now(lang.t("Use the Balanced power profile", "Pakai profil daya Balanced"), commands, lang))
+    let undo = undo();
+    let done = if earlier.is_empty() {
+        lang.t("The power profile is Balanced now.", "Profil daya sekarang Balanced.").to_string()
+    } else {
+        lang.t(
+            format!("The power profile changed from {earlier} to Balanced."),
+            format!("Profil daya berubah dari {earlier} ke Balanced."),
+        )
+    };
+    let label = lang.t("Use the Balanced power profile", "Pakai profil daya Balanced");
+    Some(applies_now(label, Change { commands, done, undo }, lang))
+}
+
+/// Let asusd choose Balanced on the charger instead of Performance.
+fn balanced_on_charger(power: &Power, lang: Lang) -> Action {
+    // The profile in use has to come back too. With asusctl, because system76-power does nothing when
+    // it is told to use the profile that it set last.
+    let undo = asus_name(power.platform_profile.as_deref()).map(|now| {
+        let commands = vec![set_on_charger("Performance"), command(&["asusctl", "profile", "set", now])];
+        let done = lang.t(
+            "The laptop uses Performance on the charger again.",
+            "Saat dicas, laptop kembali memakai Performance.",
+        );
+        Box::new(Change { commands, done: done.to_string(), undo: None })
+    });
+    let done = lang.t(
+        "The laptop uses Balanced on the charger now, not Performance.",
+        "Saat dicas, laptop sekarang memakai Balanced, bukan Performance.",
+    );
+    let label = lang.t("Use Balanced on the charger", "Pakai Balanced saat dicas");
+    let change = Change { commands: vec![set_on_charger("Balanced")], done: done.to_string(), undo };
+    applies_now(label, change, lang)
 }
 
 /// Balanced as a way to less heat. Coming from a power saving profile it would do the opposite.
@@ -66,6 +146,14 @@ pub(super) fn cooler_profile(power: &Power, lang: Lang) -> Option<Action> {
     match current(power) {
         Some(Profile::Balanced | Profile::Saver) => None,
         _ => use_balanced(power, lang),
+    }
+}
+
+/// Balanced as a way out of a power saving profile, where a load test says nothing.
+pub(super) fn faster_profile(power: &Power, lang: Lang) -> Option<Action> {
+    match current(power) {
+        Some(Profile::Saver) => use_balanced(power, lang),
+        _ => None,
     }
 }
 
@@ -86,6 +174,7 @@ pub(super) fn profile(input: &Input) -> Option<Check> {
     let mut check = Check::new("power-profile", level, name, sentence, &value);
     check.detail.text = text.to_string();
     if fast {
+        check.reason = "performance";
         check.detail.actions.extend(use_balanced(power, lang));
     }
     check.detail.measurements = vec![Measurement::new(lang.t("Profile", "Profil"), value, "").hot(fast)];
@@ -176,6 +265,7 @@ pub(super) fn asus(input: &Input) -> Option<Check> {
     };
     let name = lang.t("ASUS profile", "Profil ASUS");
     let mut check = Check::new("asus-power", Level::Suggestion, name, sentence, "Performance");
+    check.reason = if never_calm { "balanced-not-calm" } else { "back-to-performance" };
     let mut parts = Vec::new();
     if never_calm {
         parts.push(lang.t(
@@ -202,9 +292,7 @@ pub(super) fn asus(input: &Input) -> Option<Check> {
              sebelumnya.",
         ));
         if power.has_asusctl {
-            let label = lang.t("Use Balanced on the charger", "Pakai Balanced saat dicas");
-            let commands = vec![command(&["asusctl", "profile", "set", "-a", "Balanced"])];
-            check.detail.actions.push(applies_now(label, commands, lang));
+            check.detail.actions.push(balanced_on_charger(power, lang));
         }
     }
     check.detail.text = parts.join(" ");
@@ -230,6 +318,7 @@ pub(super) fn graphics(input: &Input) -> Option<Check> {
     let name = lang.t("Graphics", "Grafis");
     let sentence = lang.t("NVIDIA GPU is always on", "GPU NVIDIA selalu menyala");
     let mut check = Check::new("graphics", Level::Suggestion, name, sentence, "NVIDIA");
+    check.reason = "always-on";
     check.detail.text = lang
         .t(
             "In this mode the NVIDIA GPU never sleeps, which makes heat and uses more power. Hybrid wakes \
@@ -283,15 +372,29 @@ mod tests {
         assert_eq!(find(&with(|p| p.profile = None), &[], En, "power-profile"), None);
     }
 
+    /// What the only action of this line changes.
+    fn change(data: &Data, id: &str) -> Option<Change> {
+        match line(data, &[], id).detail.actions.pop()?.kind {
+            ActionKind::Apply(change) => Some(change),
+            other => panic!("not applied at once: {other:?}"),
+        }
+    }
+
+    fn shown(commands: &[Vec<String>]) -> Vec<String> {
+        commands.iter().map(|c| c.join(" ")).collect()
+    }
+
+    fn undo(change: Option<Change>) -> Option<(Vec<String>, String)> {
+        let undo = change?.undo?;
+        assert_eq!(undo.undo, None);
+        Some((shown(&undo.commands), undo.done))
+    }
+
     #[test]
     fn balanced_is_set_with_the_tool_that_is_there() {
         let commands = |tool, has_asusctl| {
             let data = with(|p| (p.tool, p.has_asusctl) = (tool, has_asusctl));
-            match line(&data, &[], "power-profile").detail.actions.pop().map(|a| a.kind) {
-                Some(ActionKind::Apply(commands)) => commands.iter().map(|c| c.join(" ")).collect(),
-                None => Vec::new(),
-                other => panic!("not applied at once: {other:?}"),
-            }
+            change(&data, "power-profile").map_or(Vec::new(), |change| shown(&change.commands))
         };
         let s76 = "system76-power profile balanced";
         let tool = Some(ProfileTool::System76Power);
@@ -299,6 +402,64 @@ mod tests {
         assert_eq!(commands(tool, false), [s76]);
         assert_eq!(commands(Some(ProfileTool::Powerprofilesctl), true), ["powerprofilesctl set balanced"]);
         assert!(commands(None, true).is_empty());
+    }
+
+    #[test]
+    fn going_back_to_the_earlier_profile_leaves_nothing_changed() {
+        let on_ac =
+            |on_ac: Option<&str>| with(|p| p.asusd.as_mut().unwrap().on_ac = on_ac.map(str::to_string));
+        let there = change(&on_ac(Some("Quiet")), "power-profile").unwrap();
+        assert_eq!(there.done, "The power profile changed from Performance to Balanced.");
+        // system76-power last: asusctl switches the profile too.
+        let back = ["asusctl profile set -a Quiet", "system76-power profile performance"].map(String::from);
+        let done = "The power profile is Performance again.".to_string();
+        assert_eq!(undo(Some(there)), Some((back.to_vec(), done.clone())));
+        // Without asusd's earlier choice, or with one that asusctl may not take, there is no way back.
+        for unknown in [None, Some("LowPower")] {
+            assert_eq!(undo(change(&on_ac(unknown), "power-profile")), None, "{unknown:?}");
+        }
+        assert_eq!(undo(change(&with(|p| p.asusd = None), "power-profile")), None);
+        // Where asusd isn't touched its choice doesn't matter.
+        let only = |tool| {
+            let data = with(|p| (p.tool, p.asusd, p.has_asusctl) = (Some(tool), None, false));
+            undo(change(&data, "power-profile"))
+        };
+        let back = |command: &str| Some((vec![command.to_string()], done.clone()));
+        assert_eq!(only(ProfileTool::System76Power), back("system76-power profile performance"));
+        assert_eq!(only(ProfileTool::Powerprofilesctl), back("powerprofilesctl set performance"));
+    }
+
+    #[test]
+    fn a_profile_nobody_knows_is_not_put_back() {
+        let cooler = |profile: Option<&str>| {
+            let data = with(|p| {
+                (p.profile, p.tool) = (profile.map(str::to_string), Some(ProfileTool::Powerprofilesctl));
+            });
+            match cooler_profile(data.power.as_ref().unwrap(), En)?.kind {
+                ActionKind::Apply(change) => Some((change.done.clone(), undo(Some(change)))),
+                other => panic!("{other:?}"),
+            }
+        };
+        let done = "The power profile changed from Turbo to Balanced.".to_string();
+        assert_eq!(cooler(Some("turbo")), Some((done, None)));
+        assert_eq!(cooler(None), Some(("The power profile is Balanced now.".into(), None)));
+        assert_eq!(cooler(Some("balanced")), None);
+    }
+
+    #[test]
+    fn a_load_test_needs_more_than_a_power_saving_profile() {
+        let faster = |profile: &str| {
+            let data = with(|p| (p.profile, p.has_asusctl) = (Some(profile.to_string()), false));
+            match faster_profile(data.power.as_ref().unwrap(), En)?.kind {
+                ActionKind::Apply(change) => undo(Some(change)),
+                other => panic!("{other:?}"),
+            }
+        };
+        let back = vec!["system76-power profile battery".to_string()];
+        assert_eq!(faster("Battery"), Some((back, "The power profile is Battery again.".into())));
+        for fast_enough in ["balanced", "performance", "turbo"] {
+            assert_eq!(faster(fast_enough), None);
+        }
     }
 
     #[test]
@@ -352,14 +513,20 @@ mod tests {
         let on_ac = |profile: &str, has_asusctl| {
             with(|p| {
                 p.asusd.as_mut().unwrap().on_ac = Some("Performance".into());
+                p.platform_profile = Some(profile.to_lowercase());
                 (p.profile, p.has_asusctl) = (Some(profile.to_string()), has_asusctl);
             })
         };
         assert_eq!(find(&on_ac("performance", true), &[], En, "asus-power"), None);
         let check = line(&on_ac("Balanced", true), &[], "asus-power");
         assert_eq!(check.sentence, "Goes to Performance on charger");
-        let command = ["asusctl", "profile", "set", "-a", "Balanced"].map(String::from).to_vec();
-        assert_eq!(check.detail.actions[0].kind, ActionKind::Apply(vec![command]));
+        let there = change(&on_ac("Balanced", true), "asus-power").unwrap();
+        assert_eq!(shown(&there.commands), ["asusctl profile set -a Balanced"]);
+        // asusctl switches the profile in use as well, so that one has to come back too.
+        let back = ["asusctl profile set -a Performance", "asusctl profile set Balanced"].map(String::from);
+        let done = "The laptop uses Performance on the charger again.".to_string();
+        assert_eq!(undo(Some(there)), Some((back.to_vec(), done)));
+        assert_eq!(undo(change(&on_ac("custom", true), "asus-power")), None);
         assert!(line(&on_ac("Balanced", false), &[], "asus-power").detail.actions.is_empty());
     }
 

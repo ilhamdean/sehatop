@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Parser, Subcommand};
 use sehatop::lang::Lang;
-use sehatop::{bench, checks, collect, history, report, ui, update};
+use sehatop::{bench, checks, collect, history, known, report, ui, update};
 
 /// Checks the health of a Linux laptop. Without a command it opens the app.
 #[derive(Parser)]
@@ -64,7 +64,7 @@ fn execute(command: Option<Cmd>, lang: Lang) -> std::io::Result<()> {
         None => ui::run(lang),
         Some(Cmd::Report) => {
             let data = collect::collect_all();
-            let found = checks::evaluate(&data, &history::load(), lang);
+            let found = checks::evaluate(&data, &history::load(), &known::load(), lang);
             let color = out.is_terminal() && std::env::var_os("NO_COLOR").is_none();
             out.write_all(report::render(&data, &found, lang, color).as_bytes())
         }
