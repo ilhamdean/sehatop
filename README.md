@@ -21,13 +21,10 @@ Problems are at the top of the first page. Select one to see the measurements an
 ## Install
 
 ```sh
-mkdir -p ~/.local/bin
-curl -Lo ~/.local/bin/sehatop \
-  https://github.com/ilhamdean/sehatop/releases/latest/download/sehatop
-chmod +x ~/.local/bin/sehatop
+curl -fsSL https://raw.githubusercontent.com/ilhamdean/sehatop/main/install.sh | sh
 ```
 
-The download is one file for x86_64. If you don't have `curl`, write `wget -O` instead of `curl -Lo`. To build it yourself:
+[The script](install.sh) downloads one file for x86_64, compares its checksum and puts it in `~/.local/bin`. If you don't have `curl`, write `wget -qO-` instead of `curl -fsSL`. To build it yourself:
 
 ```sh
 cargo install --git https://github.com/ilhamdean/sehatop
@@ -41,7 +38,7 @@ You don't need any extra packages. The one exception is the wear of the SSD on o
 sehatop update
 ```
 
-In the app, a new version appears on the Health page under Updates, where you can install it. sehatop downloads it from GitHub with `curl` or `wget`, compares its checksum, and only then replaces the old file. Version 0.2.0 and older can't do this yet, so repeat the install commands once.
+In the app, a new version appears on the Health page under Updates, where you can install it. sehatop downloads it from GitHub with `curl` or `wget`, compares its checksum, and only then replaces the old file. Version 0.2.0 and older can't do this yet, so run the install command again once.
 
 Each time you open the app, it asks GitHub once for the newest version number. The request says nothing about you or your laptop, but as with any website, GitHub sees your IP address. `SEHATOP_NO_UPDATE_CHECK=1` turns this off, and `report`, `json` and `snapshot` never ask.
 
