@@ -1,79 +1,110 @@
-//! The disk speed test: six short `fio` runs on one temporary file.
+//! The disk speed test: six short tests that read or write one temporary file.
 
-use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher, RandomState};
+use std::io;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::fs::{FallocateFlags, OFlags};
 use serde_json::Value;
 
 use super::{DISK_TESTS, Speed, round1, wait_until};
 use crate::lang::Lang;
-use crate::util::{self, Group};
+use crate::util;
 
 const TEST_FILE: &str = "sehatop-disk-test.bin";
 /// The test itself writes less than half of this. The rest keeps the system working meanwhile.
 const FREE_NEEDED: u64 = 8_000_000_000;
-/// Lets the SSD finish its own work, so one test doesn't slow down the next.
-const PAUSE: Duration = Duration::from_secs(2);
-/// A test runs for 6 seconds. The first one also writes the file, which takes a minute at the
-/// 20 MB/s of a slow memory card. After this long the disk is stuck.
-const LONGEST_TEST: Duration = Duration::from_secs(180);
+/// Filling the file takes a minute at the 20 MB/s of a slow memory card. After this long the disk
+/// is stuck.
+const LONGEST_FILL: Duration = Duration::from_secs(180);
 
-/// How fio sends several requests at once, best first. libaio keeps the results comparable with the
-/// older tool, but some distributions have it in a package of its own. io_uring does the same job.
-/// The engines that are always there (sync, psync) send one request after another, which would show
-/// a much slower disk.
-const ENGINES: [&str; 2] = ["libaio", "io_uring"];
+/// Sizes in bytes.
+const MIB: u64 = 1 << 20;
+const LARGE: u64 = MIB;
+const SMALL: u64 = 4096;
+/// Direct access needs memory, places and sizes in multiples of this. No common disk needs more.
+const PAGE: usize = 4096;
 
 struct Test {
-    mode: &'static str,
-    block: &'static str,
-    /// Requests waiting at the same time, per job.
-    depth: u32,
-    jobs: u32,
-    /// Most that each job writes, in MiB. Keeps the whole test light for the SSD.
-    write_limit: Option<u32>,
+    /// Bytes per request.
+    block: u64,
+    /// All over the file instead of one block after the other.
+    random: bool,
+    /// Each has one request waiting. The disk sees as many at a time as with one thread that hands
+    /// in several, and this needs nothing but the standard library.
+    threads: u32,
+    /// Most bytes to write, which keeps the whole test light for the SSD. `None` reads.
+    write_limit: Option<u64>,
 }
 
 /// In the order of `DISK_TESTS`, with the settings of the older tool.
 const TESTS: [Test; 6] = [
-    Test { mode: "read", block: "1M", depth: 8, jobs: 1, write_limit: None },
-    Test { mode: "randread", block: "4k", depth: 32, jobs: 4, write_limit: None },
-    Test { mode: "randread", block: "4k", depth: 1, jobs: 1, write_limit: None },
-    Test { mode: "write", block: "1M", depth: 8, jobs: 1, write_limit: Some(1024) },
-    Test { mode: "randwrite", block: "4k", depth: 32, jobs: 4, write_limit: Some(64) },
-    Test { mode: "randwrite", block: "4k", depth: 1, jobs: 1, write_limit: Some(1024) },
+    Test { block: LARGE, random: false, threads: 8, write_limit: None },
+    Test { block: SMALL, random: true, threads: 128, write_limit: None },
+    Test { block: SMALL, random: true, threads: 1, write_limit: None },
+    Test { block: LARGE, random: false, threads: 8, write_limit: Some(1024 * MIB) },
+    Test { block: SMALL, random: true, threads: 128, write_limit: Some(256 * MIB) },
+    Test { block: SMALL, random: true, threads: 1, write_limit: Some(1024 * MIB) },
 ];
 
-/// Run the six `fio` tests. `on_result` gets the index into `DISK_TESTS`. Returns the `data` of
-/// a `disk` history entry, or a sentence for the user when it can't run.
+/// How large the file is and how long a test takes. Our own tests use less.
+struct Scale {
+    file_size: u64,
+    /// The start of a read test, which doesn't count: the disk may have to wake up first. A write
+    /// test has none, or it would reach its limit before anything was measured.
+    ramp: Duration,
+    /// After this and the ramp, no new request starts.
+    time: Duration,
+    /// Lets the SSD finish its own work, so one test doesn't slow down the next.
+    pause: Duration,
+    /// Go past the memory of the system, which would answer much faster than the disk.
+    direct: bool,
+}
+
+const FULL: Scale = Scale {
+    file_size: 1024 * MIB,
+    ramp: Duration::from_secs(1),
+    time: Duration::from_secs(5),
+    pause: Duration::from_secs(2),
+    direct: true,
+};
+
+/// Run the six tests. `on_result` gets the index into `DISK_TESTS`. Returns the `data` of a `disk`
+/// history entry, or a sentence for the user when it can't run.
 pub fn disk_speed(
+    cancel: &AtomicBool,
+    lang: Lang,
+    on_result: impl FnMut(usize, Option<Speed>),
+) -> Result<Value, String> {
+    let folder = util::home().join(".cache/sehatop");
+    let file = TestFile::create(&folder, lang)?;
+    enough_room(&folder, lang)?;
+    run_tests(&file, &FULL, cancel, lang, on_result)
+}
+
+fn run_tests(
+    path: &TestFile,
+    scale: &Scale,
     cancel: &AtomicBool,
     lang: Lang,
     mut on_result: impl FnMut(usize, Option<Speed>),
 ) -> Result<Value, String> {
-    if !util::has("fio") {
-        let text = (
-            "The disk test needs fio. Install it with your package manager.",
-            "Tes disk butuh fio. Pasang lewat package manager kamu.",
-        );
-        return Err(lang.t(text.0, text.1).to_string());
-    }
-    let folder = util::home().join(".cache/sehatop");
-    let _file = TestFile::create(&folder, lang)?;
-    enough_room(&folder, lang)?;
-    let engine = engine(&util::run(&["fio", "--enghelp"], Duration::from_secs(10)).stdout);
+    let file = open(&path.0, scale.direct).map_err(|e| cannot_run(&e, lang))?;
+    fill(&file, scale, cancel).map_err(|e| cannot_run(&e, lang))?;
     let mut results = serde_json::Map::new();
-    let disk = disk_of(&folder);
+    let disk = path.0.parent().and_then(disk_of);
     let (mut others, mut watched) = (0, Duration::ZERO);
     for (i, test) in TESTS.iter().enumerate() {
         if i > 0 {
             let (begin, before) = (Instant::now(), disk.as_deref().and_then(moved));
-            if !wait_until(begin + PAUSE, cancel) {
+            if !wait_until(begin + scale.pause, cancel) {
                 break;
             }
             if let Some((before, after)) = before.zip(disk.as_deref().and_then(moved)) {
@@ -81,17 +112,17 @@ pub fn disk_speed(
                 watched += begin.elapsed();
             }
         }
-        let output = run_fio(test, engine, &folder, cancel);
+        let done = run(&file, scale, test, cancel);
         // Stopped halfway, so there is no result, which is not the same as a failed test.
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let speed = output.as_deref().ok().and_then(parse_fio);
-        // What stops the first test stops all of them, such as a missing engine or a file system
-        // without direct access. fio knows the reason.
-        if i == 0 && speed.is_none() {
-            return Err(cannot_run(&output.err().unwrap_or_default(), lang));
-        }
+        let speed = match done {
+            Ok(done) => done.speed(test.block),
+            // What stops the first test stops all of them.
+            Err(e) if i == 0 => return Err(cannot_run(&e, lang)),
+            Err(_) => None,
+        };
         on_result(i, speed);
         let value = speed.and_then(|s| serde_json::to_value(s).ok());
         results.insert(DISK_TESTS[i].0.to_string(), value.unwrap_or(Value::Null));
@@ -150,28 +181,22 @@ fn parse_moved(counters: &str) -> Option<u64> {
     Some((number(2)? + number(6)?) * 512)
 }
 
-/// The first of `ENGINES` in the output of `fio --enghelp`. If it has neither, fio says so itself.
-fn engine(list: &str) -> &'static str {
-    let listed = |name: &&str| list.lines().any(|line| line.trim() == *name);
-    ENGINES.into_iter().find(listed).unwrap_or(ENGINES[0])
-}
-
-/// `words` is what fio wrote. Its first line has the reason, the others follow from it.
-fn cannot_run(words: &str, lang: Lang) -> String {
-    let reason = words.lines().map(str::trim).find(|line| !line.is_empty());
-    match reason.map(|line| line.strip_prefix("fio: ").unwrap_or(line)) {
-        Some(reason) => lang.t(
-            format!("fio could not run the disk test: {reason}"),
-            format!("fio tidak bisa menjalankan tes disk: {reason}"),
-        ),
-        None => {
-            lang.t("fio could not run the disk test.", "fio tidak bisa menjalankan tes disk.").to_string()
-        }
+fn cannot_run(error: &io::Error, lang: Lang) -> String {
+    // Our requests are always valid, so this is how a file system refuses direct access.
+    if error.kind() == io::ErrorKind::InvalidInput {
+        let text = (
+            "The disk speed can't be measured here, because your home folder doesn't allow direct access to \
+             the disk. This can happen when the folder is encrypted or on a network.",
+            "Kecepatan disk tidak bisa diukur di sini, karena folder home kamu tidak mengizinkan akses \
+             langsung ke disk. Ini bisa terjadi kalau foldernya dienkripsi atau ada di jaringan.",
+        );
+        return lang.t(text.0, text.1).to_string();
     }
+    lang.t(format!("The disk test could not run: {error}"), format!("Tes disk tidak bisa jalan: {error}"))
 }
 
 fn enough_room(folder: &Path, lang: Lang) -> Result<(), String> {
-    // Unknown is no reason to stop: fio itself stops when the disk is full.
+    // Unknown is no reason to stop: the test itself stops when the disk is full.
     let Ok(disk) = rustix::fs::statvfs(folder) else { return Ok(()) };
     let free = disk.f_bavail.saturating_mul(disk.f_frsize);
     if free >= FREE_NEEDED {
@@ -184,7 +209,7 @@ fn enough_room(folder: &Path, lang: Lang) -> Result<(), String> {
     ))
 }
 
-/// The file `fio` reads and writes. Removed when it goes out of scope, so also after a panic.
+/// The file that the tests read and write. Removed when it goes out of scope, so also after a panic.
 struct TestFile(PathBuf);
 
 impl TestFile {
@@ -223,103 +248,191 @@ impl Drop for TestFile {
     }
 }
 
-fn arguments(test: &Test, engine: &str) -> Vec<String> {
-    let mut args = vec![
-        "--name=sehatop".to_string(),
-        // Only the name: in a longer path fio would take a colon as the start of another file.
-        format!("--filename={TEST_FILE}"),
-        "--size=1G".to_string(),
-        "--direct=1".to_string(),
-        format!("--ioengine={engine}"),
-        format!("--rw={}", test.mode),
-        format!("--bs={}", test.block),
-        format!("--iodepth={}", test.depth),
-        format!("--numjobs={}", test.jobs),
-        // As processes, fio's jobs leave our process group and would outlive a cancelled test.
-        "--thread".to_string(),
-        "--group_reporting".to_string(),
-        "--runtime=5".to_string(),
-        "--output-format=json".to_string(),
-    ];
-    match test.write_limit {
-        Some(limit) => args.push(format!("--io_size={limit}M")),
-        None => args.extend(["--time_based".to_string(), "--ramp_time=1".to_string()]),
-    }
-    args
+fn open(path: &Path, direct: bool) -> io::Result<File> {
+    let direct = if direct { OFlags::DIRECT } else { OFlags::empty() };
+    let flags = OFlags::NOFOLLOW | direct;
+    OpenOptions::new().read(true).write(true).custom_flags(flags.bits() as i32).open(path)
 }
 
-/// Its output. When it failed, what it wrote about that; nothing when it was stopped.
-fn run_fio(test: &Test, engine: &str, folder: &Path, cancel: &AtomicBool) -> Result<String, String> {
-    let mut command = Command::new("fio");
-    command.args(arguments(test, engine)).current_dir(folder).env("LC_ALL", "C");
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut fio = Group::spawn(&mut command).map_err(|e| e.to_string())?;
-    let (output, errors) = (fio.stdout().map(read_all), fio.stderr().map(read_all));
-    let deadline = Instant::now() + LONGEST_TEST;
-    while !fio.ended() {
-        if Instant::now() > deadline || !wait_until(Instant::now() + Duration::from_millis(100), cancel) {
-            return Err(String::new());
+/// Write the whole file once. The disk would not really read the parts that were never written.
+fn fill(file: &File, scale: &Scale, cancel: &AtomicBool) -> io::Result<()> {
+    // Keeps the file in one piece. Where the file system can't do that, writing makes the room.
+    let _ = rustix::fs::fallocate(file, FallocateFlags::empty(), 0, scale.file_size);
+    let whole = Test { block: LARGE, random: false, threads: 8, write_limit: Some(scale.file_size) };
+    let done = run(file, &Scale { time: LONGEST_FILL, ..*scale }, &whole, cancel)?;
+    match done.requests * LARGE == scale.file_size {
+        // What the disk has left to do would slow down the first test.
+        true => file.sync_all(),
+        false if cancel.load(Ordering::Relaxed) => Ok(()),
+        false => Err(io::ErrorKind::TimedOut.into()),
+    }
+}
+
+/// More than enough to start 128 threads. All of them begin at the same moment then, and starting
+/// them is not measured.
+const HEAD_START: Duration = Duration::from_millis(50);
+/// The usual 2 MiB for each of 128 threads would be a waste.
+const STACK: usize = 128 * 1024;
+
+/// Run one test. Returns when all its threads have ended, also after a panic in one of them. A
+/// request that the disk never answers can't be stopped by anybody, so this waits for it too.
+fn run(file: &File, scale: &Scale, test: &Test, cancel: &AtomicBool) -> io::Result<Done> {
+    let shared = Shared { file, scale, test, cancel, started: AtomicU64::new(0), failed: OnceLock::new() };
+    let begin = Instant::now() + HEAD_START;
+    let done = thread::scope(|scope| {
+        let start = |_| {
+            let thread = thread::Builder::new().stack_size(STACK);
+            thread.spawn_scoped(scope, || shared.work(begin)).map_err(|e| shared.failed.set(e)).ok()
+        };
+        let threads: Vec<_> = (0..test.threads).map_while(start).collect();
+        let each = threads.into_iter().map(|t| t.join().unwrap_or_else(|panic| resume_unwind(panic)));
+        each.fold(Done::default(), Done::plus)
+    });
+    shared.failed.into_inner().map_or(Ok(done), Err)
+}
+
+/// What the threads of one test share.
+struct Shared<'a> {
+    file: &'a File,
+    scale: &'a Scale,
+    test: &'a Test,
+    cancel: &'a AtomicBool,
+    /// How many requests were started.
+    started: AtomicU64,
+    /// The first error. The other threads stop then.
+    failed: OnceLock<io::Error>,
+}
+
+impl Shared<'_> {
+    /// One request after another, until the time is over or enough was written.
+    fn work(&self, begin: Instant) -> Done {
+        let writes = self.test.write_limit.is_some();
+        let from = begin + if writes { Duration::ZERO } else { self.scale.ramp };
+        let end = from + self.scale.time;
+        let random = RandomState::new();
+        let mut memory = vec![0; self.test.block as usize + PAGE];
+        // Also before reading, because the first use of new memory takes time.
+        scramble(&mut memory, 8, &random, u64::MAX);
+        let block = aligned(&mut memory);
+        let mut done = Done::default();
+        thread::sleep(begin.saturating_duration_since(Instant::now()));
+        while !self.cancel.load(Ordering::Relaxed) && self.failed.get().is_none() {
+            let turn = self.started.fetch_add(1, Ordering::Relaxed);
+            if self.test.write_limit.is_some_and(|limit| turn >= limit / self.test.block) {
+                break;
+            }
+            if writes {
+                scramble(block, PAGE, &random, turn);
+            }
+            let place = self.place(turn, &random);
+            let start = Instant::now();
+            let result = match writes {
+                true => self.file.write_all_at(block, place),
+                false => self.file.read_exact_at(block, place),
+            };
+            if let Err(e) = result {
+                let _ = self.failed.set(e);
+                break;
+            }
+            let now = Instant::now();
+            if now >= from {
+                done = done.plus(Done { requests: 1, waited: now - start, time: now - from });
+            }
+            // Looked at last, so that there is a result even when everything is slow.
+            if now >= end {
+                break;
+            }
+        }
+        done
+    }
+
+    /// Where in the file a request goes. After the last block comes the first again.
+    fn place(&self, turn: u64, random: &RandomState) -> u64 {
+        let number = if self.test.random { random.hash_one(turn) } else { turn };
+        number % (self.scale.file_size / self.test.block) * self.test.block
+    }
+}
+
+/// The part of `memory` that starts at a multiple of `PAGE`. It is one `PAGE` shorter.
+fn aligned(memory: &mut [u8]) -> &mut [u8] {
+    let (start, size) = (memory.as_ptr().align_offset(PAGE), memory.len() - PAGE);
+    &mut memory[start..start + size]
+}
+
+/// Put 8 random bytes at every `step`, others in every `turn`. Some disks and file systems compress
+/// data or store equal pages only once, which would look like a faster disk.
+fn scramble(memory: &mut [u8], step: usize, random: &RandomState, turn: u64) {
+    for (i, part) in memory.chunks_exact_mut(step).enumerate() {
+        part[..8].copy_from_slice(&random.hash_one((turn, i)).to_le_bytes());
+    }
+}
+
+/// What was measured.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Done {
+    requests: u64,
+    /// The time of every request, added up.
+    waited: Duration,
+    /// Until the last request was done, without the ramp.
+    time: Duration,
+}
+
+impl Done {
+    /// Together with what was done at the same time.
+    fn plus(self, other: Done) -> Done {
+        Done {
+            requests: self.requests + other.requests,
+            waited: self.waited + other.waited,
+            time: self.time.max(other.time),
         }
     }
-    let ok = fio.finish().is_some_and(|status| status.success());
-    // It has ended, so the rest of its output arrives at once.
-    let text = |from: Option<Receiver<String>>| {
-        from.and_then(|rx| rx.recv_timeout(Duration::from_secs(5)).ok()).unwrap_or_default()
-    };
-    if ok { Ok(text(output)) } else { Err(text(errors)) }
-}
 
-/// Read in a thread, or fio would wait for us as soon as the pipe is full.
-fn read_all(mut pipe: impl Read + Send + 'static) -> Receiver<String> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = pipe.read_to_end(&mut bytes);
-        let _ = tx.send(String::from_utf8_lossy(&bytes).into_owned());
-    });
-    rx
-}
-
-/// The result of the direction that did something. fio may print notes before the JSON.
-fn parse_fio(text: &str) -> Option<Speed> {
-    let json = &text[text.find('{')?..];
-    let output = serde_json::Deserializer::from_str(json).into_iter::<Value>().next()?.ok()?;
-    let job = output.get("jobs")?.get(0)?;
-    let used = |side: &&Value| side["io_bytes"].as_f64().is_some_and(|bytes| bytes > 0.0);
-    let side = ["read", "write"].iter().filter_map(|name| job.get(name)).find(used)?;
-    let latency = |name: &str| side[name]["mean"].as_f64().filter(|ns| *ns > 0.0);
-    Some(Speed {
-        // fio reports KiB/s, so this is MiB/s although it is shown as MB/s. The older tool stored
-        // it like this, and a better unit would look like a faster disk in the history.
-        mb_s: round1(side["bw"].as_f64()? / 1024.0),
-        iops: side["iops"].as_f64()?.round(),
-        lat_us: latency("clat_ns").or_else(|| latency("lat_ns")).map(|ns| round1(ns / 1000.0)),
-    })
+    fn speed(&self, block: u64) -> Option<Speed> {
+        let iops = self.requests as f64 / self.time.as_secs_f64();
+        (self.requests > 0).then(|| Speed {
+            // This is MiB/s although it is shown as MB/s. The older tool stored it like this, and a
+            // better unit would look like a faster disk in the history.
+            mb_s: round1(iops * block as f64 / MIB as f64),
+            iops: iops.round(),
+            lat_us: Some(round1(self.waited.as_secs_f64() * 1e6 / self.requests as f64)),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::fs;
     use std::os::unix::fs::symlink;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::super::DISK_TEST_WRITES_GB;
     use super::*;
 
-    const READ: &str = r#"fio: a note before the result
-{
-  "fio version" : "fio-3.36",
-  "jobs" : [
-    {
-      "jobname" : "sehatop",
-      "read" : {
-        "io_bytes" : 10737418240, "bw" : 2187264, "iops" : 2136.4321,
-        "clat_ns" : { "min" : 100, "max" : 900000, "mean" : 3712345.678 }
-      },
-      "write" : { "io_bytes" : 0, "bw" : 0, "iops" : 0.0, "clat_ns" : { "mean" : 0.0 } }
+    /// Without direct access, which not every temporary folder allows.
+    const TINY: Scale = Scale {
+        file_size: 4 * MIB,
+        ramp: Duration::from_millis(5),
+        time: Duration::from_millis(30),
+        pause: Duration::ZERO,
+        direct: false,
+    };
+    static GO: AtomicBool = AtomicBool::new(false);
+    const LONG: Duration = Duration::from_secs(60);
+
+    /// A test file in a temporary folder, which is removed with the first value.
+    fn test_file() -> (tempfile::TempDir, TestFile) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = TestFile::create(dir.path(), Lang::En).unwrap();
+        (dir, file)
     }
-  ]
-}
-"#;
+
+    fn filled() -> (tempfile::TempDir, TestFile, File) {
+        let (dir, path) = test_file();
+        let file = open(&path.0, false).unwrap();
+        fill(&file, &TINY, &GO).unwrap();
+        (dir, path, file)
+    }
 
     #[test]
     fn a_disk_that_others_use_is_not_judged() {
@@ -350,58 +463,189 @@ mod tests {
     }
 
     #[test]
-    fn fio_results_are_read_from_the_side_that_worked() {
-        let speed = parse_fio(READ).unwrap();
-        assert_eq!(speed, Speed { mb_s: 2136.0, iops: 2136.0, lat_us: Some(3712.3) });
-        let write = r#"{"jobs":[{"read":{"io_bytes":0,"bw":0,"iops":0},
-            "write":{"io_bytes":4096,"bw":512,"iops":127.6,"lat_ns":{"mean":7800.0}}}]}"#;
-        assert_eq!(parse_fio(write), Some(Speed { mb_s: 0.5, iops: 128.0, lat_us: Some(7.8) }));
-        let plain = r#"{"jobs":[{"read":{"io_bytes":4096,"bw":1024,"iops":1.0}}]} and more"#;
-        assert_eq!(parse_fio(plain), Some(Speed { mb_s: 1.0, iops: 1.0, lat_us: None }));
-    }
-
-    #[test]
-    fn broken_fio_output_gives_no_result() {
-        let cut = &READ[..READ.len() / 2];
-        let idle = r#"{"jobs":[{"read":{"io_bytes":0},"write":{"io_bytes":0}}]}"#;
-        for text in ["", "fio: engine not found", "{", "{}", r#"{"jobs":[]}"#, r#"{"jobs":7}"#, cut, idle] {
-            assert_eq!(parse_fio(text), None, "{text}");
+    fn every_test_gives_a_result() {
+        let (_dir, file) = test_file();
+        let mut seen = Vec::new();
+        let data = run_tests(&file, &TINY, &GO, Lang::En, |i, speed| seen.push((i, speed))).unwrap();
+        assert_eq!(data["cancelled"], false);
+        assert_eq!(seen.len(), TESTS.len());
+        for (i, (index, speed)) in seen.into_iter().enumerate() {
+            let speed = speed.unwrap();
+            assert_eq!(index, i);
+            assert!(speed.mb_s > 0.0 && speed.iops > 0.0 && speed.lat_us > Some(0.0), "{i}: {speed:?}");
+            assert_eq!(data["tests"][DISK_TESTS[i].0], serde_json::to_value(speed).unwrap());
         }
     }
 
     #[test]
-    fn libaio_is_used_where_fio_has_it() {
-        let list = |names: &str| format!("Available IO engines:\n\t{}\n", names.replace(' ', "\n\t"));
-        assert_eq!(engine(&list("io_uring io_uring_cmd libaio sync")), "libaio");
-        assert_eq!(engine(&list("io_uring_cmd io_uring sync psync")), "io_uring");
-        // io_uring_cmd is something else. fio then says itself what is missing.
-        assert_eq!(engine(&list("io_uring_cmd sync")), "libaio");
-        assert_eq!(engine(""), "libaio");
-        assert!(arguments(&TESTS[0], "io_uring").contains(&"--ioengine=io_uring".to_string()));
+    fn requests_and_their_times_fit_the_length_of_the_test() {
+        let (_dir, _path, file) = filled();
+        for test in &TESTS {
+            let begin = Instant::now();
+            let done = run(&file, &TINY, test, &GO).unwrap();
+            assert!(done.requests > 0);
+            assert!(done.time <= begin.elapsed());
+            // No thread waits longer than the test takes.
+            assert!(done.waited <= (done.time + TINY.ramp) * test.threads, "{done:?}");
+        }
     }
 
     #[test]
-    fn the_reason_comes_from_fio() {
-        let words = "\nfio: engine libaio not loadable\nfio: failed to load engine\n";
-        assert_eq!(
-            cannot_run(words, Lang::En),
-            "fio could not run the disk test: engine libaio not loadable"
-        );
-        assert_eq!(cannot_run("Killed", Lang::Id), "fio tidak bisa menjalankan tes disk: Killed");
-        assert_eq!(cannot_run(" \n", Lang::En), "fio could not run the disk test.");
+    fn speed_is_shown_in_the_units_of_the_older_tool() {
+        let one =
+            Done { requests: 1000, waited: Duration::from_millis(3712), time: Duration::from_millis(400) };
+        let both = one.plus(Done { time: Duration::from_millis(500), ..one });
+        let speed = |mb_s| Some(Speed { mb_s, iops: 4000.0, lat_us: Some(3712.0) });
+        assert_eq!((both.speed(LARGE), both.speed(SMALL)), (speed(4000.0), speed(15.6)));
+        assert_eq!(Done::default().speed(LARGE), None);
+    }
+
+    #[test]
+    fn filling_leaves_no_holes_and_no_equal_pages() {
+        let (_dir, path, _file) = filled();
+        let bytes = fs::read(&path.0).unwrap();
+        assert_eq!(bytes.len() as u64, TINY.file_size);
+        let pages: HashSet<&[u8]> = bytes.chunks(PAGE).collect();
+        assert_eq!(pages.len(), bytes.len() / PAGE);
+        // A hole reads as zeros.
+        assert!(!pages.contains([0; PAGE].as_slice()));
+    }
+
+    #[test]
+    fn writing_stops_exactly_at_the_limit() {
+        let (_dir, path, file) = filled();
+        let before = fs::read(&path.0).unwrap();
+        // Half of the file is written once, the rest is left alone.
+        let half = Test { block: SMALL, random: false, threads: 8, write_limit: Some(TINY.file_size / 2) };
+        let done = run(&file, &Scale { time: LONG, ..TINY }, &half, &GO).unwrap();
+        assert_eq!(done.requests * SMALL, TINY.file_size / 2);
+        let after = fs::read(&path.0).unwrap();
+        let changed: Vec<bool> = before.chunks(PAGE).zip(after.chunks(PAGE)).map(|(a, b)| a != b).collect();
+        let (first, rest) = changed.split_at(changed.len() / 2);
+        assert!(first.iter().all(|changed| *changed));
+        assert!(rest.iter().all(|changed| !changed));
+        let written: HashSet<&[u8]> = after.chunks(PAGE).take(first.len()).collect();
+        assert_eq!(written.len(), first.len());
+    }
+
+    #[test]
+    fn requests_stay_inside_the_file() {
+        let (_dir, _path, file) = filled();
+        let place = |test, turn, random: &RandomState| {
+            let (started, failed) = (AtomicU64::new(0), OnceLock::new());
+            Shared { file: &file, scale: &TINY, test, cancel: &GO, started, failed }.place(turn, random)
+        };
+        let random = RandomState::new();
+        let places: HashSet<u64> = (0..50_000).map(|turn| place(&TESTS[1], turn, &random)).collect();
+        assert!(places.iter().all(|place| place % SMALL == 0 && *place < TINY.file_size));
+        // The whole file is used, also the last block.
+        assert_eq!(places.len() as u64, TINY.file_size / SMALL);
+        let places: Vec<u64> = (0..6).map(|turn| place(&TESTS[0], turn, &random) / MIB).collect();
+        assert_eq!(places, [0, 1, 2, 3, 0, 1]);
+    }
+
+    #[test]
+    fn memory_is_aligned_for_direct_access() {
+        for size in [SMALL, LARGE] {
+            let mut memory = vec![0; size as usize + PAGE];
+            let block = aligned(&mut memory);
+            assert_eq!((block.len() as u64, block.as_ptr().align_offset(PAGE)), (size, 0));
+        }
+    }
+
+    #[test]
+    fn stopping_ends_a_long_test_and_is_no_error() {
+        let (_dir, file) = test_file();
+        let (scale, cancel) = (Scale { ramp: LONG, time: LONG, ..TINY }, AtomicBool::new(false));
+        let begin = Instant::now();
+        let data = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(200));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            run_tests(&file, &scale, &cancel, Lang::En, |_, _| panic!("nothing was finished"))
+        });
+        assert!(begin.elapsed() < LONG / 2);
+        let data = data.unwrap();
+        assert_eq!((&data["cancelled"], &data["tests"]), (&Value::Bool(true), &serde_json::json!({})));
+    }
+
+    #[test]
+    fn stopping_between_two_tests_keeps_what_was_measured() {
+        let (_dir, file) = test_file();
+        let cancel = AtomicBool::new(false);
+        let stop = |_, _| cancel.store(true, Ordering::Relaxed);
+        let data = run_tests(&file, &TINY, &cancel, Lang::En, stop).unwrap();
+        assert_eq!(data["cancelled"], true);
+        assert_eq!(data["tests"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_first_error_ends_the_test_and_is_the_reason() {
+        let (_dir, path, _file) = filled();
+        let read_only = File::open(&path.0).unwrap();
+        let begin = Instant::now();
+        let error = run(&read_only, &Scale { time: LONG, ..TINY }, &TESTS[4], &GO).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(9));
+        assert!(begin.elapsed() < LONG / 2);
+        assert_eq!(fill(&read_only, &TINY, &GO).unwrap_err().raw_os_error(), Some(9));
+        // Nothing can run without the file.
+        fs::remove_file(&path.0).unwrap();
+        let none = |_, _| panic!("there is no result");
+        let text = run_tests(&path, &TINY, &GO, Lang::En, none).unwrap_err();
+        assert_eq!(text, "The disk test could not run: No such file or directory (os error 2)");
+        let text = run_tests(&path, &TINY, &GO, Lang::Id, none).unwrap_err();
+        assert_eq!(text, "Tes disk tidak bisa jalan: No such file or directory (os error 2)");
+    }
+
+    #[test]
+    fn a_later_error_fails_only_its_own_test() {
+        let (_dir, path) = test_file();
+        let mut worked = Vec::new();
+        // An empty file can't be read any more, but it can be written again.
+        run_tests(&path, &TINY, &GO, Lang::En, |i, speed| {
+            worked.push(speed.is_some());
+            if i == 0 {
+                fs::write(&path.0, "").unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(worked, [true, false, false, true, true, true]);
+    }
+
+    #[test]
+    fn a_folder_without_direct_access_is_explained() {
+        let refused = io::Error::from_raw_os_error(22);
+        assert!(cannot_run(&refused, Lang::En).contains("doesn't allow direct access"));
+        assert!(cannot_run(&refused, Lang::Id).contains("tidak mengizinkan akses langsung"));
+    }
+
+    #[test]
+    fn a_panic_in_a_thread_goes_on_and_leaves_no_file() {
+        let (dir, file) = test_file();
+        // An empty file has no place for a request, so looking for one panics.
+        let scale = Scale { file_size: 0, ..TINY };
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            let file = file;
+            run_tests(&file, &scale, &GO, Lang::En, |_, _| {})
+        }));
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
     fn settings_match_the_labels_and_the_promised_amount() {
-        let mut written = 1024;
+        let mut written = FULL.file_size;
         for (test, (key, label, _)) in TESTS.iter().zip(DISK_TESTS) {
-            assert_eq!(test.mode.contains("write"), label.starts_with("Write"), "{key}");
             assert_eq!(test.write_limit.is_some(), label.starts_with("Write"), "{key}");
-            assert_eq!(test.block == "1M", label.contains("large"), "{key}");
-            assert!(key.contains(&format!("Q{}", test.depth)), "{key}");
-            written += test.write_limit.unwrap_or(0) * test.jobs;
+            assert_eq!(test.block == LARGE, label.contains("large"), "{key}");
+            assert_eq!(test.random, key.contains("acak"), "{key}");
+            // Q32T4 means that each of 4 jobs has 32 requests waiting.
+            let waiting = key.rsplit('Q').next().unwrap().split('T').map(|n| n.parse::<u32>().unwrap());
+            assert_eq!(test.threads, waiting.product::<u32>(), "{key}");
+            written += test.write_limit.unwrap_or(0);
         }
-        assert!(f64::from(written) * 1_048_576.0 <= DISK_TEST_WRITES_GB * 1e9);
+        assert!(written as f64 <= DISK_TEST_WRITES_GB * 1e9);
     }
 
     #[test]
