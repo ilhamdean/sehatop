@@ -16,12 +16,16 @@ The list stays on the left and the details open next to it, and there are five n
 - Clean up finds `node_modules` and the build folders of Next.js and Nuxt in projects that nobody has touched for 30 days. It leaves them alone when they hold a git repository, packages you changed yourself, or a build without its source.
 - Clean up shows every folder it would delete with its size, and how much space is free afterwards.
 - The History page opens all notes with Enter.
+- After a disk speed test, sehatop says whether the disk is slower than in the test before.
+- "Charge to 100% again" takes a charge limit away.
 - "I know about this" puts a problem aside until it gets worse.
 
 ### Changed
 - The right and left arrow keys go into the details and back. Tab and the number keys change the page.
 - Clean up leaves a project alone when a running program or container uses anything in it, and not only its build folder.
 - The question before a cleaning starts on Cancel when something in it doesn't come back by itself. An Enter that is still held down no longer answers a question.
+- When something fails, sehatop says why. Before a command that needs your password, it says that nothing appears while you type.
+- What could not be read is no longer shown as fine.
 - `sehatop json` also has the end of support, the base speed of the CPU and how long heat slowed it down.
 
 ## [0.3.0] - 2026-12-24
