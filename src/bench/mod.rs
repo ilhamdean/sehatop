@@ -66,6 +66,10 @@ pub struct Speed {
     pub lat_us: Option<f64>,
 }
 
+/// How long the load test watches the laptop cool down, in the app and in `sehatop stress`, so that both
+/// save comparable results.
+pub const COOLDOWN_SECONDS: u64 = 10;
+
 /// What the disk test writes in total. Shown before it starts.
 pub const DISK_TEST_WRITES_GB: f64 = 3.5;
 

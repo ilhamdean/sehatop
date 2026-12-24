@@ -738,12 +738,14 @@ pub fn notes(entries: &[Entry], lang: Lang) -> Vec<(String, String)> {
 }
 
 fn notes_on(entries: &[Entry], lang: Lang, today: NaiveDate) -> Vec<(String, String)> {
-    let day = |entry: &Entry| {
-        let short = lang.day(&entry.ts);
-        let year = entry.date().map(|day| day.year()).filter(|year| *year != today.year());
-        year.map_or(short.clone(), |year| format!("{short} {year}"))
-    };
-    entries.iter().rev().filter_map(|entry| Some((day(entry), note(entry, lang)?))).collect()
+    entries.iter().rev().filter_map(|entry| Some((day(entry, lang, today), note(entry, lang)?))).collect()
+}
+
+/// "9 Dec", and the year when it isn't this one.
+pub(crate) fn day(entry: &Entry, lang: Lang, today: NaiveDate) -> String {
+    let short = lang.day(&entry.ts);
+    let year = entry.date().map(|day| day.year()).filter(|year| *year != today.year());
+    year.map_or(short.clone(), |year| format!("{short} {year}"))
 }
 
 /// `None` for the numbers of a day, which nobody did anything for, and for a kind that a newer

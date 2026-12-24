@@ -28,9 +28,10 @@ const ASK_TIMEOUT: Duration = Duration::from_millis(200);
 
 type Rgb = (u8, u8, u8);
 
-/// Only for the tint behind a result: the terminal's own green and red can't be mixed, because
-/// nobody knows their values.
+/// Only for the tint behind a result: the terminal's own colours can't be mixed, because nobody knows
+/// their values.
 const GREEN: Rgb = (64, 160, 64);
+const YELLOW: Rgb = (190, 150, 30);
 const RED: Rgb = (200, 60, 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,26 +39,43 @@ pub struct Theme {
     accents: bool,
     /// Background and foreground of the terminal, when greys can be mixed from them.
     base: Option<(Rgb, Rgb)>,
+    /// The console without a desktop, see `console_sign`.
+    pub console: bool,
+}
+
+/// The usual fonts of the Linux console don't have these signs and show the same block for all of
+/// them, so what is good would look like what was not checked. They do have the ones on the right.
+pub fn console_sign(sign: &str) -> Option<&'static str> {
+    Some(match sign {
+        "✓" => "+",
+        "○" => "o",
+        "□" => "-",
+        "▌" => "│",
+        "▁" | "▂" | "▃" | "▄" => "░",
+        "▅" | "▆" | "▇" => "█",
+        _ => return None,
+    })
 }
 
 impl Theme {
     /// Only the terminal's own colours, no mixed greys.
-    pub const PLAIN: Theme = Theme { accents: true, base: None };
+    pub const PLAIN: Theme = Theme { accents: true, base: None, console: false };
     /// `NO_COLOR`: weight and reverse only.
-    pub const COLOURLESS: Theme = Theme { accents: false, base: None };
+    pub const COLOURLESS: Theme = Theme { accents: false, base: None, console: false };
 
     #[cfg(test)]
     pub const fn mixed(background: Rgb, foreground: Rgb) -> Theme {
-        Theme { accents: true, base: Some((background, foreground)) }
+        Theme { base: Some((background, foreground)), ..Theme::PLAIN }
     }
 
     /// Ask the terminal. Call this once, before the app takes over the screen.
     pub fn detect() -> Theme {
+        let console = std::env::var_os("TERM").is_some_and(|term| term == "linux");
         if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
-            return Theme::COLOURLESS;
+            return Theme { console, ..Theme::COLOURLESS };
         }
         let truecolor = matches!(std::env::var("COLORTERM").as_deref(), Ok("truecolor" | "24bit"));
-        Theme { base: if truecolor { ask_terminal() } else { None }, ..Theme::PLAIN }
+        Theme { base: if truecolor { ask_terminal() } else { None }, console, ..Theme::PLAIN }
     }
 
     /// Text that supports other text.
@@ -136,6 +154,7 @@ impl Theme {
         match tone {
             Tone::Plain => self.mixed_grey(QUIET),
             Tone::Good => Some(rgb(mix(bg, GREEN, TINT))),
+            Tone::Partly => Some(rgb(mix(bg, YELLOW, TINT))),
             Tone::Bad => Some(rgb(mix(bg, RED, TINT))),
         }
     }

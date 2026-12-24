@@ -9,7 +9,7 @@ use ratatui::style::{Color, Modifier, Style};
 use super::drawn::{Click, Drawn, View};
 use super::layout::{INDENT, Split};
 use super::text::{fit, width};
-use super::theme::Theme;
+use super::theme::{Theme, console_sign};
 use crate::lang::Lang;
 
 /// Long texts are easier to read in lines of about this many columns.
@@ -36,6 +36,15 @@ fn halves(cells: u16, share: f64) -> u16 {
     let share = if share.is_finite() { share.clamp(0.0, 1.0) } else { 0.0 };
     let filled = ((f64::from(all) * share).round() as u16).max(1);
     if share < 1.0 { filled.min(all.saturating_sub(1)) } else { filled }
+}
+
+/// "↓ 4 more lines", or nothing when there are none.
+fn hidden(arrow: &str, count: usize, lang: Lang) -> String {
+    let lines = if count == 1 { "line" } else { "lines" };
+    match count {
+        0 => String::new(),
+        _ => lang.t(format!("{arrow} {count} more {lines}"), format!("{arrow} {count} baris lagi")),
+    }
 }
 
 impl<'a> Canvas<'a> {
@@ -205,6 +214,15 @@ impl<'a> Canvas<'a> {
         self.drawn.cover();
     }
 
+    /// Replace what the fonts of the Linux console can't show, in everything drawn so far.
+    pub fn use_console_signs(&mut self) {
+        for cell in &mut self.buf.content {
+            if let Some(sign) = console_sign(cell.symbol()) {
+                cell.set_symbol(sign);
+            }
+        }
+    }
+
     pub fn clear(&mut self, x: u16, y: u16, w: u16, h: u16) {
         for row in y..y + h {
             self.put_times(x, row, " ", w, Style::new());
@@ -237,12 +255,12 @@ impl<'a> Canvas<'a> {
 
     /// At the lower edge of something that scrolls: how much there is below.
     pub fn more(&mut self, x: u16, y: u16, below: usize) {
-        if below == 0 {
-            return;
-        }
-        let lines = if below == 1 { "line" } else { "lines" };
-        let text = self.lang.t(format!("↓ {below} more {lines}"), format!("↓ {below} baris lagi"));
-        self.put(x, y, &text, self.theme.muted());
+        self.put(x, y, &hidden("↓", below, self.lang), self.theme.muted());
+    }
+
+    /// At the right end of its title: how much there is above. Returns where that starts.
+    pub fn above(&mut self, end: u16, y: u16, above: usize) -> u16 {
+        self.put_right(end, y, &hidden("↑", above, self.lang), self.theme.muted())
     }
 
     pub fn meter(&mut self, x: u16, y: u16, cells: u16, share: f64, style: Style) {

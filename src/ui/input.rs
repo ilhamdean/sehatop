@@ -20,8 +20,9 @@ use super::scroll::At;
 /// Rows for one step of the wheel.
 const WHEEL: isize = 3;
 
-/// Nobody presses a key twice in this time, but a key that is held down repeats faster.
-const REPEAT: Duration = Duration::from_millis(150);
+/// A key that is held down repeats faster than this, even at five times a second or when the
+/// connection stalls for a moment. Someone who presses it again and again is slower.
+const REPEAT: Duration = Duration::from_millis(300);
 
 /// `h`, `j`, `k` and `l` are the arrows for those who are used to them.
 fn plain(code: KeyCode) -> KeyCode {
@@ -435,7 +436,7 @@ mod tests {
         let mut a = with_checks(app(En), list);
         a.resize(60, 16);
         open(&mut a, "updates");
-        a.on_event(Event::TerminalDone(Err("word ".repeat(100))));
+        a.on_event(Event::TerminalDone("sudo x".into(), Err("word ".repeat(100))));
         let hidden = lines(&render(&mut a, 60, 16)).join("\n");
         assert!(!hidden.contains("Update sehatop"), "{hidden}");
         assert!(key(&mut a, KeyCode::Enter).is_empty() && a.dialog.is_none(), "now it is in view");
@@ -447,20 +448,20 @@ mod tests {
     #[test]
     fn a_result_stays_until_it_is_put_away() {
         let done = |a: &mut App| {
-            a.on_event(Event::TerminalDone(Ok(())));
-            assert_eq!(bar(a, 113, 33), "✓ Done");
+            a.on_event(Event::TerminalDone("sudo x".into(), Ok(())));
+            assert_eq!(bar(a, 113, 33), "✓ The command ended without an error.");
         };
         let mut a = with_checks(app(En), checks());
         done(&mut a);
         for code in [KeyCode::Down, KeyCode::Right, KeyCode::Left, KeyCode::Char('?'), KeyCode::Char('?')] {
             key(&mut a, code);
-            assert_eq!(bar(&mut a, 113, 33), "✓ Done", "{code:?}");
+            assert_eq!(bar(&mut a, 113, 33), "✓ The command ended without an error.", "{code:?}");
         }
         key(&mut a, KeyCode::Esc);
         assert_eq!(bar(&mut a, 113, 33), "");
         done(&mut a);
         key(&mut a, KeyCode::Tab);
-        assert_ne!(bar(&mut a, 113, 33), "✓ Done");
+        assert_ne!(bar(&mut a, 113, 33), "✓ The command ended without an error.");
         // A remark about a key goes with the next one.
         a.on_event(Event::Scan(ScanEvent::Item(item("rust", None, true))));
         key(&mut a, KeyCode::Char(' '));
@@ -557,8 +558,9 @@ mod tests {
         for mut a in questions() {
             render(&mut a, 100, 28);
             assert!(enter_after(&mut a, 500).is_empty());
-            for _ in 0..100 {
-                assert!(enter_after(&mut a, 33).is_empty() && a.dialog.is_some());
+            // The usual rate, and five times a second for three seconds.
+            for wait in [33; 100].into_iter().chain([200; 15]) {
+                assert!(enter_after(&mut a, wait).is_empty() && a.dialog.is_some());
                 render(&mut a, 100, 28);
             }
             // Some terminals say so themselves.
@@ -567,6 +569,17 @@ mod tests {
             a.clock += Duration::from_secs(5);
             assert!(a.on_key(held).is_empty() && a.dialog.is_some());
             assert_eq!(enter_after(&mut a, 400).len(), 1);
+        }
+    }
+
+    #[test]
+    fn someone_who_presses_enter_several_times_gets_through() {
+        for mut a in questions() {
+            render(&mut a, 100, 28);
+            // The one that comes too early doesn't make the next one wait any longer.
+            assert!(enter_after(&mut a, 400).is_empty() && a.dialog.is_some());
+            assert_eq!(enter_after(&mut a, 400).len(), 1);
+            assert!(a.dialog.is_none());
         }
     }
 

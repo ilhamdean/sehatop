@@ -14,7 +14,7 @@ use super::layout::{Focus, Layout};
 use super::message::{Message, Tone};
 use super::scroll::{At, List};
 use super::selection::Selection;
-use super::text::wrap;
+use super::text::{sentence, width, wrap};
 use crate::clean::{CleanEvent, Item, ORDER, ScanEvent, Work};
 use crate::lang::Lang;
 use crate::model::Space;
@@ -125,9 +125,12 @@ fn is_personal(key: &str) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 struct Run {
     keys: Vec<&'static str>,
-    total: u64,
-    /// What is gone already.
+    /// What is gone already, and what is still to come.
     freed: u64,
+    to_free: u64,
+    /// A command is part of it, and nobody knows how long that takes: years of Docker builds need
+    /// minutes.
+    slow: bool,
     /// Commands for the real terminal, run after the rest.
     in_terminal: Vec<(&'static str, String)>,
     /// Only those are left. They ask for a password, so they wait until the user is here.
@@ -211,6 +214,10 @@ impl CleanUp {
         self.run.as_ref().is_some_and(|run| !run.in_terminal.is_empty())
     }
 
+    pub fn may_take_long(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| run.slow && !run.waiting)
+    }
+
     pub fn cleaning(&self) -> bool {
         self.run.is_some()
     }
@@ -286,20 +293,23 @@ impl CleanUp {
         self.lines.iter().filter(|line| line.chosen()).map(|line| &line.item).collect()
     }
 
+    /// What a cleaning would free, or what the rest of the running one will.
     fn total(&self) -> u64 {
         match &self.run {
-            Some(run) => run.total,
+            Some(run) => run.to_free,
             None => self.chosen().iter().filter_map(|item| item.size).sum(),
         }
     }
 
-    /// What the bar of the disk shows as freed. Right after a run the numbers of the disk are still
-    /// the old ones.
-    fn total_on_disk(&self) -> u64 {
-        match &self.outcome {
-            Some(outcome) if !outcome.disk_read => outcome.freed,
-            _ => self.total(),
-        }
+    /// The disk as it is now. During a run and right after it, the numbers that were read are still
+    /// those from before.
+    fn now(&self, disk: Space) -> Space {
+        let gone = match (&self.run, &self.outcome) {
+            (Some(run), _) => run.freed,
+            (None, Some(outcome)) if !outcome.disk_read => outcome.freed,
+            _ => 0,
+        };
+        Space { used: disk.used.saturating_sub(gone), free: disk.free.saturating_add(gone), ..disk }
     }
 
     // --------------------------------------------------------- keys and mouse
@@ -462,8 +472,9 @@ impl CleanUp {
             self.chosen().into_iter().filter(|i| agreed.contains(&i.key)).cloned().collect();
         let mut run = Run {
             keys: items.iter().map(|i| i.key).collect(),
-            total: items.iter().filter_map(|i| i.size).sum(),
             freed: 0,
+            to_free: items.iter().filter_map(|i| i.size).sum(),
+            slow: false,
             in_terminal: Vec::new(),
             waiting: false,
         };
@@ -471,7 +482,10 @@ impl CleanUp {
         for item in items {
             match item.job.as_ref().map(|j| &j.work) {
                 Some(Work::Terminal(command)) => run.in_terminal.push((item.key, command.clone())),
-                Some(_) => background.push(item),
+                Some(work) => {
+                    run.slow |= matches!(work, Work::Command(_));
+                    background.push(item);
+                }
                 None => {}
             }
         }
@@ -523,9 +537,11 @@ impl CleanUp {
     }
 
     fn finished(&mut self, key: &str, result: Result<(), String>) {
+        let size = self.lines.iter().find(|l| l.item.key == key).and_then(|l| l.item.size).unwrap_or(0);
         if result.is_ok() {
-            let line = self.lines.iter().find(|l| l.item.key == key);
-            self.count(line.and_then(|l| l.item.size).unwrap_or(0));
+            self.count(size);
+        } else if let Some(run) = &mut self.run {
+            run.to_free = run.to_free.saturating_sub(size);
         }
         // It is dealt with, so its box goes. A line that failed has to be ticked again on purpose.
         if let Some(line) = self.lines.iter_mut().find(|l| l.item.key == key) {
@@ -537,6 +553,7 @@ impl CleanUp {
     fn count(&mut self, bytes: u64) {
         if let Some(run) = &mut self.run {
             run.freed += bytes;
+            run.to_free = run.to_free.saturating_sub(bytes);
         }
     }
 
@@ -599,7 +616,12 @@ impl CleanUp {
                 );
             }
         }
-        Some(Message::new(if outcome.freed > 0 { Tone::Good } else { Tone::Bad }, text))
+        let tone = match outcome.freed {
+            0 => Tone::Bad,
+            _ if left.is_empty() => Tone::Good,
+            _ => Tone::Partly,
+        };
+        Some(Message::new(tone, text))
     }
 
     // --------------------------------------------------------------- drawing
@@ -639,9 +661,10 @@ impl CleanUp {
     pub fn draw(&self, c: &mut Canvas, disk: Option<Space>, alone: bool) {
         c.wheel(View::List);
         let top = top(c.height(), !alone);
+        let disk = disk.map(|disk| self.now(disk));
         self.draw_headline(c, disk.filter(|_| alone && top == TOP));
         if let Some(disk) = disk.filter(|_| top > TOP) {
-            disk_bar(c, 1, disk, self.total_on_disk());
+            disk_bar(c, 1, disk, self.total());
         }
         let rows = self.rows(c.lang);
         let at = self.selected.at(&self.keys());
@@ -668,11 +691,9 @@ impl CleanUp {
         let lang = c.lang;
         let total = self.total();
         let size = lang.size(total);
-        let now = self.lines.iter().find(|line| line.state == State::Cleaning);
         let freed = self.outcome.as_ref().map(|outcome| outcome.freed);
-        let headline = if let (Some(line), true) = (now, self.cleaning()) {
-            let name = &line.item.name;
-            lang.t(format!("Cleaning {name}…"), format!("Membersihkan {name}…"))
+        let headline = if let Some(progress) = self.progress(c) {
+            progress
         } else if total > 0 {
             lang.t(format!("{size} will be freed"), format!("{size} akan dikosongkan"))
         } else if let Some(freed) = freed.filter(|freed| *freed > 0) {
@@ -703,6 +724,23 @@ impl CleanUp {
         c.headline(&headline, Style::new(), &aside, c.theme.muted());
     }
 
+    /// "Cleaning 2 of 3: Docker build cache…"
+    fn progress(&self, c: &Canvas) -> Option<String> {
+        let lang = c.lang;
+        let run = self.run.as_ref()?;
+        let name = &self.lines.iter().find(|line| line.state == State::Cleaning)?.item.name;
+        let is_over = |line: &&Line| matches!(line.state, State::Done | State::Failed(_));
+        let number = 1 + self.lines.iter().filter(|l| run.keys.contains(&l.item.key)).filter(is_over).count();
+        let all = run.keys.len();
+        if all == 1 {
+            return Some(lang.t(format!("Cleaning {name}…"), format!("Membersihkan {name}…")));
+        }
+        let short = lang.t(format!("{number} of {all}: {name}…"), format!("{number} dari {all}: {name}…"));
+        let long = lang.t("Cleaning ", "Membersihkan ").to_string() + &short;
+        // The line itself says "cleaning…" too, so the name is worth more here.
+        Some(if width(&long) <= c.width().into() { long } else { short })
+    }
+
     pub fn draw_pane(&self, c: &mut Canvas, disk: Option<Space>, alone: bool) {
         c.wheel(View::Pane);
         if let Some(line) = self.selected_line() {
@@ -712,7 +750,7 @@ impl CleanUp {
             }
         }
         if let Some(disk) = disk {
-            clean_pane::draw_disk(c, disk, self.total_on_disk());
+            clean_pane::draw_disk(c, self.now(disk), self.total());
         }
     }
 }
@@ -725,11 +763,11 @@ pub fn still_cleaning(lang: Lang) -> &'static str {
 fn why_left(line: &Line) -> String {
     let State::Failed(why) = &line.state else { return String::new() };
     if matches!(line.item.job.as_ref().map(|job| &job.work), Some(Work::Delete(_))) {
-        return format!("{why}.");
+        return sentence(why);
     }
     let mut letters = why.chars();
     let first = letters.next().map(|c| c.to_lowercase().to_string()).unwrap_or_default();
-    format!("{}: {first}{}.", line.item.name, letters.as_str())
+    sentence(&format!("{}: {first}{}", line.item.name, letters.as_str()))
 }
 
 /// There is nothing at all to show.
@@ -1220,7 +1258,7 @@ mod tests {
         assert_eq!(sent.iter().map(|i| i.key).collect::<Vec<_>>(), ["rust", "docker-build", "go"]);
 
         a.on_event(Event::Clean(CleanEvent::Started("rust")));
-        assert_eq!(page(&mut a)[0], "Cleaning Rust build output…");
+        assert_eq!(page(&mut a)[0], "Cleaning 1 of 4: Rust build output…");
         assert!(row(&mut a, "Rust build output  ").ends_with("cleaning…"));
         // No second run, no other ticks, and no way out in the middle of it.
         for code in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Char('q')] {
@@ -1233,14 +1271,22 @@ mod tests {
         finish(&mut a, "rust", Ok(()));
         key(&mut a, KeyCode::BackTab);
         assert_eq!(row(&mut a, "Rust"), "✓  Rust build output        cleaned");
-        assert!(page(&mut a)[0].starts_with("34.0 GB will be freed"));
+        assert!(page(&mut a)[0].starts_with("19.9 GB will be freed"), "only what is still to come");
+        let shown = fixtures::page(&mut a, 80, 24);
+        assert!(shown[2].starts_with("123 GB free now") && shown[2].ends_with("143 GB after cleaning"));
 
+        a.on_event(Event::Clean(CleanEvent::Started("docker-build")));
+        assert_eq!(page(&mut a)[0], "2 of 4: Docker build cache…", "a narrow list");
+        assert_eq!(fixtures::page(&mut a, 80, 24)[0], "Cleaning 2 of 4: Docker build cache…");
         finish(&mut a, "docker-build", Err("Docker is not running".into()));
         assert!(
             row(&mut a, "Docker build cache").starts_with('✗'),
             "it doesn't look as if it is still to come"
         );
+        a.on_event(Event::Clean(CleanEvent::Started("go")));
+        assert_eq!(page(&mut a)[0], "Cleaning 3 of 4: Go build cache…");
         finish(&mut a, "go", Ok(()));
+        assert!(page(&mut a)[0].starts_with("5.4 GB will be freed"), "not the line that failed either");
         let next = a.on_event(Event::Clean(CleanEvent::AllDone));
         assert_eq!(
             next,
@@ -1251,7 +1297,7 @@ mod tests {
         assert_eq!(a.on_event(Event::CleanedInTerminal(vec![("journal", Ok(()))])), [Effect::Read]);
         // 14.1 + 3.8 + 5.4; the line that failed doesn't count.
         assert_eq!(page(&mut a)[0], "23.3 GB freed");
-        assert_eq!(bar(&mut a), "✓ Freed 23.3 GB. Docker build cache: docker is not running.");
+        assert_eq!(bar(&mut a), "▲ Freed 23.3 GB. Docker build cache: docker is not running.");
         assert!(row(&mut a, "System logs").starts_with('✓'));
         let shown = fixtures::page(&mut a, 80, 24);
         assert!(
@@ -1294,7 +1340,7 @@ mod tests {
         assert_eq!(read(&mut done(Id, [Ok(()), Ok(())])), "✓ 8,2 GB dikosongkan, sisa disk 60,0 GB.");
         // The reason for a folder names it already.
         let shown = read(&mut done(En, [bad(why), Ok(())]));
-        assert_eq!(shown, format!("✓ Freed 3.0 GB, now 60.0 GB free. {why}."));
+        assert_eq!(shown, format!("▲ Freed 3.0 GB, now 60.0 GB free. {why}."));
         let shown = read(&mut done(En, [bad(why), bad("Go is busy")]));
         assert_eq!(shown, "✗ Nothing was freed. Not clean yet: rust, go. Select one to see why.");
         // What stands there after that is not replaced by an old result.
@@ -1311,7 +1357,24 @@ mod tests {
         a.on_event(Event::Clean(CleanEvent::AllDone));
         assert_eq!(page(&mut a)[0], "4.0 GB freed");
         assert_eq!(row(&mut a, "rust"), "✗  rust                      1.2 GB");
-        assert_eq!(bar(&mut a), format!("✓ Freed 4.0 GB. {why}."));
+        assert_eq!(bar(&mut a), format!("▲ Freed 4.0 GB. {why}."));
+    }
+
+    #[test]
+    fn only_commands_are_said_to_take_long() {
+        let started = |lang, key: &'static str, work| {
+            let job = Some(Job { shown: "it".into(), work });
+            let mut a = opened(lang, vec![Item { job, ..item(key, Some(9), true) }]);
+            a.on_event(Event::Scan(ScanEvent::Done));
+            keys(&mut a, KeyCode::Enter, 2);
+            a.on_event(Event::Clean(CleanEvent::Started(key)));
+            (page(&mut a)[0].clone(), bar(&mut a))
+        };
+        let command = Work::Command(vec!["docker".into()]);
+        let (first, text) = started(Id, "docker-build", command);
+        assert_eq!((&first[..], &text[..]), ("Membersihkan docker-build…", "Ini bisa makan beberapa menit"));
+        let folders = Work::Delete(vec!["/srv/a/target".into()]);
+        assert_eq!(started(En, "rust", folders), ("Cleaning rust…".into(), String::new()));
     }
 
     #[test]
@@ -1331,22 +1394,17 @@ mod tests {
             finish(&mut a, key, Ok(()));
         }
         a.on_event(Event::Clean(CleanEvent::AllDone));
-        let error = "Stopped, or ended with an error".to_string();
+        let error = "The command was stopped".to_string();
         a.on_event(Event::CleanedInTerminal(vec![("journal", Err(error))]));
-        // Until the disk is read, the bar still says what is being freed.
+        // Until the disk is read, what was freed is added to the old number.
         let shown = fixtures::page(&mut a, 80, 24);
-        assert!(
-            shown[2].starts_with("109 GB free now") && shown[2].ends_with("138 GB after cleaning"),
-            "{shown:#?}"
-        );
+        assert_eq!((&shown[0][..], &shown[2][..]), ("28.6 GB freed", "138 GB free now"));
         let mut disk = a.data.disk.clone().unwrap();
         disk.root = Some(Space { total: 493, used: 322_400_000_000, free: 137_600_000_000, pct: 70.0 });
         a.on_event(Event::Reading(Reading::Disk(disk)));
         let shown = fixtures::page(&mut a, 80, 24);
         assert_eq!((&shown[0][..], &shown[2][..]), ("28.6 GB freed", "138 GB free now"));
-        assert!(
-            shown.iter().any(|l| l.starts_with("✗  System logs          Stopped, or ended with an error"))
-        );
+        assert!(shown.iter().any(|l| l.starts_with("✗  System logs          The command was stopped")));
         // A clean line has nothing left to tick.
         key(&mut a, KeyCode::Home);
         key(&mut a, KeyCode::Char(' '));
@@ -1408,7 +1466,8 @@ mod tests {
         let sudo = Effect::CleanInTerminal(vec![("journal", "sudo journalctl --vacuum-size=200M".into())]);
         let (a, _) = cleaning();
         let mut a = fixtures::with_checks(a, fixtures::checks());
-        assert_eq!(bar(&mut a), "It asks for your password at the end");
+        let slow = "This may take some minutes. It asks for your password at the end.";
+        assert_eq!(bar(&mut a), slow);
         key(&mut a, KeyCode::BackTab);
         assert_eq!(a.page, Page::Health);
         assert!(a.on_event(Event::Clean(CleanEvent::AllDone)).is_empty(), "no prompt over another page");

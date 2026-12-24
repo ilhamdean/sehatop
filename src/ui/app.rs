@@ -10,6 +10,7 @@ use super::cleanup::CleanUp;
 use super::detail::Pane;
 use super::dialog::Dialog;
 use super::drawn::Drawn;
+use super::ending;
 use super::health;
 use super::history::HistoryPage;
 use super::layout::{Focus, Layout, MIN_SIZE, text_width};
@@ -17,7 +18,7 @@ use super::message::{Message, Tone, Undo};
 use super::selection::Selection;
 use super::test_run::TestRun;
 use super::theme::Theme;
-use crate::bench::{self, Sample, Speed, StressResult};
+use crate::bench::{Sample, Speed, StressResult};
 use crate::checks::{Action, Check, Setting, TakeBack};
 use crate::clean::{CleanEvent, Item, ScanEvent};
 use crate::history::{Entry, Trend};
@@ -105,15 +106,15 @@ pub enum Event {
     /// before.
     PutAside(&'static str, Result<(String, Edit), String>),
     BroughtBack(&'static str, Result<(String, Edit), String>),
-    /// A command in the real terminal ended.
-    TerminalDone(Result<(), String>),
+    /// This command in the real terminal ended.
+    TerminalDone(String, Result<(), String>),
     SmartRead(Result<Smart, String>),
     StressSample(Sample),
     /// The result and its verdict; `None` when the user stopped it.
     StressDone(Option<(StressResult, String)>),
     DiskResult(usize, Option<Speed>),
-    /// `None` when the user stopped it.
-    DiskDone(Option<Value>),
+    /// The same for the disk test.
+    DiskDone(Option<(Value, String)>),
     /// The running test ended without a result; the sentence tells the user why.
     TestFailed(String),
     /// GitHub has answered. Comes at most once.
@@ -456,9 +457,9 @@ impl App {
                 }
                 self.read()
             }
-            Event::TerminalDone(result) => {
-                match result {
-                    Ok(()) => self.say(Tone::Good, lang.t("Done", "Selesai")),
+            Event::TerminalDone(command, result) => {
+                match ending::of_command(&command, result, lang) {
+                    Ok(done) => self.say(Tone::Good, done),
                     Err(why) => self.say(Tone::Bad, why),
                 }
                 self.read()
@@ -486,7 +487,7 @@ impl App {
                 Vec::new()
             }
             Event::SmartRead(Ok(smart)) => {
-                self.say(Tone::Good, lang.t("Done", "Selesai"));
+                self.say(Tone::Good, ending::of_smart(&smart, lang));
                 save("smart", &smart)
             }
             Event::SmartRead(Err(why)) => {
@@ -518,10 +519,9 @@ impl App {
                 effects.extend(self.finish_test(verdict));
                 effects
             }
-            Event::DiskDone(Some(data)) => {
-                let text = bench::disk_verdict(&data, lang);
+            Event::DiskDone(Some((data, verdict))) => {
                 let mut effects = vec![Effect::Save { kind: "disk", data }];
-                effects.extend(self.finish_test(text));
+                effects.extend(self.finish_test(verdict));
                 effects
             }
             Event::TestFailed(why) => self.finish_test(why),
@@ -661,6 +661,14 @@ impl App {
                     "Pembersihan butuh kata sandimu, buka Bersihkan",
                 ),
             })
+        } else if self.page == Page::CleanUp && self.cleanup.may_take_long() {
+            plain(match self.cleanup.asks_password() {
+                true => self.lang.t(
+                    "This may take some minutes. It asks for your password at the end.",
+                    "Ini bisa makan beberapa menit. Di akhir nanti diminta kata sandi.",
+                ),
+                false => self.lang.t("This may take some minutes", "Ini bisa makan beberapa menit"),
+            })
         } else if self.page == Page::CleanUp && self.cleanup.asks_password() {
             plain(self.lang.t("It asks for your password at the end", "Di akhir nanti diminta kata sandi"))
         } else if self.applying {
@@ -772,8 +780,8 @@ mod tests {
         assert_eq!((cpu.temp_c, cpu.temp_idle_c), (Some(70.0), Some(55.0)));
 
         // A change while the collectors run needs one more round, and only one.
-        assert!(a.on_event(Event::TerminalDone(Ok(()))).is_empty());
-        assert!(a.on_event(Event::TerminalDone(Ok(()))).is_empty());
+        assert!(a.on_event(Event::TerminalDone("sudo x".into(), Ok(()))).is_empty());
+        assert!(a.on_event(Event::TerminalDone("sudo x".into(), Ok(()))).is_empty());
         assert!(a.on_event(Event::ReadingsDone).contains(&Effect::Read));
         assert!(!a.on_event(Event::ReadingsDone).contains(&Effect::Read));
         key(&mut a, KeyCode::Esc);
@@ -819,7 +827,7 @@ mod tests {
             assert_eq!(idle(&a), None);
             // The next round waits for the end of the test, also when something else asks for it.
             assert_eq!(a.on_event(Event::ReadingsDone), [Effect::Refresh]);
-            assert!(a.on_event(Event::TerminalDone(Ok(()))).is_empty());
+            assert!(a.on_event(Event::TerminalDone("sudo x".into(), Ok(()))).is_empty());
             let effects = a.on_event(over);
             assert_eq!(effects.last(), Some(&Effect::Read));
             assert_eq!(effects.len(), 1 + usize::from(saved), "{effects:?}");
@@ -862,11 +870,14 @@ mod tests {
     #[test]
     fn results_of_actions_are_shown_and_read_again() {
         let mut a = with_checks(app(En), checks());
-        assert_eq!(a.on_event(Event::TerminalDone(Err("asusctl did not answer".into()))), [Effect::Read]);
-        assert_eq!(bar(&mut a, 80, 24), "✗ asusctl did not answer");
+        assert_eq!(
+            a.on_event(Event::TerminalDone("sudo x".into(), Err("asusctl did not answer".into()))),
+            [Effect::Read]
+        );
+        assert_eq!(bar(&mut a, 80, 24), "✗ asusctl did not answer.");
         a.on_event(Event::ReadingsDone);
-        assert_eq!(a.on_event(Event::TerminalDone(Ok(()))), [Effect::Read]);
-        assert_eq!(told(&a), Some((Tone::Good, "Done".into())));
+        assert_eq!(a.on_event(Event::TerminalDone("sudo x".into(), Ok(()))), [Effect::Read]);
+        assert_eq!(told(&a), Some((Tone::Good, "The command ended without an error.".into())));
 
         assert!(a.on_event(Event::Saved(Err("Permission denied".into()))).is_empty());
         assert_eq!(told(&a), Some((Tone::Bad, "Could not save the history: Permission denied".into())));
@@ -877,6 +888,7 @@ mod tests {
             matches!(&effects[..], [Effect::Save { kind: "smart", data }] if data["percentage_used"] == 23.0),
             "{effects:?}"
         );
+        assert_eq!(told(&a), Some((Tone::Good, "The SSD's health is read: 23% worn.".into())));
     }
 
     #[test]

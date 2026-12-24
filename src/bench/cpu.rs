@@ -14,7 +14,7 @@ use crate::model::Sensors;
 use crate::util::Group;
 
 /// Load every thread for `seconds`, then watch it cool down for `cooldown` seconds. Both parts
-/// stop when `cancel` is set. `on_sample` is called once per second during the load.
+/// stop when `cancel` is set. `on_sample` is called once per second in both.
 pub fn cpu_stress(
     seconds: u64,
     cooldown: u64,
@@ -37,13 +37,7 @@ pub fn cpu_stress(
         }
         load.keep_up();
         let now = collect::sensors();
-        let sample = Sample {
-            t: round1(now.at.saturating_duration_since(begin).as_secs_f64()),
-            temp_c: now.temp_c,
-            mhz: now.mhz,
-            w: collect::watts(&before, &now),
-            fan: now.fan_cpu,
-        };
+        let sample = sample(begin, &before, &now);
         on_sample(&sample);
         samples.push(sample);
         if second <= BASELINE_SECONDS {
@@ -55,12 +49,15 @@ pub fn cpu_stress(
     let end = collect::sensors();
     let throttle_ms = rise(throttled, collect::throttled_ms());
     let mut cooling = Vec::new();
-    let begin = Instant::now();
+    let load_over = Instant::now();
     for second in 1..=cooldown {
-        if !wait_until(begin + Duration::from_secs(second), cancel) {
+        if !wait_until(load_over + Duration::from_secs(second), cancel) {
             break;
         }
-        cooling.push(collect::sensors().temp_c);
+        let now = collect::sensors();
+        on_sample(&sample(begin, &before, &now));
+        cooling.push(now.temp_c);
+        before = now;
     }
     let result = summarize(&samples, &start, &end, &cooling, cancel.load(Ordering::Relaxed));
     StressResult {
@@ -71,6 +68,16 @@ pub fn cpu_stress(
         on_ac: power.on_ac,
         profile: power.profile,
         ..result
+    }
+}
+
+fn sample(begin: Instant, before: &Sensors, now: &Sensors) -> Sample {
+    Sample {
+        t: round1(now.at.saturating_duration_since(begin).as_secs_f64()),
+        temp_c: now.temp_c,
+        mhz: now.mhz,
+        w: collect::watts(before, now),
+        fan: now.fan_cpu,
     }
 }
 

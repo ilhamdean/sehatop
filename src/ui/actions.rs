@@ -8,7 +8,7 @@ use super::dialog::{Confirm, Dialog};
 use super::message::{Tone, Undo};
 use super::sheet::Sheet;
 use super::test_run::{STRESS_SECONDS, TestRun};
-use crate::bench::DISK_TEST_WRITES_GB;
+use crate::bench::{COOLDOWN_SECONDS, DISK_TEST_WRITES_GB};
 use crate::checks::ActionKind;
 use crate::util::tilde;
 
@@ -61,8 +61,14 @@ impl App {
             ActionKind::StressTest => {
                 let title = lang.t("Start the load test?", "Mulai tes beban?");
                 let note = lang.t(
-                    format!("The laptop will get hot and loud for {STRESS_SECONDS} seconds."),
-                    format!("Laptop akan panas dan bising selama {STRESS_SECONDS} detik."),
+                    format!(
+                        "The laptop will get hot and loud for {STRESS_SECONDS} seconds, then it cools down \
+                         for {COOLDOWN_SECONDS} seconds."
+                    ),
+                    format!(
+                        "Laptop akan panas dan bising selama {STRESS_SECONDS} detik, lalu didinginkan \
+                         {COOLDOWN_SECONDS} detik."
+                    ),
                 );
                 Dialog::new(title.into(), note, start, Confirm::StressTest)
             }

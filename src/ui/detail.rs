@@ -133,6 +133,7 @@ fn draw_check(app: &App, check: &Check, c: &mut Canvas) {
     title(c, check, app.wide());
     let (rows, columns) = rows(check, c.lang, c.width());
     let list = list_of(&rows, c.height());
+    let (edge, mut below) = (TOP + list.height() as u16, list.below(app.pane.at));
     let selected = app.focus == Focus::Pane || app.pane.entered;
     for (y, row) in (TOP..).zip(rows.iter().skip(list.first(app.pane.at)).take(list.height())) {
         match row {
@@ -153,6 +154,8 @@ fn draw_check(app: &App, check: &Check, c: &mut Canvas) {
                 let hot = if check.urgent { c.theme.red() } else { c.theme.yellow() };
                 columns.draw(c, y, row, if m.hot { hot } else { Style::new() });
             }
+            // Its title alone would stand there like a mistake.
+            Row::Chart(_) if y + 1 == edge => below += 1,
             Row::Chart(limit) => {
                 // It takes all the space that is left. With none it goes on below the edge.
                 let end = if list.scrolls() { y + 1 + CHART } else { c.height() };
@@ -160,7 +163,6 @@ fn draw_check(app: &App, check: &Check, c: &mut Canvas) {
             }
         }
     }
-    let (edge, below) = (TOP + list.height() as u16, list.below(app.pane.at));
     if below > 0 {
         // A chart reaches further than it can be seen.
         c.clear(0, edge, c.width(), 1);
@@ -318,8 +320,8 @@ mod tests {
     Temperature now         63°C       normal
     Last tested             9 Dec
 
-    Temperature, last 2 minutes                                    limit 90°C
-    ↓ 4 more lines
+
+    ↓ 5 more lines
 
     ↑↓ select   Enter do it   Esc back   Tab next page   ? all keys   q quit
 

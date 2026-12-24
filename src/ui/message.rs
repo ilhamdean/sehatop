@@ -18,6 +18,8 @@ pub enum Tone {
     /// Something is going on, or a key did nothing and this is why.
     Plain,
     Good,
+    /// It worked, but not all of it.
+    Partly,
     Bad,
 }
 
@@ -63,6 +65,7 @@ impl Message {
         let mark = match self.tone {
             Tone::Plain => None,
             Tone::Good => Some(("✓", c.theme.green())),
+            Tone::Partly => Some(("▲", c.theme.yellow())),
             Tone::Bad => Some(("✗", c.theme.red())),
         };
         if let Some((mark, style)) = mark {

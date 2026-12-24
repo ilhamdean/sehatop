@@ -380,7 +380,7 @@ impl Check {
     fn offer_to_hide(&mut self, lang: Lang) {
         self.detail.actions.push(Action {
             label: lang.t("I know about this", "Aku sudah tahu").to_string(),
-            hint: lang.t("hides it until it gets worse", "disembunyikan sampai memburuk").to_string(),
+            hint: lang.t("to the end until it worsens", "pindah ke akhir sampai memburuk").to_string(),
             kind: ActionKind::PutAside(self.id),
         });
     }
