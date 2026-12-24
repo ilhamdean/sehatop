@@ -29,4 +29,4 @@ Checks the health of a Linux laptop from the terminal. Rust, Ratatui, one binary
 ## Commands
 - `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`. Tests need no hardware, root or network, and only touch temporary folders.
 - `cargo run -- report` reads the real machine. `stress` heats it and `disk` writes about 3.5 GB, so ask first.
-- A `v*` tag builds the static binary and publishes it as the release asset `sehatop`.
+- A `v*` tag builds the static binary and publishes it as the release asset `sehatop`, with `sehatop.sha256` and `version`. `sehatop update` in every installed version reads these three, so never rename them.
