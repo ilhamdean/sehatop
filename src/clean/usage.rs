@@ -110,13 +110,19 @@ impl Running {
         self
     }
 
-    /// `path` must be free of symlinks.
+    /// `path` must be free of symlinks. It is a project, or one of the folders in `OWNED`.
     pub(super) fn uses(&self, path: &Path) -> bool {
+        // What is beside `node_modules` belongs to its project. What is beside a project doesn't,
+        // unless the name leads into it, as in `node app/server.js`.
+        let is_owned = OWNED.iter().any(|name| path.ends_with(name));
+        let has = |name: &PathBuf| {
+            let beside = path.with_file_name(name);
+            path.join(name).exists() || (is_owned || beside.starts_with(path)) && beside.exists()
+        };
         self.owned.contains(path)
             || self.places.iter().any(|place| place.starts_with(path))
             || self.given.iter().any(|folder| path.starts_with(folder))
-            // In the project itself, or beside its `node_modules`.
-            || self.names.iter().any(|name| path.join(name).exists() || path.with_file_name(name).exists())
+            || self.names.iter().any(has)
     }
 }
 
@@ -493,6 +499,10 @@ mod tests {
             let service = read(&dir, OURS, OURS, "node\0--port=1.2\0server.js\0.\08080", links);
             assert!(service.uses(&modules) && service.uses(&dir.join("app")), "{links:?}");
             assert!(!service.uses(&other) && !service.uses(&target), "{links:?}");
+            // It was started in the folder with all projects, and concerns only one of them.
+            let above = read(&dir, OURS, OURS, "node\0app/server.js", links);
+            assert!(above.uses(&dir.join("app")) && !above.uses(&dir.join("other")), "{links:?}");
+            assert!(!above.uses(&other), "{links:?}");
             assert!(read(&dir, OURS, OURS, "target/debug/deps/app\0--quiet", links).uses(&target));
         }
         // Here the file is where it works, so it is that one.

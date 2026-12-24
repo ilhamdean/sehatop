@@ -146,8 +146,10 @@ pub(super) fn wrong_inside(key: &str, path: &Path, cancel: &AtomicBool) -> Optio
                 return Some(Refusal::Repository);
             }
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                // Tools keep what they made themselves in folders with a dot, and pnpm the packages.
-                let is_package = !name.as_encoded_bytes().starts_with(b".") || name == ".pnpm";
+                // Tools keep what they made themselves in folders with a dot. pnpm and npm (with
+                // linked packages) have a folder like that for the packages.
+                let is_package =
+                    !name.as_encoded_bytes().starts_with(b".") || name == ".pnpm" || name == ".store";
                 open.push((entry.path(), depth + 1, installed.filter(|_| is_package)));
             } else if installed.is_some_and(|time| is_changed(&entry.path(), time)) {
                 return Some(Refusal::Edited);
@@ -328,6 +330,7 @@ mod tests {
     use std::fs::{self, File};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::Command;
+    use std::time::Duration;
 
     use super::super::cargo::fake_project;
     use super::super::git_index::fake_index;
@@ -590,20 +593,39 @@ mod tests {
         let (_keep, dir, places) = folder();
         let modules = fake_web_project(&dir.join("app"));
         age(&modules, 60);
-        for file in ["left-pad/index.js", ".pnpm/left-pad@1.3.0/node_modules/left-pad/lib/a.mjs", "own/a.ts"]
-        {
+        let note = modules.join(".package-lock.json").metadata().unwrap().modified().unwrap();
+        let write_after = |file: &str, seconds| {
             write(&modules.join(file), "text");
-            age(&modules.join(file), 45);
+            let file = File::options().write(true).open(modules.join(file)).unwrap();
+            file.set_modified(note + Duration::from_secs(seconds)).unwrap();
+        };
+        let packages = [
+            "left-pad/index.js",
+            "own/a.ts",
+            "@team/ui/button.svelte",
+            "left-pad/style.css",
+            "left-pad/package.json",
+            ".pnpm/left-pad@1.3.0/node_modules/left-pad/lib/a.mjs",
+            ".store/left-pad@1.3.0-abc/node_modules/left-pad/index.d.cts",
+        ];
+        for file in packages {
+            write_after(file, 6 * 60);
             let result = remove("node", &modules, &places);
             assert!(matches!(result, Err(Trouble::Refused(Refusal::Edited))), "{file}: {result:?}");
             fs::remove_file(modules.join(file)).unwrap();
         }
+        // The last steps of the install.
+        write_after("left-pad/index.js", 4 * 60);
         // What tools leave there while they run.
-        for file in
-            [".vite/deps/vue.js", ".cache/babel/a.js", "left-pad/build/app.o", ".prisma/client/index.js"]
-        {
-            write(&modules.join(file), "text");
-            age(&modules.join(file), 45);
+        for file in [
+            ".vite/deps/vue.js",
+            ".cache/babel/a.js",
+            "left-pad/build/app.o",
+            ".prisma/client/index.js",
+            ".pnpm-workspace-state-v1.json",
+            "left-pad/.notes.json",
+        ] {
+            write_after(file, 60 * 60);
         }
         remove("node", &modules, &places).unwrap();
         assert!(!modules.exists());
