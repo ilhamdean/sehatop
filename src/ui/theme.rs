@@ -140,12 +140,13 @@ impl Theme {
         }
     }
 
-    /// What a colour looks like behind a dialog.
+    /// What a colour looks like behind a dialog. Accents turn grey like everything else: a terminal
+    /// that shows dim colours like any other would leave them as the brightest thing on the screen.
     pub fn behind(self, colour: Color) -> Style {
         match (colour, self.base) {
             (Color::Rgb(..), Some(_)) => Style::new().fg(self.faded(colour)),
-            (Color::Reset, Some((bg, fg))) => Style::new().fg(rgb(mix(bg, fg, BEHIND))),
-            _ => Style::new().fg(colour).add_modifier(Modifier::DIM),
+            (_, Some((bg, fg))) => Style::new().fg(rgb(mix(bg, fg, BEHIND))),
+            _ => Style::new().add_modifier(Modifier::DIM),
         }
     }
 
@@ -242,7 +243,10 @@ mod tests {
     #[test]
     fn the_page_behind_a_dialog_fades() {
         assert_eq!(DARK.behind(Color::Reset).fg, Some(Color::Rgb(0x5b, 0x5e, 0x73)));
-        assert_eq!(DARK.behind(Color::Blue), Style::new().fg(Color::Blue).add_modifier(Modifier::DIM));
+        assert_eq!(DARK.behind(Color::Blue), DARK.behind(Color::Reset), "no accent stands out");
+        for theme in [Theme::PLAIN, Theme::COLOURLESS] {
+            assert_eq!(theme.behind(Color::Yellow), Style::new().add_modifier(Modifier::DIM));
+        }
         assert_eq!(DARK.faded(Color::Rgb(0x28, 0x28, 0x39)), Color::Rgb(0x22, 0x22, 0x32));
         assert_eq!(DARK.faded(Color::Reset), Color::Reset);
     }
