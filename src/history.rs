@@ -734,31 +734,22 @@ pub fn is_first_day(trends: &[Trend]) -> bool {
 /// What happened when, newest first: ("9 Dec", "Load test reached 95°C"). A note says the main
 /// thing before its first comma, for places without room for more.
 pub fn notes(entries: &[Entry], lang: Lang) -> Vec<(String, String)> {
-    let mut notes = Vec::new();
-    let mut rest = entries.iter().rev().peekable();
-    while let Some(entry) = rest.next() {
-        let Some(mut text) = note(entry, lang) else { continue };
-        if entry.kind == "snapshot" {
-            // There is one for every day, which would bury everything else.
-            let (mut times, mut first) = (1, entry);
-            while let Some(older) = rest.next_if(|e| e.kind == "snapshot") {
-                (times, first) = (times + 1, older);
-            }
-            if times > 1 {
-                let day = lang.day(&first.ts);
-                let times = lang.t(format!("{times} times since {day}"), format!("{times} kali sejak {day}"));
-                text = format!("{text}, {times}");
-            }
-        }
-        notes.push((lang.day(&entry.ts), text));
-    }
-    notes
+    notes_on(entries, lang, Local::now().date_naive())
 }
 
-/// `None` for a kind that a newer version may have written.
+fn notes_on(entries: &[Entry], lang: Lang, today: NaiveDate) -> Vec<(String, String)> {
+    let day = |entry: &Entry| {
+        let short = lang.day(&entry.ts);
+        let year = entry.date().map(|day| day.year()).filter(|year| *year != today.year());
+        year.map_or(short.clone(), |year| format!("{short} {year}"))
+    };
+    entries.iter().rev().filter_map(|entry| Some((day(entry), note(entry, lang)?))).collect()
+}
+
+/// `None` for the numbers of a day, which nobody did anything for, and for a kind that a newer
+/// version may have written.
 fn note(entry: &Entry, lang: Lang) -> Option<String> {
     Some(match entry.kind.as_str() {
-        "snapshot" => lang.t("Health saved", "Kondisi disimpan").to_string(),
         "stress" => stress_note(entry, lang),
         "disk" => disk_note(entry, lang),
         "smart" => match entry.num("percentage_used").map(|v| lang.num(v, 0)) {
@@ -983,7 +974,10 @@ mod tests {
         let entries = load_from(&place);
         assert_eq!(latest(&entries, "smart").unwrap().num("percentage_used"), Some(23.0));
         assert_eq!(load_tests(&entries).last().unwrap().1, 95.0);
-        assert_eq!(notes(&entries, En)[0], ("10 Dec".to_string(), "SSD check: 23% worn".to_string()));
+        assert_eq!(
+            notes_on(&entries, En, today())[0],
+            ("10 Dec".to_string(), "SSD check: 23% worn".to_string())
+        );
         let heat = trend(&entries, Topic::Heat);
         assert_eq!((then(&heat), heat.now), (pair("95°C", "9 Dec"), None));
         assert_eq!(fs::read_to_string(&place.file).unwrap().lines().count(), 5, "the file keeps them");
@@ -1372,8 +1366,9 @@ mod tests {
         let mut stopped = slow_test("2026-12-22", true);
         stopped.data["cancelled"] = json!(true);
         let entries = [slow_test("2026-12-20", true), slow_test("2026-12-21", false), stopped];
-        let text =
-            |lang| -> Vec<String> { notes(&entries, lang).into_iter().map(|(_, note)| note).collect() };
+        let text = |lang| -> Vec<String> {
+            notes_on(&entries, lang, today()).into_iter().map(|(_, note)| note).collect()
+        };
         assert_eq!(
             text(En),
             [
@@ -1440,40 +1435,35 @@ mod tests {
                 entry("2026-12-28", "stress", json!({})),
                 entry("2026-12-28", "smart", json!({"percentage_used": 100})),
                 entry("2026-12-28", "disk", json!({"tests": {bench::DISK_TESTS[0].0: {"mb_s": 9999}}})),
-                entry("2026-12-28", "snapshot", json!({})),
-                entry("2026-12-28", "snapshot", json!({})),
                 slow_test("2026-12-28", true),
                 slow_test("2026-12-28", false),
                 stopped,
             ];
-            for (_, note) in notes(&entries, lang) {
+            for (_, note) in notes_on(&entries, lang, today()) {
                 fits(note.split(", ").next().unwrap(), 27);
             }
         }
     }
 
     #[test]
-    fn snapshots_in_a_row_are_one_note() {
+    fn only_what_the_user_did_is_a_note() {
         let day = |day: &str| entry(day, "snapshot", json!({}));
-        let entries = [
-            day("2026-12-01"),
-            entry("2026-12-02", "stress", json!({"max_temp_c": 95})),
-            day("2026-12-03"),
-            day("2026-12-04"),
-            day("2026-12-07"),
-        ];
-        let text = |lang| -> Vec<String> {
-            notes(&entries, lang).into_iter().map(|(day, note)| format!("{day}: {note}")).collect()
+        let test = entry("2026-12-02", "stress", json!({"max_temp_c": 95}));
+        let entries = [day("2026-12-01"), test, day("2026-12-03"), day("2026-12-04")];
+        let note = ("2 Dec".to_string(), "Load test reached 95°C".to_string());
+        assert_eq!(notes_on(&entries, En, today()), [note]);
+        assert_eq!(notes_on(&entries[2..], En, today()), []);
+    }
+
+    #[test]
+    fn a_note_of_another_year_says_so() {
+        let test = |day| entry(day, "stress", json!({}));
+        let entries = [test("2025-12-31"), test("2026-01-01"), test("2026-12-24")];
+        let days = |lang| -> Vec<String> {
+            notes_on(&entries, lang, today()).into_iter().map(|(day, _)| day).collect()
         };
-        assert_eq!(
-            text(En),
-            [
-                "7 Dec: Health saved, 3 times since 3 Dec",
-                "2 Dec: Load test reached 95°C",
-                "1 Dec: Health saved"
-            ]
-        );
-        assert_eq!(text(Id)[0], "7 Des: Kondisi disimpan, 3 kali sejak 3 Des");
+        assert_eq!(days(En), ["24 Dec", "1 Jan", "31 Dec 2025"]);
+        assert_eq!(days(Id)[2], "31 Des 2025");
     }
 
     #[test]
@@ -1503,18 +1493,20 @@ mod tests {
             entry("2026-12-13", "snapshot", json!({})),
         ];
         let text = |lang| -> Vec<String> {
-            notes(&entries, lang).into_iter().map(|(day, note)| format!("{day}: {note}")).collect()
+            notes_on(&entries, lang, today())
+                .into_iter()
+                .map(|(day, note)| format!("{day}: {note}"))
+                .collect()
         };
         assert_eq!(
             text(En),
             [
-                "13 Dec: Health saved",
                 "11 Dec: Load test reached 95°C",
                 "10 Dec: SSD check: 23% worn",
                 "9 Dec: Disk test",
                 "8 Dec: Disk test: reads 2,136 MB/s, writes 1,200 MB/s",
             ]
         );
-        assert_eq!(text(Id)[4], "8 Des: Tes disk: baca 2.136 MB/s, tulis 1.200 MB/s");
+        assert_eq!(text(Id)[3], "8 Des: Tes disk: baca 2.136 MB/s, tulis 1.200 MB/s");
     }
 }

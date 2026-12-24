@@ -235,6 +235,16 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// At the lower edge of something that scrolls: how much there is below.
+    pub fn more(&mut self, x: u16, y: u16, below: usize) {
+        if below == 0 {
+            return;
+        }
+        let lines = if below == 1 { "line" } else { "lines" };
+        let text = self.lang.t(format!("↓ {below} more {lines}"), format!("↓ {below} baris lagi"));
+        self.put(x, y, &text, self.theme.muted());
+    }
+
     pub fn meter(&mut self, x: u16, y: u16, cells: u16, share: f64, style: Style) {
         let filled = halves(cells, share);
         self.put_times(x, y, self.theme.rest_cell(), cells, self.theme.rest());

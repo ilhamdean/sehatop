@@ -38,10 +38,7 @@ pub(super) fn wifi(input: &Input) -> Option<Check> {
     let crashes = days.iter().fold(0u32, |sum, (_, n)| sum.saturating_add(*n));
     let (level, sentence) = match crashes {
         0 => (Level::Good, steady(logs, input)),
-        1 => (
-            Level::Suggestion,
-            lang.t("The adapter crashed once", "Adapternya pernah macet sekali").to_string(),
-        ),
+        1 => (Level::Suggestion, lang.t("The adapter crashed once", "Adapternya macet 1 kali").to_string()),
         n if n < CRASHES_A_WEEK => (
             Level::Suggestion,
             lang.t(format!("The adapter crashed {n} times"), format!("Adapternya macet {n} kali")),
@@ -238,19 +235,27 @@ fn system_text(logs: &Logs, disk_errors: u32, input: &Input) -> String {
             .to_string(),
         );
     }
+    let crashed = !compiler_crashes(logs).is_empty();
     if parts.is_empty() {
+        let but = lang.t(", but a programming tool crashed", ", tapi ada alat pemrograman yang crash");
+        let but = if crashed { but } else { "" };
         parts.push(lang.t(
-            format!("No service has failed. The log shows no disk errors and no sudden shutdowns {when}."),
-            format!("Tidak ada layanan yang gagal. Di log tidak ada error disk atau mati mendadak {when}."),
+            format!(
+                "All services are running. There were no disk errors and no sudden shutdowns {when}{but}."
+            ),
+            format!("Semua layanan berjalan. Tidak ada error disk atau mati mendadak {when}{but}."),
         ));
+    } else if crashed {
+        let too = lang.t("A programming tool crashed too.", "Ada juga alat pemrograman yang crash.");
+        parts.push(too.to_string());
     }
-    if !compiler_crashes(logs).is_empty() {
+    if crashed {
         parts.push(
             lang.t(
-                "Programming tools crashed too. Now and then that is a bug or a full disk. If it happens \
-                 often and at random, the memory may be bad, and memtest86+ can test it.",
-                "Alat pemrograman juga pernah crash. Sesekali itu cuma bug atau disk penuh. Kalau sering \
-                 dan acak, mungkin memorinya rusak, dan memtest86+ bisa mengetesnya.",
+                "Now and then that is harmless. If it happens often, the memory may be bad; memtest86+ \
+                 can test it.",
+                "Sesekali itu wajar. Kalau sering, mungkin memorinya bermasalah; memtest86+ bisa \
+                 mengetesnya.",
             )
             .to_string(),
         );
@@ -304,8 +309,8 @@ pub(super) fn boot_partition(input: &Input) -> Option<Check> {
     };
     let device = logs.efi_device.as_deref().filter(plain)?;
     let name = lang.t("Boot partition", "Partisi boot");
-    let sentence = lang.t("Needs a one-time repair", "Perlu diperbaiki sekali");
-    let value = lang.t("not clean", "kotor");
+    let sentence = lang.t("Needs a one-time repair", "Cukup 1 kali perbaikan");
+    let value = lang.t("not clean", "perlu dicek");
     let mut check = Check::new("boot-partition", Level::Suggestion, name, sentence, value);
     check.reason = "dirty";
     // The message stays in the log of this boot, so the line can't know about the repair.
@@ -379,7 +384,7 @@ mod tests {
         };
         let lines = |sentence: &str, value: &str, days: &str| (sentence.into(), value.into(), days.into());
         assert_eq!(result(&[old]), lines("Stabil dalam 7 hari terakhir", "0 macet", ""));
-        assert_eq!(result(&one), lines("Adapternya pernah macet sekali", "1 macet", "1 macet"));
+        assert_eq!(result(&one), lines("Adapternya macet 1 kali", "1 macet", "1 macet"));
         assert_eq!(result(&nine), lines("Adapternya macet 9 kali", "9 macet", "5 macet, 4 macet"));
     }
 
@@ -492,9 +497,26 @@ mod tests {
         let check = crashed("rustc");
         assert_eq!(check.level, Level::Good);
         assert_eq!(measured(&check, "Crashes of rustc").unwrap().value, "5");
+        assert!(
+            check.detail.text.contains("in the last 7 days, but a programming tool crashed. Now and then")
+        );
         assert!(check.detail.text.contains("memtest86+"));
         let check = crashed("antiword");
         assert!(check.detail.measurements.is_empty() && !check.detail.text.contains("memtest86+"));
+        assert!(
+            check.detail.text.ends_with("no sudden shutdowns in the last 7 days."),
+            "{}",
+            check.detail.text
+        );
+        // Next to something worse it is one more fact.
+        let both = with(|l| {
+            l.segfault_by_proc = BTreeMap::from([("rustc".into(), 5)]);
+            l.failed_units = vec!["cups.service".into()];
+        });
+        let text = line(&both, &[], "system").detail.text;
+        assert!(
+            text.contains(" A programming tool crashed too. Now and then") && !text.contains("All services")
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@ use super::detail;
 use super::drawn::{Click, View};
 use super::hint::Hint;
 use super::scroll::List;
-use super::text::fit;
+use super::text::{fit, width};
 use super::theme::Theme;
 use crate::checks::{Check, Level};
 use crate::lang::Lang;
@@ -21,8 +21,9 @@ const TOP: u16 = 2;
 /// Names stand behind the mark, and what follows two columns after the longest name.
 const NAME: u16 = 2;
 const SENTENCE: u16 = 18;
-/// Cells of the thin meter.
+/// Cells of the thin meters. A long value beside one of them makes all of them shorter.
 const METER: u16 = 10;
+const LEAST_METER: u16 = 5;
 
 enum Row<'a> {
     Blank,
@@ -55,7 +56,7 @@ fn space(height: u16) -> usize {
 
 fn list_of(rows: &[Row], height: u16) -> List {
     let lines = rows.iter().enumerate().filter(|(_, row)| matches!(row, Row::Line(..)));
-    List::new(rows.len(), space(height), lines.map(|(y, _)| y..y + 1).collect())
+    List::within(space(height), rows.len(), lines.map(|(y, _)| y..y + 1).collect())
 }
 
 /// The rows of the list in this part of the window, for moving through them.
@@ -74,7 +75,7 @@ fn group_name(level: Level, lang: Lang) -> &'static str {
         Level::Suggestion => lang.t("Suggestions", "Saran"),
         Level::NotChecked => lang.t("Not checked yet", "Belum diperiksa"),
         Level::Good => lang.t("Good", "Baik"),
-        Level::Known => lang.t("Known", "Sudah tahu"),
+        Level::Known => lang.t("You know about these", "Sudah kamu tahu"),
     }
 }
 
@@ -90,6 +91,12 @@ pub fn mark(level: Level, urgent: bool, theme: Theme) -> (&'static str, Style) {
     (mark, if urgent { theme.red() } else { style })
 }
 
+fn meter_width(checks: &[Check], room: u16) -> u16 {
+    let values = checks.iter().filter(|check| check.meter.is_some()).map(|check| width(&check.value));
+    let longest = values.max().unwrap_or(0) as u16;
+    room.saturating_sub(SENTENCE + 2 + longest).clamp(LEAST_METER, METER)
+}
+
 pub fn draw(app: &App, c: &mut Canvas) {
     c.wheel(View::List);
     let nothing_to_do = !app.checking()
@@ -100,13 +107,15 @@ pub fn draw(app: &App, c: &mut Canvas) {
 
     let at = app.selected.at(&app.check_ids());
     let rows = rows(&app.checks);
-    let first = list_of(&rows, c.height()).first(at);
-    for (y, row) in (TOP..).zip(rows.iter().skip(first).take(space(c.height()))) {
+    let list = list_of(&rows, c.height());
+    let meter = meter_width(&app.checks, c.width());
+    c.more(NAME, TOP + list.height() as u16, list.below(at));
+    for (y, row) in (TOP..).zip(rows.iter().skip(list.first(at)).take(list.height())) {
         match row {
             Row::Blank => {}
             Row::Group(level) => c.title(y, group_name(*level, c.lang)),
             Row::Line(i, check) => {
-                draw_line(c, y, check, *i == at.line, app.wide());
+                draw_line(c, y, check, *i == at.line, app.wide().then_some(meter));
                 if *i == at.line {
                     c.select(y, 1, !app.in_pane());
                 }
@@ -116,7 +125,8 @@ pub fn draw(app: &App, c: &mut Canvas) {
     }
 }
 
-fn draw_line(c: &mut Canvas, y: u16, check: &Check, selected: bool, beside_a_pane: bool) {
+/// `meter` is its width beside a pane. In a narrow window the sentence stands there.
+fn draw_line(c: &mut Canvas, y: u16, check: &Check, selected: bool, meter: Option<u16>) {
     let theme = c.theme;
     let weight = |on: bool| if on { Modifier::BOLD } else { Modifier::empty() };
     let (sign, accent) = mark(check.level, check.urgent, theme);
@@ -132,17 +142,28 @@ fn draw_line(c: &mut Canvas, y: u16, check: &Check, selected: bool, beside_a_pan
         _ => theme.muted(),
     };
     let right = c.width();
+    let room = usize::from(right - SENTENCE);
     // A value is short. Only one that isn't gives way, to the sentence or to the name.
-    let most = if beside_a_pane { right - SENTENCE } else { (right - SENTENCE) / 2 };
-    let text = fit(&check.value, most.into());
+    let most = if meter.is_some() { room } else { room / 2 };
+    let text = match check.value.split_once(' ') {
+        // "56% of new": the sentence says that too, so it goes first where both don't fit.
+        Some((share, _))
+            if share.ends_with('%')
+                && meter.is_none()
+                && width(&check.sentence) + 2 + width(&check.value) > room =>
+        {
+            share.into()
+        }
+        _ => fit(&check.value, most),
+    };
     let end = c.put_right(right, y, &text, value.add_modifier(weight(selected))).saturating_sub(2);
-    if !beside_a_pane {
+    let Some(cells) = meter else {
         let sentence = if selected { Style::new() } else { theme.muted() };
         c.put_fit(SENTENCE, y, &check.sentence, end, sentence);
-    } else if let Some(share) = check.meter
-        && SENTENCE + METER <= end
-    {
-        c.meter(SENTENCE, y, METER, share, accent);
+        return;
+    };
+    if let Some(share) = check.meter.filter(|_| SENTENCE + cells <= end) {
+        c.meter(SENTENCE, y, cells, share, accent);
     }
 }
 
@@ -169,7 +190,7 @@ pub fn hints(app: &App, pane: Rect) -> Vec<Hint> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixtures::{app, checks, footer, key, keys, page, render, screen, with_checks};
+    use super::super::fixtures::{app, checks, footer, key, keys, more, page, render, screen, with_checks};
     use super::*;
     use crate::lang::Lang::{En, Id};
     use ratatui::style::Color;
@@ -186,8 +207,8 @@ mod tests {
 
     2 things need attention                   Gets hot under heavy work                    95°C
                                               The CPU reaches 95°C, then slows itself down so
-  ▌ ▲ Cooling         ━━━━━━━━━╸   95°C       it won't get hotter. Heavy work such as builds
-    ▲ Battery         ━━━━━╸━━━━    56%       takes longer.
+  ▌ ▲ Cooling         ━━━━╸        95°C       it won't get hotter. Heavy work such as builds
+    ▲ Battery         ━━━━━  56% of new       takes longer.
 
     Suggestions                               What you can do
     ● Power profile         Performance       1 Use the Balanced power       applies right away
@@ -195,11 +216,11 @@ mod tests {
     ● Updates                 5 updates       2 Clean the dust from the fans         open guide
                                               3 Replace the thermal paste            open guide
     Good                                      4 Test again                           30 seconds
-    ✓ Memory          ━━━━━╸━━━━    55%
-    ✓ Disk            ━━━━━━━╸━━    76%       Measurements
-    ✓ SSD             ━━╸━━━━━━━    23%       Temperature under load  95°C       should stay
+    ✓ Memory          ━━━━━         55%
+    ✓ Disk            ━━━━━         76%       Measurements
+    ✓ SSD             ━━━━━    23% worn       Temperature under load  95°C       should stay
     ✓ WiFi                    0 crashes                                          below 90°C
-    ✓ System                   0 failed       CPU speed under load    3,400 MHz  should reach
+    ✓ System                   0 failed       ↓ 10 more lines
 
 
     ↑↓ select    1-4 do it    → read on    Tab next page    ? all keys    q quit
@@ -220,7 +241,7 @@ mod tests {
     2 things need attention
 
   ▌ ▲ Cooling         Gets hot under heavy work                          95°C
-    ▲ Battery         Holds much less than when new                       56%
+    ▲ Battery         Holds much less than when new                56% of new
 
     Suggestions
     ● Power profile   Makes the laptop hot and loud               Performance
@@ -230,7 +251,7 @@ mod tests {
     Good
     ✓ Memory          Enough room, 6.9 GB free                            55%
     ✓ Disk            Enough room, 109 GB free                            76%
-    ✓ SSD             Wear is still low                                   23%
+    ✓ SSD             Wear is still low                              23% worn
     ✓ WiFi            Stable for the last 7 days                    0 crashes
     ✓ System          All services are running                       0 failed
 
@@ -273,7 +294,7 @@ mod tests {
             let buffer = render(&mut a, w, h);
             let shown = page(&mut a, w, h);
             let row = shown.iter().position(|l| l.starts_with("– Battery")).expect("a line with its mark");
-            assert_eq!(shown[row - 1], "Known");
+            assert_eq!(shown[row - 1], "You know about these");
             assert!(shown[row + 1..].iter().all(String::is_empty), "{shown:#?}");
             let area = a.layout().list();
             let style = |x: u16| buffer[(area.x + x, area.y + row as u16)].style();
@@ -340,17 +361,33 @@ mod tests {
     }
 
     #[test]
+    fn a_long_value_gives_way_to_the_sentence_only_in_the_smallest_window() {
+        for lang in [En, Id] {
+            let mut list = checks();
+            list[1].value = lang.t("56% of new", "56% dari baru").into();
+            let mut a = with_checks(app(lang), list);
+            for (w, h, value) in [(60, 16, " 56%"), (80, 24, &*format!(" {}", a.checks[1].value))] {
+                let shown = page(&mut a, w, h);
+                let line = shown.iter().find(|l| l.contains("than when new")).unwrap();
+                assert!(line.ends_with(value), "{line}");
+            }
+        }
+    }
+
+    #[test]
     fn a_long_list_scrolls_with_the_selection_and_keeps_the_headline() {
         let mut a = with_checks(app(En), checks());
         let top = page(&mut a, 80, 16);
         assert_eq!(top[0], "2 things need attention");
         assert!(top[2].starts_with("▲ Cooling"));
         assert!(!top.iter().any(|l| l.contains("System")));
+        assert!(more(&top).is_some(), "{top:#?}");
 
         key(&mut a, KeyCode::End);
         let bottom = page(&mut a, 80, 16);
         assert_eq!(bottom[0], "2 things need attention");
-        assert!(bottom.last().is_some_and(|l| l.starts_with("✓ System")), "{bottom:#?}");
+        let last = bottom.iter().rfind(|l| !l.is_empty()).unwrap();
+        assert!(last.starts_with("✓ System") && more(&bottom).is_none(), "{bottom:#?}");
 
         keys(&mut a, KeyCode::Up, 20);
         assert_eq!(page(&mut a, 80, 16), top);

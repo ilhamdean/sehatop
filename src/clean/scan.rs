@@ -559,7 +559,7 @@ mod tests {
         assert_eq!((line.size, deleted(&line)), (Some(GB), vec!["/p/a"]));
         assert_eq!(named(&line), ["/p/a"]);
         assert_eq!(line.note, "1 in use is left alone");
-        assert!(line.about.ends_with("longer once. 1 in use is left alone."), "{}", line.about);
+        assert!(line.about.ends_with("takes longer. 1 in use is left alone."), "{}", line.about);
         assert_eq!(line.job.unwrap().shown, "delete the target folder");
     }
 

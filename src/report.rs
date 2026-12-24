@@ -26,7 +26,7 @@ pub fn render(data: &Data, checks: &[Check], lang: Lang, color: bool) -> String 
         (Level::Suggestion, lang.t("Suggestions", "Saran")),
         (Level::NotChecked, lang.t("Not checked yet", "Belum diperiksa")),
         (Level::Good, lang.t("Good", "Baik")),
-        (Level::Known, lang.t("Known", "Sudah tahu")),
+        (Level::Known, lang.t("You know about these", "Sudah kamu tahu")),
     ] {
         let group: Vec<&Check> = checks.iter().filter(|c| c.level == level).collect();
         if !group.is_empty() {
@@ -132,10 +132,10 @@ mod tests {
         assert_eq!(lines[1], "Pop!_OS 24.04 LTS, kernel 7.2.15-76070215-generic, on for 10 hours");
         assert_eq!(lines[3], "1 thing needs attention");
         assert_eq!(lines[5], "Needs attention");
-        assert_eq!(lines[6], "▲ Battery         Holds much less than when new           56%");
+        assert_eq!(lines[6], "▲ Battery         Holds much less than when new       56% of new");
         assert_eq!(lines[7], "                  Replace the battery");
         assert!(text.contains("\n                  $ flatpak update\n"));
-        assert!(text.contains("○ Cooling         Needs a 30-second test           start test"));
+        assert!(text.contains("○ Cooling         Needs a 30-second test              start test"));
         assert!(text.ends_with("0 failed\n"));
         assert!(!text.contains('\x1b'));
     }
@@ -159,7 +159,7 @@ mod tests {
         let smart = Smart { percentage_used: Some(75.0), ..Smart::default() };
         data.disk.as_mut().unwrap().smart = Some(smart);
         let text = report(&data, En, false);
-        assert!(text.contains("▲ SSD             Much of its life is used up             75%"), "{text}");
+        assert!(text.contains("▲ SSD             Much of its life is used up           75% worn"), "{text}");
         assert!(!text.contains("Test the disk speed"), "{text}");
     }
 
@@ -171,9 +171,11 @@ mod tests {
         let last = |text: String| text.split("\n\n").last().unwrap().to_string();
         let group = last(text(En));
         assert!(text(En).contains("\nNothing new, 4 things you know about\n"), "{}", text(En));
-        assert!(group.starts_with("Known\n– Battery         Holds much less than when new           56%\n"));
+        let first =
+            "You know about these\n– Battery         Holds much less than when new       56% of new\n";
+        assert!(group.starts_with(first), "{group}");
         assert_eq!(group.lines().count(), 5, "a line for each and no steps: {group}");
-        assert!(last(text(Id)).starts_with("Sudah tahu\n– Baterai"));
+        assert!(last(text(Id)).starts_with("Sudah kamu tahu\n– Baterai"));
         assert!(!text(En).contains("I know about this"));
     }
 

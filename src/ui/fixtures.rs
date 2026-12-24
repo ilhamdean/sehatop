@@ -1,5 +1,7 @@
 //! Made-up checks, trends and items for the tests of the app, with the numbers of the design.
 
+use std::time::Duration;
+
 use chrono::NaiveDate;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -33,7 +35,12 @@ pub fn with_checks(mut app: App, checks: Vec<Check>) -> App {
     app
 }
 
+/// Someone looks at the window, and presses this key a second later.
 pub fn key(app: &mut App, code: KeyCode) -> Vec<Effect> {
+    if let Some(dialog) = &mut app.dialog {
+        dialog.shown(app.clock);
+    }
+    app.clock += Duration::from_secs(1);
     app.on_key(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
@@ -58,12 +65,13 @@ pub fn render(app: &mut App, width: u16, height: u16) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     let mut drawn = None;
     terminal.draw(|frame| drawn = Some(draw(app, frame))).unwrap();
-    (app.drawn, app.dirty) = (drawn.unwrap(), false);
+    app.on_screen(drawn.unwrap());
     terminal.backend().buffer().clone()
 }
 
-/// Something with the mouse at this place of the last frame.
+/// Something with the mouse at this place of the last frame, a second later.
 pub fn mouse(app: &mut App, kind: MouseEventKind, (column, row): (u16, u16)) -> Vec<Effect> {
+    app.clock += Duration::from_secs(1);
     app.on_mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE })
 }
 
@@ -101,6 +109,14 @@ pub fn pane(app: &mut App, width: u16, height: u16) -> Vec<String> {
 
 pub fn footer(app: &mut App, width: u16, height: u16) -> String {
     part(app, width, height, |layout| layout.footer).concat()
+}
+
+/// "↓ 4 more lines": how many are below, if something says so.
+pub fn more(shown: &[String]) -> Option<usize> {
+    let note = shown.iter().find_map(|row| row.split_once("↓ ")).map(|(_, note)| note)?;
+    let (count, words) = note.split_once(' ')?;
+    let words = words.trim_end_matches([' ', '│']);
+    ["more line", "more lines", "baris lagi"].contains(&words).then(|| count.parse().unwrap())
 }
 
 /// The line above the footer, however many rows it takes.
@@ -151,7 +167,7 @@ pub fn checks() -> Vec<Check> {
             note: "Repairs the boot partition.".into(),
         },
     )];
-    let mut ssd = check("ssd", Good, ["SSD", "Wear is still low", "23%"], Some(0.23));
+    let mut ssd = check("ssd", Good, ["SSD", "Wear is still low", "23% worn"], Some(0.23));
     ssd.detail.actions = vec![
         action("Test the disk speed", "about a minute", ActionKind::DiskTest),
         action(
@@ -166,7 +182,7 @@ pub fn checks() -> Vec<Check> {
         vec![action("Update sehatop to 0.3.1", "from GitHub", ActionKind::UpdateSehatop(release()))];
     vec![
         cooling,
-        check("battery", Attention, ["Battery", "Holds much less than when new", "56%"], Some(0.56)),
+        check("battery", Attention, ["Battery", "Holds much less than when new", "56% of new"], Some(0.56)),
         check("power", Suggestion, ["Power profile", "Makes the laptop hot and loud", "Performance"], None),
         boot,
         updates,
@@ -266,14 +282,7 @@ pub fn items() -> Vec<Item> {
             "docker image prune -a -f",
             false,
         ),
-        clean(
-            "journal",
-            "System logs",
-            "Old logs are gone for good",
-            gb(54),
-            "sudo journalctl --vacuum-size=200M",
-            false,
-        ),
+        clean("journal", "System logs", "Gone for good", gb(54), "sudo journalctl --vacuum-size=200M", false),
         clean("go", "Go build cache", "Rebuilt automatically", gb(38), "go clean -cache", true),
         look("flatpak", "Flatpak apps", "Remove unused ones in your app store", gb(156)),
         look("steam", "Steam", "Remove games in Steam", None),
@@ -309,10 +318,10 @@ pub fn trends() -> Vec<Trend> {
 
 pub fn notes() -> Vec<(String, String)> {
     [
-        ("12 Dec", "Health saved"),
+        ("12 Dec", "Load test stopped early"),
         ("9 Dec", "Load test reached 95°C, sehatop installed"),
         ("8 Dec", "SSD check: 23% worn"),
-        ("7 Dec", "Health saved"),
+        ("7 Dec", "Disk test"),
     ]
     .map(|(day, text)| (day.into(), text.into()))
     .to_vec()

@@ -288,7 +288,7 @@ fn text(facts: &Facts, lang: Lang) -> String {
         if matches!(facts.verdict, Some(Verdict::SlowedByHeat | Verdict::HeldBack)) {
             let too = lang.t(
                 "Since the last start, heat slowed down everyday use too.",
-                "Sejak dinyalakan, sehari-hari pun melambat karena panas.",
+                "Sejak menyala, pemakaian biasa pun melambat karena panas.",
             );
             parts.push(too.to_string());
         } else {

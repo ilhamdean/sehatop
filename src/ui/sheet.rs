@@ -3,57 +3,52 @@
 
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 
 use super::canvas::{Canvas, TEXT_WIDTH};
 use super::hint::Hint;
 use super::scroll::{At, List};
-use super::text::wrap;
+use super::text::{width, wrap};
 use crate::lang::Lang;
 
 /// First row of the text.
 const TOP: u16 = 2;
 
-/// Where the text of a note starts, after its day.
-pub const NOTE: u16 = 8;
+/// Between a day and its note, and between a number and its step.
+pub const AFTER_DAY: u16 = 2;
+const AFTER_NUMBER: u16 = 1;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sheet {
     title: String,
     /// What stands at the left of the text (a step number or a day), and the text.
     rows: Vec<(String, String)>,
-    kind: Kind,
+    gap: u16,
     at: At,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Steps,
-    Notes,
+/// Where the texts start: after the longest day or number, if there is any.
+pub fn column(rows: &[(String, String)], gap: u16) -> u16 {
+    match rows.iter().map(|(left, _)| width(left)).max() {
+        None | Some(0) => 0,
+        Some(widest) => widest as u16 + gap,
+    }
 }
 
 impl Sheet {
     pub fn steps(title: String, steps: &[String]) -> Sheet {
         let rows = steps.iter().enumerate().map(|(i, step)| ((i + 1).to_string(), step.clone())).collect();
-        Sheet { title, rows, kind: Kind::Steps, at: At::top() }
+        Sheet { title, rows, gap: AFTER_NUMBER, at: At::top() }
     }
 
-    pub fn notes(title: String, notes: &[(String, String)]) -> Sheet {
-        Sheet { title, rows: notes.to_vec(), kind: Kind::Notes, at: At::top() }
-    }
-
-    /// Column of the text.
-    fn text(&self) -> u16 {
-        match self.kind {
-            // From step 10 on the numbers need one more column.
-            Kind::Steps if self.rows.len() > 9 => 3,
-            Kind::Steps => 2,
-            Kind::Notes => NOTE,
-        }
+    /// `none` stands there as long as there are no notes.
+    pub fn notes(title: String, notes: &[(String, String)], none: &str) -> Sheet {
+        let rows = if notes.is_empty() { vec![(String::new(), none.into())] } else { notes.to_vec() };
+        Sheet { title, rows, gap: AFTER_DAY, at: At::top() }
     }
 
     fn lines(&self, width: u16) -> Vec<(&str, String)> {
-        let room = width.min(TEXT_WIDTH).saturating_sub(self.text());
+        let room = width.min(TEXT_WIDTH).saturating_sub(column(&self.rows, self.gap));
         let mut lines = Vec::new();
         for (left, text) in &self.rows {
             for (i, line) in wrap(text, room.into()).into_iter().enumerate() {
@@ -65,7 +60,7 @@ impl Sheet {
 
     /// Its lines in this part of the window.
     fn list(&self, area: Rect) -> List {
-        List::text(self.lines(area.width).len(), space(area.height))
+        List::text(space(area.height), self.lines(area.width).len())
     }
 
     pub fn on_key(&mut self, code: KeyCode, area: Rect) {
@@ -84,17 +79,14 @@ impl Sheet {
     pub fn draw(&self, c: &mut Canvas) {
         c.headline(&self.title, Style::new(), "", Style::new());
         let lines = self.lines(c.width());
-        let height = space(c.height());
-        let first = List::text(lines.len(), height).first(self.at);
-        let text = self.text();
-        let style = match self.kind {
-            Kind::Steps => c.theme.blue().add_modifier(Modifier::BOLD),
-            Kind::Notes => c.theme.muted(),
-        };
-        for (y, line) in (TOP..).zip(lines.iter().skip(first).take(height)) {
-            c.put_fit(0, y, line.0, text - 1, style);
+        let list = List::text(space(c.height()), lines.len());
+        let text = column(&self.rows, self.gap);
+        for (y, line) in (TOP..).zip(lines.iter().skip(list.first(self.at)).take(list.height())) {
+            // Quiet, also for the steps: a blue number is a key, and these are none.
+            c.put(0, y, line.0, c.theme.muted());
             c.put(text, y, &line.1, Style::new());
         }
+        c.more(text, TOP + list.height() as u16, list.below(self.at));
     }
 }
 

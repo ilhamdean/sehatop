@@ -278,7 +278,8 @@ fn ssd_result(checks: &[&Entry], last: &Entry, disk: &Disk, input: &Input) -> Ch
         }
         _ => (Level::Good, good_sentence(used, lang).to_string(), ""),
     };
-    let value = used.map(|v| percent(v, lang)).unwrap_or_default();
+    let worn = |used: String| lang.t(format!("{used} worn"), format!("{used} aus"));
+    let value = used.map(|v| worn(percent(v, lang))).unwrap_or_default();
     let mut check = Check::new("ssd", level, "SSD", sentence, value);
     check.urgent = problems.iter().any(|p| p.urgent);
     check.meter = used.and_then(filled);
@@ -315,11 +316,11 @@ fn good_sentence(used: Option<f64>, lang: Lang) -> &'static str {
 fn ends_soon_sentence(months: f64, lang: Lang) -> String {
     let whole = months.round();
     if whole < 1.0 {
-        lang.t("At this pace, under a month", "Kurang dari sebulan lagi habis").to_string()
+        lang.t("Worn out in under a month", "Kurang dari sebulan lagi habis").to_string()
     } else if whole < 2.0 {
-        lang.t("At this pace, about a month", "Sekitar sebulan lagi habis").to_string()
+        lang.t("Worn out in about a month", "Sekitar sebulan lagi habis").to_string()
     } else {
-        lang.t(format!("At this pace, about {whole} months"), format!("Sekitar {whole} bulan lagi habis"))
+        lang.t(format!("Worn out in about {whole} months"), format!("Sekitar {whole} bulan lagi habis"))
     }
 }
 
@@ -487,12 +488,12 @@ fn ssd_text(problems: &[Problem], used: Option<f64>, pace: Option<&Pace>, lang: 
         let (left, days) = (how_long(pace.months_left, lang), lang.num(pace.days.round(), 0));
         parts.push(lang.t(
             format!(
-                "At the pace of the {days} days between the first and the last check, the rest lasts \
-                 {left}. Many SSDs go on longer than that."
+                "If you write as much as in the {days} days between the first and the last check, the \
+                 rest lasts {left}. Many SSDs go on longer than that."
             ),
             format!(
-                "Dengan laju {days} hari antara cek pertama dan terakhir, sisanya cukup untuk {left}. \
-                 Banyak SSD bertahan lebih lama dari itu."
+                "Kalau pemakaiannya tetap seperti {days} hari antara cek pertama dan terakhir, sisanya \
+                 cukup untuk {left}. Banyak SSD bertahan lebih lama dari itu."
             ),
         ));
     }
@@ -508,7 +509,7 @@ fn ssd_measurements(checks: &[&Entry], last: &Entry, left: Option<f64>, lang: La
         all.push(Measurement::new(name, percent(used, lang), note).hot(used >= WORN));
     }
     if let Some(months) = left {
-        let name = lang.t("At this pace", "Dengan laju ini");
+        let name = lang.t("At this pace", "Kalau tetap begini");
         all.push(Measurement::new(name, how_long(months, lang), "").hot(months < SOON_MONTHS));
     }
     if let Some(tb) = last.num("tb_written") {
@@ -667,7 +668,7 @@ mod tests {
             Level::NotChecked
         );
         let same = json!({"model": "INTEL  SSDPEKNU512GZ ", "percentage_used": 23});
-        assert_eq!(after_check(same).value, "23%");
+        assert_eq!(after_check(same).value, "23% worn");
         assert_eq!(after_check(json!({"model": null})).level, Level::NotChecked);
         assert_eq!(find(&with(|d| d.smart_device = None), &[], En, "ssd"), None);
         assert_eq!(find(&with(|d| d.rotational = Some(true)), &[], En, "ssd"), None);
@@ -698,12 +699,13 @@ mod tests {
         let check = line(&live(|_| ()), &[], "ssd");
         assert_eq!(
             (check.level, check.sentence.as_str(), &*check.value),
-            (Level::Good, "Wear is still low", "25%")
+            (Level::Good, "Wear is still low", "25% worn")
         );
         assert_eq!(labels(&check), ["Test the disk speed"]);
         assert_eq!(measured(&check, "Last checked").unwrap().value, "today");
         let check = find(&live(|_| ()), &[], Id, "ssd").unwrap();
         assert_eq!(measured(&check, "Terakhir dicek").unwrap().value, "hari ini");
+        assert_eq!(check.value, "25% aus");
         let failing = line(&live(|s| s.critical_warning = Some(8.0)), &[], "ssd");
         assert!(failing.urgent && failing.detail.text.contains("only allows reading"));
         assert_eq!(labels(&failing).len(), 1, "only the guide");
@@ -717,13 +719,13 @@ mod tests {
             entry("2026-12-14", "smart", data)
         };
         let check = line(&live(|_| ()), &[old("INTEL SSDPEKNU512GZ")], "ssd");
-        assert_eq!(check.value, "25%");
+        assert_eq!(check.value, "25% worn");
         // 2.4 TB in 10 days, and 262.5 TB are left: 1,094 days.
         assert_eq!(measured(&check, "At this pace").unwrap().value, "about 3 years");
         assert_eq!(measured(&check, "Sudden power losses").unwrap().note, "5 more since 14 Dec");
         // Another SSD was in the laptop then.
         let check = line(&live(|_| ()), &[old("OTHER 1TB")], "ssd");
-        assert_eq!((check.level, &*check.value), (Level::Good, "25%"));
+        assert_eq!((check.level, &*check.value), (Level::Good, "25% worn"));
         assert_eq!(measured(&check, "At this pace"), None);
         assert_eq!(measured(&check, "Sudden power losses").unwrap().note, "");
     }
@@ -762,7 +764,7 @@ mod tests {
         // Checked once, and the program was removed later.
         let old = [entry("2026-12-08", "smart", json!({"percentage_used": 23}))];
         let check = line(&apt, &old, "ssd");
-        assert_eq!((check.level, &*check.value), (Level::Good, "23%"));
+        assert_eq!((check.level, &*check.value), (Level::Good, "23% worn"));
         assert_eq!(labels(&check), ["Install smartmontools", "Test the disk speed"]);
         assert!(note(&check).contains(&format!("{:?}", next(&old))), "{}", note(&check));
 
@@ -799,7 +801,7 @@ mod tests {
         let check = after_two_checks("2026-12-10", 98.0);
         assert_eq!(
             (check.level, check.sentence.as_str()),
-            (Level::Suggestion, "At this pace, about 16 months")
+            (Level::Suggestion, "Worn out in about 16 months")
         );
         assert!(!labels(&check).contains(&"Test the disk speed"), "it wears out fast enough already");
         // Six days are too short to tell, seven are enough.
@@ -817,7 +819,7 @@ mod tests {
             entry("2026-12-20", "smart", json!({"percentage_used": 0, "tb_written": 1.5})),
         ];
         let check = line(&sample(), &checks, "ssd");
-        assert_eq!((check.level, check.value.as_str()), (Level::Good, "0%"));
+        assert_eq!((check.level, check.value.as_str()), (Level::Good, "0% worn"));
         assert_eq!(measured(&check, "At this pace"), None);
     }
 

@@ -109,7 +109,7 @@ fn list_of(rows: &[Row], height: u16) -> List {
             _ => {}
         }
     }
-    List::new(rows.len(), space(height), actions)
+    List::within(space(height), rows.len(), actions)
 }
 
 /// The rows of a check in this part of the window, for moving through them.
@@ -132,10 +132,9 @@ pub fn draw(app: &App, c: &mut Canvas) {
 fn draw_check(app: &App, check: &Check, c: &mut Canvas) {
     title(c, check, app.wide());
     let (rows, columns) = rows(check, c.lang, c.width());
-    let height = space(c.height());
-    let first = list_of(&rows, c.height()).first(app.pane.at);
+    let list = list_of(&rows, c.height());
     let selected = app.focus == Focus::Pane || app.pane.entered;
-    for (y, row) in (TOP..).zip(rows.iter().skip(first).take(height)) {
+    for (y, row) in (TOP..).zip(rows.iter().skip(list.first(app.pane.at)).take(list.height())) {
         match row {
             Row::Blank => {}
             Row::Title(text) => c.title(y, text),
@@ -156,11 +155,17 @@ fn draw_check(app: &App, check: &Check, c: &mut Canvas) {
             }
             Row::Chart(limit) => {
                 // It takes all the space that is left. With none it goes on below the edge.
-                let end = if rows.len() <= height { c.height() } else { y + 1 + CHART };
+                let end = if list.scrolls() { y + 1 + CHART } else { c.height() };
                 chart::temperature(c, y, end, &app.temperatures, *limit);
             }
         }
     }
+    let (edge, below) = (TOP + list.height() as u16, list.below(app.pane.at));
+    if below > 0 {
+        // A chart reaches further than it can be seen.
+        c.clear(0, edge, c.width(), 1);
+    }
+    c.more(0, edge, below);
 }
 
 /// Beside the list the sentence is enough; a page of its own also says what it is about.
@@ -209,14 +214,14 @@ pub fn hints(app: &App, area: Rect) -> Vec<Hint> {
     }
     let mut hints = Vec::new();
     if let Some(check) = app.selected_check() {
-        let actions = check.detail.actions.len();
-        // Everybody sees which action is selected, but not that there is more below.
-        if list(check, lang, area).scrolls() {
-            hints.push(Hint::arrows(lang.t("scroll", "gulir")));
-        } else if actions > 1 {
+        let (actions, list) = (check.detail.actions.len(), list(check, lang, area));
+        if actions > 1 {
             hints.push(Hint::arrows(lang.t("select", "pilih")));
+        } else if list.scrolls() {
+            hints.push(Hint::arrows(lang.t("scroll", "gulir")));
         }
-        if actions > 0 {
+        // Out of view, Enter only brings it back.
+        if actions > 0 && list.shows(app.pane.at, app.pane.at.line) {
             hints.push(Hint::new("Enter", KeyCode::Enter, lang.t("do it", "jalankan")));
         }
     }
@@ -228,7 +233,7 @@ pub fn hints(app: &App, area: Rect) -> Vec<Hint> {
 mod tests {
     use super::super::app::{Effect, Event};
     use super::super::fixtures::{
-        app, checks, footer, item, key, keys, lines, open, page, pane, render, screen, with_checks,
+        app, checks, footer, item, key, keys, lines, more, open, page, pane, render, screen, with_checks,
     };
     use super::super::theme::Theme;
     use super::*;
@@ -259,7 +264,7 @@ mod tests {
     2 things need attention                        Gets hot under heavy work                            95°C
                                                    The CPU reaches 95°C, then slows itself down so it won't
   ▌ ▲ Cooling         ━━━━━━━━━╸        95°C       get hotter. Heavy work such as builds takes longer.
-    ▲ Battery         ━━━━━╸━━━━         56%
+    ▲ Battery         ━━━━━╸━━━━  56% of new
                                                    What you can do
     Suggestions                                    1 Use the Balanced power profile       applies right away
     ● Power profile              Performance       2 Clean the dust from the fans                 open guide
@@ -269,7 +274,7 @@ mod tests {
     Good                                           Measurements
     ✓ Memory          ━━━━━╸━━━━         55%       Temperature under load  95°C       should stay below 90°C
     ✓ Disk            ━━━━━━━╸━━         76%       CPU speed under load    3,400 MHz  should reach 4,100 MHz
-    ✓ SSD             ━━╸━━━━━━━         23%       Temperature now         63°C       normal
+    ✓ SSD             ━━╸━━━━━━━    23% worn       Temperature now         63°C       normal
     ✓ WiFi                         0 crashes       Last tested             9 Dec
     ✓ System                        0 failed
                                                    Temperature, last 2 minutes                    limit 90°C
@@ -314,9 +319,9 @@ mod tests {
     Last tested             9 Dec
 
     Temperature, last 2 minutes                                    limit 90°C
-    ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+    ↓ 4 more lines
 
-    ↑↓ scroll   Enter do it   Esc back   Tab next page   ? all keys   q quit
+    ↑↓ select   Enter do it   Esc back   Tab next page   ? all keys   q quit
 
 "
         );
@@ -325,7 +330,8 @@ mod tests {
     /// The rows of the chart that are in view. The title is one of them.
     fn chart_rows(shown: &[String]) -> usize {
         let title = |l: &String| l.contains("last 2 minutes") || l.contains("2 menit terakhir");
-        shown.iter().position(title).map_or(0, |y| shown.len() - y)
+        let end = shown.iter().position(|l| l.starts_with("↓ ")).unwrap_or(shown.len());
+        shown.iter().position(title).map_or(0, |y| end - y)
     }
 
     #[test]
@@ -335,15 +341,12 @@ mod tests {
                 let mut a = with_checks(app(lang), checks());
                 a.temperatures = std::iter::repeat_n(Some(95.0), 120).collect();
                 key(&mut a, KeyCode::Right);
-                // Room enough: the arrows only select. Otherwise there is more to see, and it says so.
-                let fits = chart_rows(&pane(&mut a, w, h)) > 4;
-                let arrows = if fits { ("select", "pilih") } else { ("scroll", "gulir") };
-                let hint = footer(&mut a, w, h);
-                // The smallest window has no room for this hint in Indonesian.
-                let small = w == 60 && lang == Id;
-                assert!(hint.contains(lang.t(arrows.0, arrows.1)) || small, "{w}x{h}: {hint}");
+                // Either all of it is there, or something says that there is more.
+                let shown = pane(&mut a, w, h);
+                assert_eq!(chart_rows(&shown) > 4, more(&shown).is_none(), "{shown:#?}");
                 key(&mut a, KeyCode::End);
                 let shown = pane(&mut a, w, h);
+                assert_eq!(more(&shown), None);
                 assert!(chart_rows(&shown) > 4 && shown.concat().contains("██"), "{shown:#?}");
                 // Its title stays readable, and the numbers before it come back with one key.
                 keys(&mut a, KeyCode::PageUp, 9);
@@ -378,9 +381,13 @@ mod tests {
     fn a_small_window_scrolls_after_the_last_action() {
         let mut a = opened(En);
         assert!(chart_rows(&pane(&mut a, 60, 16)) == 0);
+        assert!(footer(&mut a, 60, 16).starts_with("↑↓ select  Enter do it  Esc back"));
         keys(&mut a, KeyCode::Down, 30);
+        // Enter does nothing while its action is out of view, so nobody offers it.
+        assert!(footer(&mut a, 60, 16).starts_with("↑↓ select    Esc back"));
         let end = pane(&mut a, 60, 16);
-        assert_eq!(chart_rows(&end), 5, "{end:#?}");
+        // The last row stays free where it said how much was below.
+        assert_eq!((chart_rows(&end), end[11].as_str()), (6, ""), "{end:#?}");
         assert!(end[0].starts_with("▲ Cooling: gets hot under heavy work"));
         assert_eq!(a.pane.at.line, 3);
         // One press up moves the view again at once.
@@ -459,6 +466,11 @@ mod tests {
             let shown = pane(&mut a, 60, 16);
             assert_eq!(shown[0], "Clean the dust from the fans");
             assert_eq!(shown[2], "1 Shut the laptop down and unplug the charger.");
+            // Its numbers don't look like keys.
+            let (at, muted) = (a.layout().pane(), a.theme.muted().fg);
+            let buffer = render(&mut a, 60, 16);
+            assert_eq!(Some(buffer[(at.x, at.y + 2)].fg), muted);
+            assert_ne!(Some(buffer[(at.x + 2, at.y + 2)].fg), muted);
             assert!(shown[3].starts_with("2 Hold the fan still"));
             assert!(shown[4].starts_with("  "), "the rest of a step stays in its column: {shown:#?}");
             assert_eq!(footer(&mut a, 60, 16), "Esc back    Tab next page    ? all keys    q quit");

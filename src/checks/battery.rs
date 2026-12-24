@@ -31,7 +31,10 @@ pub(super) fn battery(input: &Input) -> Option<Check> {
         (Level::Good, lang.t("Holds almost as much as new", "Kapasitas masih seperti baru"))
     };
     let name = lang.t("Battery", "Baterai");
-    let mut check = Check::new("battery", level, name, sentence, percent(health, lang));
+    // A bare number would read like the charge.
+    let now = percent(health, lang);
+    let value = lang.t(format!("{now} of new"), format!("{now} dari baru"));
+    let mut check = Check::new("battery", level, name, sentence, value);
     check.meter = filled(health);
     check.detail.text = text(health, input);
     if level == Level::Attention {
@@ -225,12 +228,13 @@ mod tests {
         assert_eq!(at(80.0), (Level::Good, "Holds almost as much as new".into()));
         let id = find(&sample(), &[], Id, "battery").unwrap();
         assert_eq!((id.name.as_str(), id.sentence.as_str()), ("Baterai", "Kapasitas sudah banyak turun"));
+        assert_eq!(id.value, "56% dari baru");
     }
 
     #[test]
     fn a_new_battery_can_hold_more_than_promised() {
         let check = line(&with(|b| b.health_pct = Some(103.0)), &[], "battery");
-        assert_eq!((check.value.as_str(), check.meter), ("103%", Some(1.0)));
+        assert_eq!((check.value.as_str(), check.meter), ("103% of new", Some(1.0)));
     }
 
     #[test]
