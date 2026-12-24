@@ -27,13 +27,23 @@ curl -Lo ~/.local/bin/sehatop \
 chmod +x ~/.local/bin/sehatop
 ```
 
-The download is one file for x86_64. To build it yourself:
+The download is one file for x86_64. If you don't have `curl`, write `wget -O` instead of `curl -Lo`. To build it yourself:
 
 ```sh
 cargo install --git https://github.com/ilhamdean/sehatop
 ```
 
-SSD wear needs `smartmontools` and an NVMe disk. The disk speed test needs `fio`. Everything else works without extra packages.
+You don't need any extra packages. The one exception is the wear of the SSD on older systems such as Ubuntu 22.04 and Debian 12: there sehatop needs `smartmontools`, and offers to install it. SSD wear is only shown for NVMe disks.
+
+## Update
+
+```sh
+sehatop update
+```
+
+In the app, a new version appears on the Health page under Updates, where you can install it. sehatop downloads it from GitHub, compares its checksum, and only then replaces the old file. Version 0.2.0 and older can't do this yet, so repeat the install commands once.
+
+The app asks GitHub for the newest version number each time you open it, and sends nothing about you or your laptop. `SEHATOP_NO_UPDATE_CHECK=1` turns this off.
 
 ## What counts as a problem
 
@@ -65,6 +75,7 @@ sehatop json        # print all readings as JSON
 sehatop stress      # 30-second CPU load test
 sehatop disk        # disk speed test, writes about 3.5 GB
 sehatop snapshot    # save today's readings to the history
+sehatop update      # install the newest version of sehatop
 sehatop --lang id   # Bahasa Indonesia
 ```
 

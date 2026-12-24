@@ -27,15 +27,25 @@ curl -Lo ~/.local/bin/sehatop \
 chmod +x ~/.local/bin/sehatop
 ```
 
-Unduhannya satu file untuk x86_64. Kalau mau build sendiri:
+Unduhannya satu file untuk x86_64. Kalau tidak punya `curl`, tulis `wget -O` sebagai ganti `curl -Lo`. Kalau mau build sendiri:
 
 ```sh
 cargo install --git https://github.com/ilhamdean/sehatop
 ```
 
-Keausan SSD butuh `smartmontools` dan disk NVMe. Tes kecepatan disk butuh `fio`. Selain itu tidak perlu paket tambahan.
+Kamu tidak perlu memasang paket tambahan. Pengecualiannya cuma keausan SSD di sistem yang lebih lama seperti Ubuntu 22.04 dan Debian 12: di sana sehatop butuh `smartmontools`, dan menawarkan untuk memasangnya. Keausan SSD hanya tampil untuk disk NVMe.
 
 Tampilannya berbahasa Inggris. Untuk bahasa Indonesia, jalankan `sehatop --lang id`.
+
+## Pembaruan
+
+```sh
+sehatop update
+```
+
+Di dalam aplikasi, versi baru muncul di halaman Kondisi pada baris Pembaruan, dan bisa langsung dipasang dari situ. sehatop mengunduhnya dari GitHub, mencocokkan checksum-nya, baru kemudian mengganti file yang lama. Versi 0.2.0 ke bawah belum punya fitur ini, jadi ulangi sekali perintah pasang di atas.
+
+Setiap kali dibuka, aplikasi menanyakan nomor versi terbaru ke GitHub, tanpa mengirim apa pun tentang kamu atau laptopmu. Untuk mematikannya, atur `SEHATOP_NO_UPDATE_CHECK=1`.
 
 ## Apa yang dianggap masalah
 
@@ -67,6 +77,7 @@ sehatop json        # tampilkan semua data sebagai JSON
 sehatop stress      # tes beban CPU 30 detik
 sehatop disk        # tes kecepatan disk, menulis sekitar 3,5 GB
 sehatop snapshot    # simpan data hari ini ke riwayat
+sehatop update      # pasang versi terbaru sehatop
 sehatop --lang id   # Bahasa Indonesia
 ```
 

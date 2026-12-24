@@ -2,6 +2,18 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-24
+
+sehatop no longer asks you to install other programs, and it can update itself.
+
+### Added
+- `sehatop update` installs the newest version. In the app, a new version appears under Updates on the Health page.
+- The app asks GitHub for the newest version number when it opens. `SEHATOP_NO_UPDATE_CHECK=1` turns this off.
+
+### Changed
+- The wear of the SSD is shown right away, without a password and without `smartmontools`. This needs udisks2 2.10 or newer, which most desktops have. On older systems `smartmontools` is still needed, and sehatop now says so before you choose the action and offers to install it.
+- The disk speed test no longer needs `fio`. It uses the same settings as before, so new results can be compared with old ones.
+
 ## [0.2.0] - 2026-12-24
 
 The tool is now called `sehatop` and is rewritten in Rust. It is one file and no longer needs Python.
@@ -36,5 +48,6 @@ Rilis pertama.
 - Riwayat JSONL untuk tren baterai, umur SSD, dan hasil tes.
 - Dukungan suhu CPU Intel (`coretemp`) dan AMD (`k10temp`, `zenpower`), serta kipas dari driver asus, thinkpad, dell_smm, hp, dan applesmc.
 
+[0.3.0]: https://github.com/ilhamdean/sehatop/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ilhamdean/sehatop/releases/tag/v0.2.0
 [0.1.0]: https://github.com/ilhamdean/sehatop/releases/tag/v0.1.0
