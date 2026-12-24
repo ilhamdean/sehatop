@@ -17,7 +17,8 @@ use super::test_run::STRESS_SECONDS;
 use super::theme::Theme;
 use crate::clean::{CleanEvent, Item, ScanEvent};
 use crate::lang::Lang;
-use crate::{bench, checks, clean, collect, history, util};
+use crate::model::Release;
+use crate::{bench, checks, clean, collect, history, update, util};
 
 /// How long to wait for a key before looking for news from the threads. Keys wake the app at
 /// once in either case.
@@ -156,6 +157,7 @@ impl Runtime {
     fn run(mut self) -> io::Result<()> {
         self.draw()?;
         self.watch_sensors();
+        self.look_for_release();
         self.app.entries = history::load();
         let mut effects = self.app.start();
         while !self.perform(effects)? {
@@ -260,6 +262,7 @@ impl Runtime {
             Effect::StressTest => self.stress_test(),
             Effect::DiskTest => self.disk_test(),
             Effect::StopTest => self.test.store(true, Relaxed),
+            Effect::UpdateSehatop(release) => self.update_sehatop(release),
             _ => {}
         }
     }
@@ -271,6 +274,33 @@ impl Runtime {
             while tx.send(Event::Sensors(collect::sensors())).is_ok() {
                 thread::sleep(Duration::from_secs(1));
             }
+        });
+    }
+
+    /// Asks GitHub once per start. Nothing waits for the answer, and without one nothing is said.
+    fn look_for_release(&self) {
+        if std::env::var_os("SEHATOP_NO_UPDATE_CHECK").is_some_and(|value| !value.is_empty()) {
+            return;
+        }
+        // Asked now: once another window has updated sehatop, the answer would be a deleted file.
+        let Ok(file) = std::env::current_exe() else { return };
+        let (tx, cancel) = (self.tx.clone(), Arc::new(AtomicBool::new(false)));
+        self.jobs.start(cancel.clone(), move || {
+            if let Ok(version) = update::newest(&cancel) {
+                let _ = tx.send(Event::Release(Release { version, file }));
+            }
+        });
+    }
+
+    fn update_sehatop(&self, release: Release) {
+        let lang = self.lang;
+        let failed = lang.t("This did not work, please try again", "Ini tidak berhasil, coba lagi");
+        let reply = Reply::new(&self.tx, Event::Updated(Err(failed.into())));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.jobs.start(cancel.clone(), move || {
+            let Release { version, file } = release;
+            let result = update::install(version, &file, &cancel);
+            reply.send(Event::Updated(result.map(|()| version).map_err(|why| why.text(lang))));
         });
     }
 

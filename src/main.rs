@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Parser, Subcommand};
 use sehatop::lang::Lang;
-use sehatop::{bench, checks, collect, history, report, ui};
+use sehatop::{bench, checks, collect, history, report, ui, update};
 
 /// Checks the health of a Linux laptop. Without a command it opens the app.
 #[derive(Parser)]
@@ -36,6 +36,8 @@ enum Cmd {
     Disk,
     /// Save today's numbers to the history, for a timer
     Snapshot,
+    /// Update sehatop to the newest version
+    Update,
 }
 
 fn main() -> ExitCode {
@@ -85,6 +87,7 @@ fn execute(command: Option<Cmd>, lang: Lang) -> std::io::Result<()> {
         }
         Some(Cmd::Stress { seconds }) => stress(seconds, lang),
         Some(Cmd::Disk) => disk(lang),
+        Some(Cmd::Update) => update_sehatop(lang),
     }
 }
 
@@ -151,4 +154,27 @@ fn disk(lang: Lang) -> std::io::Result<()> {
     let verdict = bench::disk_verdict(&data, lang);
     history::append("disk", data)?;
     writeln!(out, "\n{verdict}")
+}
+
+fn update_sehatop(lang: Lang) -> std::io::Result<()> {
+    let failed = |why: update::Trouble| std::io::Error::other(why.text(lang));
+    let cancel = stop_flag()?;
+    let mut out = std::io::stdout();
+    let (old, new) = (update::RUNNING, update::newest(&cancel).map_err(failed)?);
+    if new <= old {
+        let text = lang
+            .t(format!("sehatop {old} is the newest version"), format!("sehatop {old} sudah versi terbaru"));
+        return writeln!(out, "{text}");
+    }
+    let start = lang.t(
+        format!("Downloading sehatop {new}, you have {old}"),
+        format!("Mengunduh sehatop {new}, punyamu {old}"),
+    );
+    writeln!(out, "{start}")?;
+    update::install(new, &std::env::current_exe()?, &cancel).map_err(failed)?;
+    writeln!(
+        out,
+        "{}",
+        lang.t(format!("sehatop {new} is installed"), format!("sehatop {new} sudah terpasang"))
+    )
 }

@@ -4,8 +4,11 @@
 //! Field names are also the JSON names of `sehatop json`, so renaming one breaks scripts.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use serde::Serialize;
+
+use crate::update::Version;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct System {
@@ -212,6 +215,13 @@ pub struct Smart {
     pub media_errors: Option<f64>,
 }
 
+/// The newest sehatop on GitHub, and the file that an update replaces: this running program.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Release {
+    pub version: Version,
+    pub file: PathBuf,
+}
+
 /// Everything read so far. Collectors finish at different times, so each part may be missing.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Data {
@@ -224,6 +234,9 @@ pub struct Data {
     pub disk: Option<Disk>,
     pub logs: Option<Logs>,
     pub updates: Option<Updates>,
+    /// Only the app asks GitHub, so this is never part of the JSON.
+    #[serde(skip)]
+    pub release: Option<Release>,
 }
 
 /// One finished collector.
@@ -370,5 +383,6 @@ pub fn sample() -> Data {
             packages_command: some("sudo apt upgrade"),
             flatpak: Some(5),
         }),
+        release: None,
     }
 }

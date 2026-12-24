@@ -43,9 +43,9 @@ Tampilannya berbahasa Inggris. Untuk bahasa Indonesia, jalankan `sehatop --lang 
 sehatop update
 ```
 
-Di dalam aplikasi, versi baru muncul di halaman Kondisi pada baris Pembaruan, dan bisa langsung dipasang dari situ. sehatop mengunduhnya dari GitHub, mencocokkan checksum-nya, baru kemudian mengganti file yang lama. Versi 0.2.0 ke bawah belum punya fitur ini, jadi ulangi sekali perintah pasang di atas.
+Di dalam aplikasi, versi baru muncul di halaman Kondisi pada baris Pembaruan, dan bisa langsung dipasang dari situ. sehatop mengunduhnya dari GitHub lewat `curl` atau `wget`, mencocokkan checksum-nya, baru kemudian mengganti file yang lama. Versi 0.2.0 ke bawah belum punya fitur ini, jadi ulangi sekali perintah pasang di atas.
 
-Setiap kali dibuka, aplikasi menanyakan nomor versi terbaru ke GitHub, tanpa mengirim apa pun tentang kamu atau laptopmu. Untuk mematikannya, atur `SEHATOP_NO_UPDATE_CHECK=1`.
+Setiap kali dibuka, aplikasi bertanya sekali ke GitHub soal nomor versi terbaru. Permintaan itu tidak berisi apa pun tentang kamu atau laptopmu, tapi seperti saat membuka situs lain, GitHub melihat alamat IP-mu. Untuk mematikannya, atur `SEHATOP_NO_UPDATE_CHECK=1`. Perintah `report`, `json`, dan `snapshot` tidak pernah bertanya.
 
 ## Apa yang dianggap masalah
 

@@ -41,9 +41,9 @@ You don't need any extra packages. The one exception is the wear of the SSD on o
 sehatop update
 ```
 
-In the app, a new version appears on the Health page under Updates, where you can install it. sehatop downloads it from GitHub, compares its checksum, and only then replaces the old file. Version 0.2.0 and older can't do this yet, so repeat the install commands once.
+In the app, a new version appears on the Health page under Updates, where you can install it. sehatop downloads it from GitHub with `curl` or `wget`, compares its checksum, and only then replaces the old file. Version 0.2.0 and older can't do this yet, so repeat the install commands once.
 
-The app asks GitHub for the newest version number each time you open it, and sends nothing about you or your laptop. `SEHATOP_NO_UPDATE_CHECK=1` turns this off.
+Each time you open the app, it asks GitHub once for the newest version number. The request says nothing about you or your laptop, but as with any website, GitHub sees your IP address. `SEHATOP_NO_UPDATE_CHECK=1` turns this off, and `report`, `json` and `snapshot` never ask.
 
 ## What counts as a problem
 

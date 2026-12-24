@@ -1,15 +1,21 @@
 //! Updates that wait to be installed.
 
-use super::{Action, Check, Input, Level, Measurement, asks_password, counted};
+use super::{Action, ActionKind, Check, Input, Level, Measurement, asks_password, counted};
 use crate::lang::Lang;
-use crate::model::Updates;
+use crate::model::{Release, Updates};
+use crate::update::RUNNING;
 
 pub(super) fn updates(input: &Input) -> Option<Check> {
     let lang = input.lang;
     let updates = input.data.updates.as_ref()?;
-    let total = match (updates.packages, updates.flatpak) {
-        (None, None) => return None,
-        (packages, flatpak) => packages.unwrap_or(0).saturating_add(flatpak.unwrap_or(0)),
+    let release = input.data.release.as_ref();
+    let newer = release.filter(|release| release.version > RUNNING);
+    let total = match (updates.packages, updates.flatpak, newer) {
+        (None, None, None) => return None,
+        (packages, flatpak, newer) => {
+            let system = packages.unwrap_or(0).saturating_add(flatpak.unwrap_or(0));
+            system.saturating_add(u32::from(newer.is_some()))
+        }
     };
     let held_back = updates.held_back.unwrap_or(0);
     let name = lang.t("Updates", "Pembaruan");
@@ -39,6 +45,7 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
     let mut check = Check::new("updates", level, name, sentence, value);
     check.detail.text = text.to_string();
     check.detail.actions.extend(install(updates, lang));
+    check.detail.actions.extend(newer.map(|release| update_sehatop(release, lang)));
     let count = |n: Option<u32>| match n {
         Some(n) => lang.num(f64::from(n), 0),
         None => lang.t("not checked", "belum dicek").to_string(),
@@ -51,14 +58,25 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
         let name = lang.t("Held back", "Ditahan");
         check.detail.measurements.push(Measurement::new(name, count(Some(held_back)), ""));
     }
+    let note = match (newer, release) {
+        (Some(Release { version, .. }), _) => {
+            lang.t(format!("{version} is out"), format!("sudah ada {version}"))
+        }
+        (None, Some(_)) => lang.t("the newest version", "versi terbaru").to_string(),
+        (None, None) => String::new(),
+    };
+    check.detail.measurements.push(Measurement::new("sehatop", RUNNING.to_string(), note));
     Some(check)
 }
 
 /// System packages are more than apps, so "apps" is only right when they are all from Flatpak.
 fn waiting(updates: &Updates, lang: Lang) -> &'static str {
-    let packages = updates.packages.is_some_and(|n| n > 0);
-    let en = if packages { "Some packages can be updated" } else { "Some apps can be updated" };
-    lang.t(en, "Ada yang bisa diperbarui")
+    let some = |count: Option<u32>| count.is_some_and(|n| n > 0);
+    match (some(updates.packages), some(updates.flatpak)) {
+        (true, _) => lang.t("Some packages can be updated", "Ada yang bisa diperbarui"),
+        (false, true) => lang.t("Some apps can be updated", "Ada yang bisa diperbarui"),
+        (false, false) => lang.t("A new sehatop is out", "Ada sehatop versi baru"),
+    }
 }
 
 /// Only speaks for what could be checked.
@@ -91,12 +109,22 @@ fn install(updates: &Updates, lang: Lang) -> Option<Action> {
     ))
 }
 
+fn update_sehatop(release: &Release, lang: Lang) -> Action {
+    let version = release.version;
+    Action {
+        label: lang.t(format!("Update sehatop to {version}"), format!("Perbarui sehatop ke {version}")),
+        hint: lang.t("from GitHub", "dari GitHub").to_string(),
+        kind: ActionKind::UpdateSehatop(release.clone()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::testing::{find, line, measured, terminal};
     use super::*;
     use crate::lang::Lang::{En, Id};
     use crate::model::{Data, sample};
+    use crate::update::Version;
 
     fn waiting(packages: Option<u32>, flatpak: Option<u32>) -> Data {
         let packages_command = Some("sudo dnf upgrade".to_string());
@@ -153,6 +181,61 @@ mod tests {
         assert_eq!(find(&waiting(None, None), &[], En, "updates"), None);
         let id = find(&waiting(Some(0), Some(0)), &[], Id, "updates").unwrap();
         assert_eq!((id.sentence.as_str(), id.value.as_str()), ("Semuanya sudah terbaru", "0 update"));
+    }
+
+    /// GitHub has answered with this version.
+    fn with_release(data: Data, version: Version) -> Data {
+        Data { release: Some(Release { version, file: "/home/someone/.local/bin/sehatop".into() }), ..data }
+    }
+
+    fn newer() -> Version {
+        Version::parse("999.0.1").unwrap()
+    }
+
+    #[test]
+    fn a_new_sehatop_counts_as_one_update() {
+        for (packages, flatpak, sentence, value) in [
+            (Some(0), Some(0), "A new sehatop is out", "1 update"),
+            (Some(0), None, "A new sehatop is out", "1 update"),
+            // Neither a known package manager nor Flatpak.
+            (None, None, "A new sehatop is out", "1 update"),
+            (Some(0), Some(1), "Some apps can be updated", "2 updates"),
+            (Some(41), Some(1), "Some packages can be updated", "43 updates"),
+        ] {
+            let data = with_release(waiting(packages, flatpak), newer());
+            let check = line(&data, &[], "updates");
+            assert_eq!((check.level, &*check.sentence, &*check.value), (Level::Suggestion, sentence, value));
+            let action = check.detail.actions.last().unwrap();
+            assert_eq!(action.label, "Update sehatop to 999.0.1");
+            assert_eq!(action.kind, ActionKind::UpdateSehatop(data.release.clone().unwrap()));
+            let others = packages.max(flatpak).is_some_and(|n| n > 0);
+            assert_eq!(check.detail.actions.len(), 1 + usize::from(others));
+            assert_eq!(measured(&check, "sehatop").unwrap().note, "999.0.1 is out");
+        }
+        let id = find(&with_release(waiting(None, None), newer()), &[], Id, "updates").unwrap();
+        assert_eq!(id.sentence, "Ada sehatop versi baru");
+    }
+
+    #[test]
+    fn without_a_newer_sehatop_only_the_measurement_tells() {
+        let sehatop = |data: &Data| {
+            let check = line(data, &[], "updates");
+            assert_eq!((&*check.sentence, &*check.value), ("Everything is up to date", "0 updates"));
+            assert!(check.detail.actions.is_empty());
+            let row = measured(&check, "sehatop").unwrap();
+            assert_eq!(row.value, env!("CARGO_PKG_VERSION"));
+            row.note.clone()
+        };
+        let data = waiting(Some(0), Some(0));
+        assert_eq!(sehatop(&data), "", "GitHub did not answer");
+        // With 0.0.1 as the last release, this sehatop is newer than all releases.
+        for version in [RUNNING, Version::parse("0.0.1").unwrap()] {
+            assert_eq!(sehatop(&with_release(data.clone(), version)), "the newest version");
+            assert_eq!(find(&with_release(waiting(None, None), version), &[], En, "updates"), None);
+        }
+        // Like every line, this one waits for its collector.
+        let pending = Data { updates: None, ..with_release(data, newer()) };
+        assert_eq!(find(&pending, &[], En, "updates"), None);
     }
 
     #[test]

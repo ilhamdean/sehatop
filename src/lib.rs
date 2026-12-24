@@ -1,7 +1,8 @@
 //! sehatop: checks the health of a Linux laptop from the terminal.
 //!
 //! `collect` reads the machine, `checks` turns the readings into plain sentences, `clean` and
-//! `bench` do the work the user asks for, `history` remembers, and `ui` / `report` show it.
+//! `bench` do the work the user asks for, `history` remembers, and `ui` / `report` show it. `update`
+//! replaces sehatop itself.
 
 pub mod bench;
 pub mod checks;
@@ -12,4 +13,5 @@ pub mod lang;
 pub mod model;
 pub mod report;
 pub mod ui;
+pub mod update;
 pub mod util;
