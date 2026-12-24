@@ -6,8 +6,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Where people usually keep their projects, below the home folder.
-const DEV_FOLDERS: [&str; 16] = [
+/// Where people usually keep their projects, below the home folder. Not the whole home folder: a
+/// program somebody built in ~/Apps may well run from its build folder.
+const DEV_FOLDERS: [&str; 18] = [
     "Dev",
     "dev",
     "Developer",
@@ -24,6 +25,9 @@ const DEV_FOLDERS: [&str; 16] = [
     "source",
     "work",
     "workspace",
+    "workspaces",
+    // The Orca app keeps the working copies of its agents there.
+    "orca",
 ];
 /// Folders full of other people's code. Those starting with a dot are skipped too.
 const SKIP: [&str; 5] = ["node_modules", "venv", "vendor", "dist", "target"];
@@ -204,8 +208,9 @@ mod tests {
         assert_eq!(roots("/data/a:~/b"), [PathBuf::from("/data/a"), home.join("b")]);
         assert_eq!(roots("relative:../up::~other"), [] as [PathBuf; 0]);
         assert_eq!(roots(""), dev_roots(None, home));
-        for usual in ["Projects", "dev", "code", "git"] {
+        for usual in ["Projects", "dev", "code", "git", "workspaces", "orca"] {
             assert!(dev_roots(None, home).contains(&home.join(usual)), "{usual}");
         }
+        assert!(!dev_roots(None, home).contains(&home.join("Apps")));
     }
 }
