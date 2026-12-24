@@ -232,7 +232,7 @@ mod tests {
     };
     use super::super::theme::Theme;
     use super::*;
-    use crate::checks::Action;
+    use crate::checks::{Action, Setting};
     use crate::clean::ScanEvent;
     use crate::history::Entry;
     use crate::known::Known;
@@ -440,8 +440,7 @@ mod tests {
             if !a.wide() {
                 key(&mut a, KeyCode::Right);
             }
-            let commands = vec![vec!["system76-power".to_string(), "profile".into(), "balanced".into()]];
-            assert_eq!(key(&mut a, KeyCode::Char('1')), [Effect::Apply(commands)]);
+            assert_eq!(key(&mut a, KeyCode::Char('1')), [Effect::Apply(Setting::BalancedProfile)]);
             assert_eq!(a.message().map(|m| m.text), Some("Working…".into()));
             // Not twice at the same time, and there is no ninth action.
             assert!(key(&mut a, KeyCode::Char('1')).is_empty());

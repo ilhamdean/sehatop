@@ -253,10 +253,13 @@ pub fn verdict(result: &StressResult, lang: Lang) -> String {
             ),
         );
     }
+    let by_heat = checks::slowed_by_heat(result);
+    let lost_speed = |(from, to): &(f64, f64)| (from - to) / from >= LOST_SPEED;
     let speeds = result.start_mhz.zip(result.avg_mhz_late).filter(|(from, _)| *from > 0.0);
-    let Some((from, to)) = speeds else {
+    // As slow at the start as later is no speed to compare with, when heat was the reason for both.
+    let Some((from, to)) = speeds.filter(|speeds| lost_speed(speeds) || !by_heat) else {
         // Without a speed to compare with, the counter still tells that heat was the limit.
-        return match result.throttle_events.is_some_and(|n| n > 0.0) {
+        return match by_heat || result.throttle_events.is_some_and(|n| n > 0.0) {
             true => lang.t(
                 format!("{heat}. The CPU had to slow down to protect itself."),
                 format!("{heat}. CPU harus melambat untuk melindungi diri."),
@@ -264,7 +267,7 @@ pub fn verdict(result: &StressResult, lang: Lang) -> String {
             false => format!("{heat}."),
         };
     };
-    if (from - to) / from < LOST_SPEED {
+    if !lost_speed(&(from, to)) {
         return match max >= HOT_C {
             true => {
                 lang.t(format!("{heat}, but kept its speed."), format!("{heat}, tapi kecepatannya tetap."))
@@ -279,7 +282,7 @@ pub fn verdict(result: &StressResult, lang: Lang) -> String {
             format!("CPU turun dari {from} ke {to} MHz, tapi bukan karena panas."),
         ),
         // A missing counter means that the temperature and the speed decide.
-        _ if max >= HOT_C => lang.t(
+        _ if max >= HOT_C || by_heat => lang.t(
             format!("The CPU slowed down from {from} to {to} MHz to protect itself."),
             format!("CPU melambat dari {from} ke {to} MHz untuk melindungi diri."),
         ),
@@ -531,11 +534,17 @@ mod tests {
         let held_back = "Reached 62°C. The CPU ran at only 400 MHz under load, although it should reach \
                          at least 2,700 MHz.";
         let on_purpose = "Reached 62°C. The test ran on battery, where the CPU is slower on purpose.";
+        let heat = StressResult { throttle_events: Some(900.0), throttle_ms: Some(9000.0), ..slow.clone() };
+        let from_the_start = "Reached 62°C. The CPU had to slow down to protect itself.";
+        let later = "Reached 62°C. The CPU slowed down from 4,000 to 400 MHz to protect itself.";
         let cases = [
             (slow.clone(), held_back, Level::Attention),
             // Hot before the test, but the counter says that heat did nothing.
             (StressResult { start_temp_c: Some(92.0), ..slow.clone() }, held_back, Level::Attention),
             (StressResult { on_ac: Some(false), ..slow.clone() }, on_purpose, Level::NotChecked),
+            // Far below 90°C, but the counter says that heat is what makes it crawl.
+            (heat.clone(), from_the_start, Level::Attention),
+            (StressResult { start_mhz: Some(4000.0), ..heat }, later, Level::Attention),
             (StressResult { base_mhz: None, top_mhz: None, ..slow }, "Reached 62°C and kept", Level::Good),
         ];
         for (result, text, level) in cases {
@@ -548,7 +557,7 @@ mod tests {
             let line = checks.into_iter().find(|c| c.id == "cooling").unwrap();
             assert_eq!(line.level, level, "{said}");
             let explained = said.strip_prefix("Reached 62°C. ").is_some_and(|s| line.detail.text == s);
-            assert_eq!(explained, level != Level::Good, "{said}");
+            assert_eq!(explained, text == held_back || text == on_purpose, "{said}");
         }
     }
 

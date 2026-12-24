@@ -16,9 +16,9 @@ use super::frame::draw;
 use super::terminal::{Screen, read_visibly, restore, run_visibly, say, wait_for_enter};
 use super::test_run::STRESS_SECONDS;
 use super::theme::Theme;
-use crate::checks::Check;
+use crate::checks::{Change, Check, TakeBack};
 use crate::clean::{CleanEvent, Item, ScanEvent};
-use crate::known::{self, Known};
+use crate::known::{self, Edit, Known};
 use crate::lang::Lang;
 use crate::model::Release;
 use crate::{bench, checks, clean, collect, history, update, util};
@@ -241,12 +241,15 @@ impl Runtime {
                     history::snapshot_due(entries).then(|| saved("snapshot", history::snapshot(data)))
                 }
                 Effect::Save { kind, data } => Some(saved(kind, data)),
-                Effect::PutAside(id) => {
-                    self.keep_known(id, known::put_aside).map(|name| Event::PutAside(id, name))
+                Effect::PutAside(id, before) => {
+                    let edit = |_: &Known, check: &Check| before.unwrap_or_else(|| known::put_aside(check));
+                    self.keep_known(id, edit).map(|result| Event::PutAside(id, result))
                 }
-                Effect::BringBack(id) => self
-                    .keep_known(id, |check| known::forget(&[known::note_name(check)]))
-                    .map(|name| Event::BroughtBack(id, name)),
+                Effect::BringBack(id, before) => {
+                    let edit =
+                        |known: &Known, check: &Check| before.unwrap_or_else(|| known.bring_back(check));
+                    self.keep_known(id, edit).map(|result| Event::BroughtBack(id, result))
+                }
                 effect => {
                     self.start(effect);
                     None
@@ -267,13 +270,13 @@ impl Runtime {
     fn keep_known(
         &mut self,
         id: &str,
-        change: impl FnOnce(&Check) -> io::Result<Known>,
-    ) -> Option<Result<String, String>> {
+        edit: impl FnOnce(&Known, &Check) -> Edit,
+    ) -> Option<Result<(String, Edit), String>> {
         let check = self.app.checks.iter().find(|check| check.id == id)?;
-        Some(match change(check) {
-            Ok(known) => {
+        Some(match known::save(edit(&self.known, check)) {
+            Ok((known, before)) => {
                 self.known = known;
-                Ok(check.name.clone())
+                Ok((check.name.clone(), before))
             }
             Err(why) => Err(why.to_string()),
         })
@@ -282,10 +285,10 @@ impl Runtime {
     fn refresh(&mut self) {
         let (data, entries, lang) = (&self.app.data, &self.app.entries, self.lang);
         let checks = checks::evaluate(data, entries, &self.known, lang);
-        let solved = self.known.solved(&checks);
+        let solved = checks::solved(data, entries, &self.known);
         // Nobody asked for this, so nobody waits for an answer. It is tried again the next time.
         if !solved.is_empty()
-            && let Ok(known) = known::forget(&solved)
+            && let Ok((known, _)) = known::save(solved)
         {
             self.known = known;
         }
@@ -303,21 +306,29 @@ impl Runtime {
             Effect::Read => self.read(),
             Effect::Scan => self.scan(),
             Effect::Clean(items) => self.clean(items),
-            Effect::Apply(commands) => {
-                let lang = self.lang;
-                let failed = lang.t("This did not work, please try again", "Ini tidak berhasil, coba lagi");
-                let reply = Reply::new(&self.tx, Event::Applied(0, Err(failed.into())));
-                thread::spawn(move || {
-                    let (worked, result) = apply(&commands, lang);
-                    reply.send(Event::Applied(worked, result));
-                });
-            }
+            Effect::Apply(setting) => self.change_setting(move |lang| {
+                // Read now, because it may have been changed elsewhere since the last time.
+                let change = checks::change(setting, &collect::power(), &collect::battery(), lang)?;
+                Some(apply(&change, lang))
+            }),
+            Effect::TakeBack(back) => self.change_setting(move |lang| Some(take_back(back, lang))),
             Effect::StressTest => self.stress_test(),
             Effect::DiskTest => self.disk_test(),
             Effect::StopTest => self.test.store(true, Relaxed),
             Effect::UpdateSehatop(release) => self.update_sehatop(release),
             _ => {}
         }
+    }
+
+    fn change_setting(&self, change: impl FnOnce(Lang) -> Option<Applied> + Send + 'static) {
+        let lang = self.lang;
+        let failed = lang.t("This did not work, please try again", "Ini tidak berhasil, coba lagi");
+        let reply = Reply::new(&self.tx, Event::Applied(Err(failed.into()), None));
+        thread::spawn(move || {
+            if let Some((result, back)) = change(lang) {
+                reply.send(Event::Applied(result, back));
+            }
+        });
     }
 
     /// One reading per second from the start, because the chart shows the last two minutes.
@@ -485,51 +496,113 @@ fn saved(kind: &str, data: Value) -> Event {
     Event::Saved(history::append(kind, data).map_err(|e| e.to_string()))
 }
 
-/// Run these one after another. The first that fails ends it, with a sentence for the user. Also
-/// returns how many have worked, because those did change something.
-fn apply(commands: &[Vec<String>], lang: Lang) -> (usize, Result<(), String>) {
-    for (worked, command) in commands.iter().enumerate() {
-        if let Err(why) = apply_one(command, lang) {
-            return (worked, Err(why));
+/// A sentence about what a change did or why it failed, and the way back.
+type Applied = (Result<String, String>, Option<TakeBack>);
+
+/// Run the steps one after another until one fails. Those before it did change something, so they
+/// can be taken back.
+fn apply(change: &Change, lang: Lang) -> Applied {
+    for (worked, step) in change.steps.iter().enumerate() {
+        if let Err(failed) = apply_one(&step.command, lang) {
+            let changed = worked + usize::from(failed.may_have_worked);
+            return (Err(failed.why), change.take_back(changed));
         }
     }
-    (commands.len(), Ok(()))
+    (Ok(change.done.clone()), change.take_back(change.steps.len()))
 }
 
-fn apply_one(command: &[String], lang: Lang) -> Result<(), String> {
+/// Run all of them, also after one that fails: a program that doesn't answer must not keep the
+/// others from putting back their part. Then the whole way back can be tried again.
+fn take_back(back: TakeBack, lang: Lang) -> Applied {
+    let results: Vec<_> = back.commands.iter().map(|command| apply_one(command, lang)).collect();
+    match results.into_iter().find_map(Result::err) {
+        Some(failed) => (Err(failed.why), Some(back)),
+        None => (Ok(back.done), None),
+    }
+}
+
+struct Failed {
+    why: String,
+    /// It was stopped because it took too long, and nobody knows how far it got.
+    may_have_worked: bool,
+}
+
+fn apply_one(command: &[String], lang: Lang) -> Result<(), Failed> {
     let words: Vec<&str> = command.iter().map(String::as_str).collect();
     let program = words.first().copied().unwrap_or_default();
-    match util::run(&words, APPLY_TIMEOUT).code {
-        0 => Ok(()),
-        127 => Err(lang.t(format!("{program} is not installed"), format!("{program} belum terpasang"))),
-        124 => Err(lang.t(format!("{program} did not answer"), format!("{program} tidak merespons"))),
+    let code = util::run(&words, APPLY_TIMEOUT).code;
+    let why = match code {
+        0 => return Ok(()),
+        127 => lang.t(format!("{program} is not installed"), format!("{program} belum terpasang")),
+        124 => lang.t(format!("{program} did not answer"), format!("{program} tidak merespons")),
         _ => {
             let command = words.join(" ");
-            Err(lang.t(format!("This did not work: {command}"), format!("Ini tidak berhasil: {command}")))
+            lang.t(format!("This did not work: {command}"), format!("Ini tidak berhasil: {command}"))
         }
-    }
+    };
+    Err(Failed { why, may_have_worked: code == 124 })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checks::Step;
     use crate::lang::Lang::En;
 
-    fn commands(list: &[&[&str]]) -> Vec<Vec<String>> {
-        list.iter().map(|c| c.iter().map(|w| w.to_string()).collect()).collect()
+    fn command(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    /// Steps that are taken back with "undo 1", "undo 2" and so on.
+    fn change(commands: &[&[&str]]) -> Change {
+        let step = |(i, words): (usize, &&[&str])| Step {
+            command: command(words),
+            back: Some(vec![command(&["undo", &(i + 1).to_string()])]),
+        };
+        let steps = commands.iter().enumerate().map(step).collect();
+        Change { steps, done: "Changed.".into(), undone: "Changed back.".into() }
+    }
+
+    fn back(steps: &[&str]) -> Option<TakeBack> {
+        let commands = steps.iter().map(|step| command(&["undo", step])).collect();
+        Some(TakeBack { commands, done: "Changed back.".into() })
     }
 
     #[test]
-    fn applying_stops_at_the_first_command_that_fails() {
-        assert_eq!(apply(&commands(&[&["true"], &["true"]]), En), (2, Ok(())));
-        assert_eq!(
-            apply(&commands(&[&["true"], &["false", "x"], &["definitely-not-a-command"]]), En),
-            (1, Err("This did not work: false x".into()))
-        );
-        assert_eq!(
-            apply(&commands(&[&["definitely-not-a-command"]]), En),
-            (0, Err("definitely-not-a-command is not installed".into()))
-        );
+    fn a_change_stops_at_the_first_step_that_fails_and_only_what_worked_is_taken_back() {
+        let failed = |why: &str| Err(why.to_string());
+        for (steps, result, way_back) in [
+            (&[&["true"][..], &["true"]][..], Ok("Changed.".to_string()), back(&["2", "1"])),
+            (
+                &[&["true"], &["false", "x"], &["not-a-command"]],
+                failed("This did not work: false x"),
+                back(&["1"]),
+            ),
+            (&[&["not-a-command"]], failed("not-a-command is not installed"), None),
+            // What was stopped because it took too long may have done its work. 124 stands for that.
+            (&[&["true"], &["sh", "-c", "exit 124"]], failed("sh did not answer"), back(&["2", "1"])),
+        ] {
+            assert_eq!(apply(&change(steps), En), (result, way_back), "{steps:?}");
+        }
+        // Nobody knows what one of them was before, so nothing could be promised.
+        let mut unknown = change(&[&["true"], &["true"], &["false"]]);
+        unknown.steps[0].back = None;
+        assert_eq!(apply(&unknown, En).1, None);
+        assert_eq!(apply(&change(&[]), En), (Ok("Changed.".into()), None));
+    }
+
+    #[test]
+    fn the_way_back_goes_on_after_a_failure_and_can_be_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("restored").to_str().unwrap().to_string();
+        let restore = |first: &[&str]| TakeBack {
+            commands: vec![command(first), command(&["touch", &file])],
+            done: "Changed back.".into(),
+        };
+        let (result, again) = take_back(restore(&["false"]), En);
+        assert_eq!((result, again), (Err("This did not work: false".into()), Some(restore(&["false"]))));
+        assert!(std::path::Path::new(&file).exists(), "the other command did its part");
+        assert_eq!(take_back(restore(&["true"]), En), (Ok("Changed back.".into()), None));
     }
 
     #[test]
@@ -559,7 +632,7 @@ mod tests {
     #[test]
     fn a_page_that_waits_gets_an_answer_even_after_a_panic() {
         let (tx, rx) = channel();
-        let failed = || Event::Applied(0, Err("failed".into()));
+        let failed = || Event::Applied(Err("failed".into()), None);
         let reply = Reply::new(&tx, failed());
         let thread = thread::spawn(move || {
             let _reply = reply;
@@ -568,7 +641,8 @@ mod tests {
         assert!(thread.join().is_err());
         assert_eq!(rx.try_recv(), Ok(failed()));
 
-        Reply::new(&tx, failed()).send(Event::Applied(1, Ok(())));
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Event::Applied(1, Ok(()))], "exactly one");
+        let done = || Event::Applied(Ok("Changed.".into()), None);
+        Reply::new(&tx, failed()).send(done());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [done()], "exactly one");
     }
 }

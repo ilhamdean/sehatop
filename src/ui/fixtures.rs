@@ -13,7 +13,7 @@ use super::drawn::Click;
 use super::frame::draw;
 use super::layout::{Focus, Layout};
 use super::theme::Theme;
-use crate::checks::{Action, ActionKind, Change, Check, Detail, Level, Measurement};
+use crate::checks::{Action, ActionKind, Check, Detail, Level, Measurement, Setting};
 use crate::clean::{Item, Job, Work};
 use crate::history::{self, Entry, Trend};
 use crate::lang::Lang;
@@ -125,9 +125,9 @@ fn check(id: &'static str, level: Level, texts: [&str; 3], meter: Option<f64>) -
         sentence,
         value,
         meter,
-        reason: "",
+        findings: vec![],
         not_ruled_out: vec![],
-        weight: None,
+        silent: false,
         detail,
     }
 }
@@ -197,18 +197,17 @@ fn cooling_detail() -> Detail {
             "Start the laptop and test again.".into(),
         ],
     };
-    let change = Change {
-        commands: vec![["system76-power", "profile", "balanced"].map(String::from).to_vec()],
-        done: "The power profile changed from Performance to Balanced.".into(),
-        undo: None,
-    };
     Detail {
         title: "Cooling: gets hot under heavy work".into(),
         text: "The CPU reaches 95°C, then slows itself down so it won't get hotter. \
                Heavy work such as builds takes longer."
             .into(),
         actions: vec![
-            action("Use the Balanced power profile", "applies right away", ActionKind::Apply(change)),
+            action(
+                "Use the Balanced power profile",
+                "applies right away",
+                ActionKind::Apply(Setting::BalancedProfile),
+            ),
             action("Clean the dust from the fans", "open guide", guide("Clean the dust from the fans")),
             action("Replace the thermal paste", "open guide", guide("Replace the thermal paste")),
             action("Test again", "30 seconds", ActionKind::StressTest),

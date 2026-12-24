@@ -5,9 +5,9 @@ use chrono::{Local, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 
 use crate::history::Entry;
-use crate::known::{Known, Note};
+use crate::known::{self, Known};
 use crate::lang::Lang;
-use crate::model::{Data, Release};
+use crate::model::{Battery, Data, Power, Release};
 
 mod battery;
 mod cooling;
@@ -19,7 +19,7 @@ mod power;
 mod release;
 mod updates;
 
-pub(crate) use cooling::{slow_test, too_slow};
+pub(crate) use cooling::{slow_test, slowed_by_heat, too_slow};
 /// Where the lines of the Health page start to warn. The History page draws the same limits.
 pub(crate) use {
     battery::WORN as BATTERY_LIMIT, cooling::HOT as HEAT_LIMIT, disk::FILLING_UP as DISK_LIMIT,
@@ -60,15 +60,31 @@ pub struct Check {
     pub value: String,
     /// 0.0 to 1.0 when a thin meter helps.
     pub meter: Option<f64>,
-    /// What kind of finding this is, the same in every language: "worn". It changes when the problem
-    /// becomes another one. Empty when there is none.
-    pub reason: &'static str,
-    /// On a good line: the findings that may still be there, because a reading for them is missing or
+    /// Everything that is wrong here, worst first. The line shows the first one that the user doesn't
+    /// know about; the details tell all of them.
+    pub findings: Vec<Finding>,
+    /// Reasons of findings that may be there all the same, because a reading for them is missing or
     /// says too little yet. What the user knows about them is kept until they are really gone.
     pub not_ruled_out: Vec<&'static str>,
-    /// How bad it is, where more is worse, and by how much it has to grow to be news again.
-    pub weight: Option<(f64, f64)>,
+    /// Nothing is wrong and nobody needs a line that says so. It is not shown, and only lets go what
+    /// the user knew about an earlier problem.
+    pub silent: bool,
     pub detail: Detail,
+}
+
+/// One thing that is wrong, and how its line looks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Finding {
+    /// What it is, the same in every language: "worn", "failed/cups.service".
+    pub reason: String,
+    pub level: Level,
+    pub urgent: bool,
+    pub sentence: String,
+    pub value: String,
+    pub meter: Option<f64>,
+    /// Numbers that tell how bad it is, each where more is worse, and by how much it has to grow to be
+    /// news again. Always in the same order; a last one that nobody can tell is left out.
+    pub weight: Vec<(f64, f64)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -105,7 +121,7 @@ pub struct Action {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActionKind {
     /// Runs at once without root. Only for settings that can be put back.
-    Apply(Change),
+    Apply(Setting),
     /// Shown in a dialog first, then run with `sh -c` in the real terminal, where `sudo` can
     /// ask for the password itself. `note` says what it does.
     Terminal { command: String, note: String },
@@ -127,16 +143,63 @@ pub enum ActionKind {
     BringBack(&'static str),
 }
 
-/// Commands that change a setting, and what they did in words.
+/// What an action sets. How is only worked out right before it happens, see `change`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Setting {
+    BalancedProfile,
+    BalancedOnCharger,
+    ChargeLimit,
+}
+
+/// Steps that change a setting, and what they did in words.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Change {
-    /// Run one after another until one fails.
-    pub commands: Vec<Vec<String>>,
+    /// Run one after another until one fails. None when it is set like that already.
+    pub steps: Vec<Step>,
     /// "The power profile changed from Performance to Balanced."
     pub done: String,
-    /// Puts back everything that the commands changed. `None` when an earlier value isn't known, and
-    /// in an undo itself.
-    pub undo: Option<Box<Change>>,
+    /// "The power profile is Performance again."
+    pub undone: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    pub command: Vec<String>,
+    /// What puts back the earlier value. `None` when nobody knows it.
+    pub back: Option<Vec<Vec<String>>>,
+}
+
+/// The way back from a change.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TakeBack {
+    pub commands: Vec<Vec<String>>,
+    pub done: String,
+}
+
+impl Change {
+    /// Somebody has set it like that already.
+    fn already(done: impl Into<String>) -> Self {
+        Change { steps: Vec::new(), done: done.into(), undone: String::new() }
+    }
+
+    /// The way back from the first so many steps, the last one first. `None` when that changed nothing,
+    /// or something that nobody can put back.
+    pub fn take_back(&self, steps: usize) -> Option<TakeBack> {
+        let back: Option<Vec<_>> = self.steps[..steps].iter().rev().map(|step| step.back.clone()).collect();
+        let commands = back?.concat();
+        (!commands.is_empty()).then(|| TakeBack { commands, done: self.undone.clone() })
+    }
+}
+
+/// How to change this setting, coming from these values. They have to be new: since the last reading
+/// somebody may have changed it elsewhere, and that is what an undo has to bring back. `None` when
+/// there is no tool for it.
+pub fn change(setting: Setting, power: &Power, battery: &Battery, lang: Lang) -> Option<Change> {
+    match setting {
+        Setting::BalancedProfile => power::to_balanced(power, lang),
+        Setting::BalancedOnCharger => Some(power::to_balanced_on_charger(power, lang)),
+        Setting::ChargeLimit => battery::to_gentle_limit(battery, lang),
+    }
 }
 
 /// Every line that applies to this laptop, sorted by level, urgent ones first. Lines whose
@@ -157,14 +220,18 @@ struct Input<'a> {
 
 fn evaluate_at(data: &Data, history: &[Entry], known: &Known, lang: Lang, now: NaiveDateTime) -> Vec<Check> {
     let mut checks = apply_rules(&Input { data, history, lang, now });
-    for check in checks.iter_mut().filter(|check| check.can_be_put_aside()) {
-        match known.note(check) {
-            Some(note) => check.hide(note, lang),
-            None => check.offer_to_hide(lang),
-        }
+    checks.retain(|check| !check.silent);
+    for check in &mut checks {
+        check.leave_out(known, lang);
     }
     checks.sort_by_key(|c| (c.level, !c.urgent));
     checks
+}
+
+/// Takes away the notes about problems that are gone, so the next one of the same kind is news.
+pub fn solved(data: &Data, history: &[Entry], known: &Known) -> known::Edit {
+    let now = Local::now().naive_local();
+    known.solved(&apply_rules(&Input { data, history, lang: Lang::En, now }))
 }
 
 /// What the readings say, whatever the user has put aside.
@@ -247,16 +314,67 @@ impl Check {
             sentence,
             value: fit(&value.into(), VALUE_WIDTH),
             meter: None,
-            reason: "",
+            findings: Vec::new(),
             not_ruled_out: Vec::new(),
-            weight: None,
+            silent: false,
             detail: Detail { title, ..Detail::default() },
         }
     }
 
-    /// Findings that can wait. A disk that fails or is full can't.
-    pub(crate) fn can_be_put_aside(&self) -> bool {
-        matches!(self.level, Level::Attention | Level::Suggestion) && !self.urgent
+    /// A line with these findings. `None` without any.
+    fn found(id: &'static str, name: &str, findings: Vec<Finding>) -> Option<Self> {
+        let mut check = Check::new(id, Level::Attention, name, "", "");
+        check.show(findings.first()?);
+        Some(Check { findings, ..check })
+    }
+
+    /// For a line that is there only when something is wrong, and now nothing is.
+    fn fine(id: &'static str) -> Self {
+        Check { silent: true, ..Check::new(id, Level::Good, "", "", "") }
+    }
+
+    /// The line, as it is by now, is about a problem, and that is the only one it can have.
+    fn only(&mut self, reason: &str, weight: Vec<(f64, f64)>) {
+        self.findings = vec![Finding {
+            urgent: self.urgent,
+            meter: self.meter,
+            weight,
+            ..Finding::new(reason, self.level, &*self.sentence, &*self.value)
+        }];
+    }
+
+    fn show(&mut self, finding: &Finding) {
+        (self.level, self.urgent, self.meter) = (finding.level, finding.urgent, finding.meter);
+        (self.sentence, self.value) = (finding.sentence.clone(), fit(&finding.value, VALUE_WIDTH));
+        self.detail.title = format!("{}: {}", self.name, lower_first(&finding.sentence));
+    }
+
+    /// Show the first finding that the user doesn't know about. Without one the line goes to Known.
+    fn leave_out(&mut self, known: &Known, lang: Lang) {
+        let note = |finding: &Finding| known.note(self.id, finding);
+        let Some(open) = self.findings.iter().find(|finding| note(finding).is_none()).cloned() else {
+            if let Some(day) = self.findings.first().and_then(note).map(|note| lang.day(&note.day)) {
+                self.hide(&day, lang);
+            }
+            return;
+        };
+        let aside = self.findings.iter().filter(|finding| note(finding).is_some());
+        // All failed services have the same sentence, so there it takes the name.
+        let words = |finding: &Finding| match finding.reason.split_once('/') {
+            Some((_, name)) => name.to_string(),
+            None => lower_first(&finding.sentence),
+        };
+        let aside: Vec<String> = aside.map(words).collect();
+        self.show(&open);
+        if !aside.is_empty() {
+            let aside = aside.join("; ");
+            self.detail.text +=
+                &lang.t(format!(" You already know: {aside}."), format!(" Yang sudah kamu tahu: {aside}."));
+        }
+        // A disk that fails or is full can't wait.
+        if !self.findings.iter().any(|finding| finding.urgent) {
+            self.offer_to_hide(lang);
+        }
     }
 
     fn offer_to_hide(&mut self, lang: Lang) {
@@ -267,9 +385,8 @@ impl Check {
         });
     }
 
-    fn hide(&mut self, note: &Note, lang: Lang) {
+    fn hide(&mut self, day: &str, lang: Lang) {
         self.level = Level::Known;
-        let day = lang.day(&note.day);
         self.detail.text += &lang.t(
             format!(" You put this aside on {day}. It comes back when it gets worse."),
             format!(" Kamu sudah tahu soal ini sejak {day}. Nanti muncul lagi kalau memburuk."),
@@ -279,6 +396,25 @@ impl Check {
             hint: lang.t("applies right away", "langsung berlaku").to_string(),
             kind: ActionKind::BringBack(self.id),
         });
+    }
+}
+
+impl Finding {
+    fn new(
+        reason: impl Into<String>,
+        level: Level,
+        sentence: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        Finding {
+            reason: reason.into(),
+            level,
+            urgent: false,
+            sentence: sentence.into(),
+            value: value.into(),
+            meter: None,
+            weight: Vec::new(),
+        }
     }
 }
 
@@ -305,6 +441,19 @@ impl Action {
             hint: lang.t("open guide", "buka panduan").to_string(),
             kind: ActionKind::Guide { title: label.to_string(), steps },
         }
+    }
+}
+
+/// The reasons for which this is true.
+fn reasons<const N: usize>(list: [(&'static str, bool); N]) -> Vec<&'static str> {
+    list.into_iter().filter(|(_, is_true)| *is_true).map(|(reason, _)| reason).collect()
+}
+
+fn applies_now(label: &str, setting: Setting, lang: Lang) -> Action {
+    Action {
+        label: label.to_string(),
+        hint: lang.t("applies right away", "langsung berlaku").to_string(),
+        kind: ActionKind::Apply(setting),
     }
 }
 
@@ -373,12 +522,23 @@ pub(crate) mod testing {
         reason: &'static str,
         weight: Option<(f64, f64)>,
     ) -> Check {
-        Check { reason, weight, ..Check::new(id, level, "Name", "Sentence", "") }
+        let mut check = Check::new(id, level, "Name", "Sentence", "");
+        if !reason.is_empty() {
+            check.only(reason, weight.into_iter().collect());
+        }
+        check
     }
 
     /// The line as its rule made it, without the action to put it aside.
     pub(super) fn find(data: &Data, history: &[Entry], lang: Lang, id: &str) -> Option<Check> {
-        apply_rules(&Input { data, history, lang, now: now() }).into_iter().find(|c| c.id == id)
+        let checks = apply_rules(&Input { data, history, lang, now: now() });
+        checks.into_iter().find(|c| c.id == id && !c.silent)
+    }
+
+    /// The names of the notes about problems that are gone.
+    pub(super) fn gone(data: &Data, history: &[Entry], known: &Known) -> Vec<String> {
+        let checks = apply_rules(&Input { data, history, lang: Lang::En, now: now() });
+        known.solved(&checks).into_iter().map(|(name, _)| name).collect()
     }
 
     /// The English line with this id, which must be there.
@@ -544,10 +704,7 @@ mod tests {
     /// problem is gone.
     #[test]
     fn a_note_waits_for_the_reading_it_is_about() {
-        let forgets = |note, data: &Data| {
-            let known = Known::of(&[note]);
-            !known.solved(&evaluate_at(data, &[], &known, En, now())).is_empty()
-        };
+        let forgets = |note, data: &Data| !testing::gone(data, &[], &Known::of(&[note])).is_empty();
         let ran_out = || testing::finding("memory", Level::Attention, "ran-out", None);
         assert!(forgets(ran_out(), &sample()));
         assert!(!forgets(ran_out(), &Data { logs: None, ..sample() }));
@@ -558,6 +715,103 @@ mod tests {
         assert!(!forgets(new_sehatop(), &data));
         data.release = Some(Release { version: Version::parse("0.0.1").unwrap(), file: "/x".into() });
         assert!(forgets(new_sehatop(), &data));
+    }
+
+    /// A line shows only one problem, and the others must not hide behind a note about it.
+    #[test]
+    fn the_line_shows_the_first_problem_that_is_not_put_aside() {
+        let with = |units: &[&str], unclean: usize| {
+            let mut data = sample();
+            let logs = data.logs.as_mut().unwrap();
+            logs.failed_units = units.iter().map(|unit| unit.to_string()).collect();
+            logs.unclean_shutdowns = vec!["2026-12-20T09:00:00+08:00".into(); unclean];
+            data
+        };
+        let system = |known: &Known, data: &Data| {
+            let checks = evaluate_at(data, &[], known, En, now());
+            checks.into_iter().find(|check| check.id == "system").unwrap()
+        };
+        let note = |data: &Data| Known::of(&[system(&Known::default(), data)]);
+        let one = note(&with(&["cups.service"], 0));
+        assert_eq!(system(&one, &with(&["cups.service"], 0)).level, Level::Known);
+
+        let check = system(&one, &with(&["bluetooth.service"], 0));
+        assert_eq!((check.level, &*check.sentence), (Level::Attention, "A service has failed"));
+        let check = system(&one, &with(&["bluetooth.service", "cups.service"], 3));
+        assert_eq!((check.level, &*check.sentence), (Level::Attention, "2 services have failed"));
+        assert!(check.detail.text.ends_with(" You already know: cups.service."), "{}", check.detail.text);
+        let check = system(&one, &with(&["cups.service"], 3));
+        assert_eq!((&*check.sentence, &*check.value), ("Was not shut down properly", "3 times"));
+        assert_eq!(check.detail.title, "System: was not shut down properly");
+        // All of them are on the page, so "I know about this" is about all of them.
+        let last = &check.detail.actions.last().unwrap().kind;
+        assert_eq!(*last, ActionKind::PutAside("system"));
+        let all = note(&with(&["cups.service"], 3));
+        assert_eq!(system(&all, &with(&["cups.service"], 3)).level, Level::Known);
+        assert_eq!(system(&all, &with(&["cups.service"], 4)).level, Level::Attention);
+
+        // One that was repaired is forgotten, although the other still fails.
+        let both = note(&with(&["bluetooth.service", "cups.service"], 0));
+        let gone = |data: &Data| testing::gone(data, &[], &both);
+        assert_eq!(gone(&with(&["cups.service"], 0)), ["system/failed/bluetooth.service"]);
+    }
+
+    /// Some lines are there only when something is wrong. Without a line the note has to go too, or
+    /// the next time would stay hidden.
+    #[test]
+    fn a_line_that_is_gone_is_solved_when_it_could_be_checked() {
+        let change = |change: &dyn Fn(&mut Data)| {
+            let mut data = sample();
+            change(&mut data);
+            data
+        };
+        let logs = |dirty, readable| {
+            change(&|d| {
+                let logs = d.logs.as_mut().unwrap();
+                (logs.efi_device, logs.efi_dirty) = (Some("/dev/nvme0n1p1".into()), dirty);
+                logs.readable = readable;
+            })
+        };
+        let trim = |enabled| change(&|d| d.disk.as_mut().unwrap().trim.as_mut().unwrap().enabled = enabled);
+        let limit = |limit| {
+            change(&|d| {
+                d.battery.as_mut().unwrap().charge_limit = limit;
+                d.power.as_mut().unwrap().on_ac = Some(true);
+            })
+        };
+        let graphics =
+            |mode: Option<&str>| change(&|d| d.power.as_mut().unwrap().graphics = mode.map(str::to_string));
+        let asus = |epp: &str| {
+            change(&|d| {
+                let asusd = d.power.as_mut().unwrap().asusd.as_mut().unwrap();
+                asusd.epp_balanced = Some(epp.into());
+            })
+        };
+        let no_asusd = change(&|d| d.power.as_mut().unwrap().asusd = None);
+        let until = |until: &str| {
+            change(&|d| d.system.as_mut().unwrap().support.as_mut().unwrap().until = until.into())
+        };
+        let no_support = change(&|d| d.system.as_mut().unwrap().support = None);
+        for (id, wrong, fine, unread) in [
+            ("boot-partition", logs(true, true), logs(false, true), logs(false, false)),
+            ("trim", trim(false), trim(true), change(&|d| d.disk.as_mut().unwrap().trim = None)),
+            ("charge-limit", limit(Some(100.0)), limit(Some(80.0)), limit(None)),
+            ("graphics", graphics(Some("nvidia")), graphics(Some("hybrid")), graphics(None)),
+            ("asus-power", asus("Performance"), asus("BalancePerformance"), no_asusd),
+            ("release", until("2026-12-01"), until("2029-05-31"), no_support),
+        ] {
+            let found = find(&wrong, &[], En, id).unwrap();
+            let note = format!("{id}/{}", found.findings[0].reason);
+            let known = Known::of(&[found]);
+            assert_eq!(testing::gone(&wrong, &[], &known), [""; 0], "{id}");
+            assert_eq!(testing::gone(&unread, &[], &known), [""; 0], "{id}");
+            assert_eq!(testing::gone(&fine, &[], &known), [note], "{id}");
+            // It is still not worth a line.
+            let checks = evaluate_at(&fine, &[], &known, En, now());
+            assert!(checks.iter().all(|check| check.id != id && !check.silent), "{id}");
+        }
+        let known = Known::of(&[find(&logs(true, true), &[], En, "boot-partition").unwrap()]);
+        assert_eq!(solved(&logs(false, true), &[], &known), [("boot-partition/dirty".to_string(), None)]);
     }
 
     #[test]
@@ -609,7 +863,9 @@ mod tests {
         assert!(!hidden(&newer, &with(5, Some("999.0.1"), alive)));
         assert!(!hidden(&newer, &with(5, Some("999.0.0"), dead)));
         assert!(!hidden(&with(0, None, dead), &with(0, Some("999.0.0"), dead)));
-        assert!(hidden(&with(0, None, dead), &with(5, None, dead)));
+        // Another problem than the one that was put aside, and that one doesn't hide it.
+        assert!(!hidden(&with(0, None, dead), &with(5, None, dead)));
+        assert!(hidden(&with(5, None, dead), &with(0, None, dead)));
 
         // The line about the version itself: a note about one version says nothing about the next.
         let release = |then: &str, today: &str| {
@@ -794,7 +1050,8 @@ mod tests {
             change(&|d| {
                 let logs = d.logs.as_mut().unwrap();
                 logs.fs_errors = errors;
-                logs.failed_units = vec!["a-service-with-a-long-name.service".into(); units];
+                logs.failed_units =
+                    (0..units).map(|i| format!("a-service-with-a-long-name-{i}.service")).collect();
                 logs.unclean_shutdowns =
                     (0..unclean).map(|i| format!("2026-12-{} 01:02:03", 10 + i)).collect();
             });
@@ -856,13 +1113,21 @@ mod tests {
             for lang in [En, Id] {
                 let checks = evaluate_at(&data, &history, &Known::default(), lang, now());
                 let put_aside = evaluate_at(&data, &history, &Known::of(&checks), lang, now());
-                assert!(put_aside.iter().all(|check| !check.can_be_put_aside()));
-                for check in checks.into_iter().chain(put_aside) {
+                let open = |check: &Check| check.level <= Level::Suggestion;
+                assert!(put_aside.iter().all(|check| check.urgent || !open(check)));
+                let mut all: Vec<Check> = checks.iter().cloned().chain(put_aside).collect();
+                for check in checks.into_iter().filter(|check| check.findings.len() > 1) {
+                    all.extend(each_finding_alone(&check, &data, &history, lang));
+                }
+                for check in all {
                     seen.insert(check.id);
-                    // Without a reason one note would hide every kind of finding.
                     let is_finding = !matches!(check.level, Level::NotChecked | Level::Good);
-                    assert_eq!(is_finding, !check.reason.is_empty(), "reason: {check:?}");
-                    assert!(check.weight.is_none_or(|(_, step)| step > 0.0), "step {check:?}");
+                    assert_eq!(is_finding, !check.findings.is_empty(), "{check:?}");
+                    // With the same reason one note would hide both.
+                    let reasons: BTreeSet<_> = check.findings.iter().map(|f| f.reason.as_str()).collect();
+                    assert!(!reasons.contains(""), "{check:?}");
+                    let steps = check.findings.iter().flat_map(|f| &f.weight).map(|(_, step)| *step);
+                    assert!(steps.into_iter().all(|step| step > 0.0), "step {check:?}");
                     assert!(width(&check.name) <= NAME_WIDTH, "name {:?}", check.name);
                     assert!(width(&check.sentence) <= SENTENCE_WIDTH, "sentence {:?}", check.sentence);
                     assert!(!check.sentence.ends_with('.'), "full stop {:?}", check.sentence);
@@ -873,6 +1138,21 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 15, "a rule without a situation: {seen:?}");
+    }
+
+    /// The line for a user who knows about everything in it but one, for each of them in turn.
+    fn each_finding_alone(check: &Check, data: &Data, history: &[Entry], lang: Lang) -> Vec<Check> {
+        let line = |open: usize| {
+            let mut others = check.clone();
+            let finding = others.findings.remove(open);
+            let checks = evaluate_at(data, history, &Known::of(&[others]), lang, now());
+            let shown = checks.into_iter().find(|c| c.id == check.id).unwrap();
+            let expected = check.findings.iter().find(|f| f.urgent).unwrap_or(&finding);
+            assert_eq!((shown.level, &shown.sentence), (expected.level, &expected.sentence));
+            shown
+        };
+        // Of a thousand failed services some are enough.
+        (0..check.findings.len().min(5)).map(line).collect()
     }
 
     /// The detail page in 80 columns: 26 for the name, 13 for the value and 31 for the note.

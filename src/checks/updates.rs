@@ -1,9 +1,11 @@
 //! Updates that wait to be installed.
 
-use super::{Action, ActionKind, Check, Input, Level, Measurement, asks_password, counted, release};
+use super::{
+    Action, ActionKind, Check, Finding, Input, Level, Measurement, asks_password, counted, reasons, release,
+};
 use crate::lang::Lang;
 use crate::model::{Release, Updates};
-use crate::update::{RUNNING, Version};
+use crate::update::RUNNING;
 
 /// Some updates always wait, so only a good many more than before are news.
 const MANY_MORE: f64 = 20.0;
@@ -15,30 +17,44 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
     let newer = latest.filter(|release| release.version > RUNNING);
     let supported = release::supported(input);
     let dead = supported.as_ref().is_some_and(|s| s.over());
-    let total = match (updates.packages, updates.flatpak, newer) {
-        (None, None, None) => return None,
-        (packages, flatpak, newer) => {
-            let system = packages.unwrap_or(0).saturating_add(flatpak.unwrap_or(0));
-            system.saturating_add(u32::from(newer.is_some()))
-        }
-    };
+    let unread = updates.packages.is_none() && updates.flatpak.is_none();
+    if unread && newer.is_none() {
+        return None;
+    }
+    let system = updates.packages.unwrap_or(0).saturating_add(updates.flatpak.unwrap_or(0));
+    let total = system.saturating_add(u32::from(newer.is_some()));
     let held_back = updates.held_back.unwrap_or(0);
     let name = lang.t("Updates", "Pembaruan");
     let word = if total == 1 { "update" } else { "updates" };
     let value = counted(total, lang.t(word, "update"), lang);
-    let (level, sentence, text) = if total > 0 {
+    let mut findings = Vec::new();
+    let mut add = |reason, sentence: &str, weight| {
+        findings.push(Finding { weight, ..Finding::new(reason, Level::Suggestion, sentence, &*value) });
+    };
+    if system > 0 {
+        add("waiting", waiting(updates, lang), vec![(f64::from(system), MANY_MORE)]);
+    }
+    if let Some(release) = newer {
+        // Every newer version is news.
+        let sentence = lang.t("A new sehatop is out", "Ada sehatop versi baru");
+        add("sehatop", sentence, vec![(release.version.number(), 1.0)]);
+    }
+    if dead {
+        // Not good news, but the line about the Linux version already asks for attention.
+        add("no-more", lang.t("The system gets no more", "Sistem sudah tidak dapat lagi"), Vec::new());
+    }
+    let (good, text) = if total > 0 {
         let text = lang.t(
             "Updates fix bugs and security holes, so don't leave them for long.",
             "Pembaruan memperbaiki bug dan celah keamanan, jadi jangan ditunda terlalu lama.",
         );
-        (Level::Suggestion, waiting(updates, lang), text)
+        ("", text)
     } else if dead {
-        // Not good news, but the line about the Linux version already asks for attention.
         let text = lang.t(
             "There is nothing to install, because this version of Linux no longer gets security updates.",
             "Tidak ada yang perlu dipasang, karena versi Linux ini sudah tidak dapat pembaruan keamanan.",
         );
-        (Level::Suggestion, lang.t("The system gets no more", "Sistem sudah tidak dapat lagi"), text)
+        ("", text)
     } else if held_back > 0 {
         let text = lang.t(
             "Some packages have a newer version that the normal update doesn't install yet. Often it is \
@@ -46,26 +62,19 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
             "Beberapa paket punya versi baru yang belum dipasang oleh pembaruan biasa. Sering kali \
              versi itu dibagikan bertahap dan datang sendiri dalam beberapa hari.",
         );
-        (Level::Good, lang.t("Nothing to install now", "Belum ada yang perlu dipasang"), text)
+        (lang.t("Nothing to install now", "Belum ada yang perlu dipasang"), text)
     } else {
         let text = lang.t(
             "Nothing new was waiting when the system last looked for updates.",
             "Tidak ada yang baru saat sistem terakhir kali memeriksa pembaruan.",
         );
-        (Level::Good, up_to_date(updates, lang), text)
+        (up_to_date(updates, lang), text)
     };
-    let mut check = Check::new("updates", level, name, sentence, value);
-    let weight = Some((news(total, newer.map(|release| release.version)), MANY_MORE));
-    (check.reason, check.weight) = match newer {
-        _ if dead => ("no-more", weight),
-        Some(_) => ("sehatop", weight),
-        None if total > 0 => ("waiting", weight),
-        None => ("", None),
-    };
-    if latest.is_none() {
-        // GitHub may not have answered yet, so there may still be a new sehatop.
-        check.not_ruled_out.push("sehatop");
-    }
+    let mut check = Check::found("updates", name, findings)
+        .unwrap_or_else(|| Check::new("updates", Level::Good, name, good, &*value));
+    // GitHub may not have answered yet, so there may still be a new sehatop.
+    check.not_ruled_out =
+        reasons([("waiting", unread), ("sehatop", latest.is_none()), ("no-more", supported.is_none())]);
     check.detail.text = text.to_string();
     if dead && (total > 0 || newer.is_some()) {
         check.detail.text += lang.t(
@@ -109,18 +118,11 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
     Some(check)
 }
 
-/// A version of sehatop weighs more than any number of packages, so a newer one is always news.
-fn news(total: u32, newer: Option<Version>) -> f64 {
-    newer.map_or(0.0, Version::number) * 1e6 + f64::from(total)
-}
-
 /// System packages are more than apps, so "apps" is only right when they are all from Flatpak.
 fn waiting(updates: &Updates, lang: Lang) -> &'static str {
-    let some = |count: Option<u32>| count.is_some_and(|n| n > 0);
-    match (some(updates.packages), some(updates.flatpak)) {
-        (true, _) => lang.t("Some packages can be updated", "Ada yang bisa diperbarui"),
-        (false, true) => lang.t("Some apps can be updated", "Ada yang bisa diperbarui"),
-        (false, false) => lang.t("A new sehatop is out", "Ada sehatop versi baru"),
+    match updates.packages.is_some_and(|n| n > 0) {
+        true => lang.t("Some packages can be updated", "Ada yang bisa diperbarui"),
+        false => lang.t("Some apps can be updated", "Ada yang bisa diperbarui"),
     }
 }
 

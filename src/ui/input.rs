@@ -442,8 +442,8 @@ mod tests {
         a.say(Tone::Good, "The profile is Balanced");
         assert!(key(&mut a, KeyCode::Char('u')).is_empty());
         assert!(a.message().is_some(), "nothing to undo, so the result stays");
-        a.message.as_mut().unwrap().undo = Some(Undo::BringBack("battery"));
-        assert_eq!(key(&mut a, KeyCode::Char('u')), [Effect::PutAside("battery")]);
+        a.message.as_mut().unwrap().undo = Some(Undo::BringBack("battery", vec![]));
+        assert_eq!(key(&mut a, KeyCode::Char('u')), [Effect::PutAside("battery", Some(vec![]))]);
         assert!(key(&mut a, KeyCode::Char('u')).is_empty());
     }
 

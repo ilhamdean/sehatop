@@ -36,7 +36,10 @@ pub(super) fn supported(input: &Input) -> Option<Supported> {
 
 pub(super) fn release(input: &Input) -> Option<Check> {
     let lang = input.lang;
-    let supported = supported(input).filter(|s| s.days_left <= SOON_DAYS)?;
+    let supported = supported(input)?;
+    if supported.days_left > SOON_DAYS {
+        return Some(Check::fine("release"));
+    }
     let os = input.data.system.as_ref().and_then(|s| s.os.as_deref());
     let system = os.unwrap_or(lang.t("This version of Linux", "Versi Linux ini"));
     let last = full_day(supported.last, lang);
@@ -69,9 +72,8 @@ pub(super) fn release(input: &Input) -> Option<Check> {
         (Level::Suggestion, sentence, "ends-soon", text)
     };
     let mut check = Check::new("release", level, lang.t("Linux version", "Versi Linux"), sentence, &last);
-    check.reason = reason;
     // Another version has another last day, so a note about this one never hides the next.
-    check.weight = Some((f64::from(supported.last.num_days_from_ce()), 1.0));
+    check.only(reason, vec![(f64::from(supported.last.num_days_from_ce()), 1.0)]);
     check.detail.text = text;
     check.detail.actions.push(move_on(input));
     let left = match supported.days_left {

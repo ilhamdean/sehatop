@@ -6,7 +6,8 @@ use ratatui::style::{Modifier, Style};
 use super::canvas::Canvas;
 use super::drawn::Click;
 use super::text::{sentences, width};
-use crate::checks::Change;
+use crate::checks::TakeBack;
+use crate::known::Edit;
 use crate::lang::Lang;
 
 /// Text after the mark.
@@ -23,11 +24,10 @@ pub enum Tone {
 /// What was done, with everything that is needed to put it back.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Undo {
-    /// The change that puts back an earlier one.
-    Change(Change),
-    /// This check was put aside, or brought back.
-    PutAside(&'static str),
-    BringBack(&'static str),
+    Change(TakeBack),
+    /// This check was put aside, or brought back, and this puts back the notes from before.
+    PutAside(&'static str, Edit),
+    BringBack(&'static str, Edit),
 }
 
 #[derive(Debug, Clone, PartialEq)]
