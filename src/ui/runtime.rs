@@ -16,13 +16,15 @@ use super::drawn::Drawn;
 use super::frame::draw;
 use super::terminal::{Screen, read_visibly, restore, run_visibly, say, wait_for_enter};
 use super::test_run::STRESS_SECONDS;
+use super::text::sentence;
 use super::theme::Theme;
-use crate::checks::{Change, Check, TakeBack};
+use crate::checks::{Change, Check, Setting, TakeBack};
 use crate::clean::{CleanEvent, Item, ScanEvent};
 use crate::known::{self, Edit, Known};
 use crate::lang::Lang;
-use crate::model::Release;
-use crate::{bench, checks, clean, collect, history, update, util};
+use crate::model::{Battery, Power, Release};
+use crate::util::{self, Failure};
+use crate::{bench, checks, clean, collect, history, update};
 
 /// How long to wait for a key before looking for news from the threads. Keys wake the app at
 /// once in either case.
@@ -32,8 +34,6 @@ const WAIT_IDLE: Duration = Duration::from_millis(250);
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Settings go to a service that answers within a second; more than this means it hangs.
 const APPLY_TIMEOUT: Duration = Duration::from_secs(15);
-/// Same as `sehatop stress`, so both save comparable results.
-const COOLDOWN_SECONDS: u64 = 10;
 
 pub fn run(lang: Lang) -> io::Result<()> {
     if !io::stdout().is_terminal() {
@@ -315,8 +315,15 @@ impl Runtime {
             Effect::Clean(items) => self.clean(items),
             Effect::Apply(setting) => self.change_setting(move |lang| {
                 // Read now, because it may have been changed elsewhere since the last time.
-                let change = checks::change(setting, &collect::power(), &collect::battery(), lang)?;
-                Some(apply(&change, lang))
+                let before = (collect::power(), collect::battery());
+                let change = checks::change(setting, &before.0, &before.1, lang)?;
+                let (result, back) = apply(&change, lang);
+                let result = result.map_err(|why| {
+                    // An error alone doesn't tell what applies now.
+                    let now = (collect::power(), collect::battery());
+                    after_an_error(setting, &before, &now, &why, lang)
+                });
+                Some((result, back))
             }),
             Effect::TakeBack(back) => self.change_setting(move |lang| Some(take_back(back, lang))),
             Effect::StressTest => self.stress_test(),
@@ -427,7 +434,7 @@ impl Runtime {
         let (cancel, reply) = self.new_test();
         let (tx, lang, stop) = (self.tx.clone(), self.lang, cancel.clone());
         self.jobs.start(cancel, move || {
-            let result = bench::cpu_stress(STRESS_SECONDS, COOLDOWN_SECONDS, &stop, |sample| {
+            let result = bench::cpu_stress(STRESS_SECONDS, bench::COOLDOWN_SECONDS, &stop, |sample| {
                 let _ = tx.send(Event::StressSample(*sample));
             });
             let stopped = result.cancelled || stop.load(Relaxed);
@@ -437,6 +444,7 @@ impl Runtime {
     }
 
     fn disk_test(&mut self) {
+        let entries = self.app.entries.clone();
         let (cancel, reply) = self.new_test();
         let (tx, lang, stop) = (self.tx.clone(), self.lang, cancel.clone());
         self.jobs.start(cancel, move || {
@@ -445,7 +453,10 @@ impl Runtime {
             });
             reply.send(match result {
                 _ if stop.load(Relaxed) => Event::DiskDone(None),
-                Ok(data) => Event::DiskDone(Some(data)),
+                Ok(data) => {
+                    let verdict = bench::disk_verdict(&data, &entries, lang);
+                    Event::DiskDone(Some((data, verdict)))
+                }
                 Err(why) => Event::TestFailed(why),
             });
         });
@@ -465,7 +476,7 @@ impl Runtime {
             wait_for_enter(lang);
             result
         })?;
-        Ok(Event::TerminalDone(result))
+        Ok(Event::TerminalDone(command.to_string(), result))
     }
 
     fn clean_in_terminal(&mut self, commands: Vec<(&'static str, String)>) -> io::Result<Event> {
@@ -483,7 +494,7 @@ impl Runtime {
         let smart = self.screen.lend(|| {
             // The exit code of smartctl is a set of flags and not zero on many healthy disks, so
             // only the output counts.
-            let output = read_visibly(&["sudo", "smartctl", "-j", "-a", device]);
+            let output = read_visibly(&["sudo", "smartctl", "-j", "-a", device], lang);
             let smart = output.and_then(|json| collect::parse_smart(&json));
             if smart.is_none() {
                 say(no_smart(lang));
@@ -518,12 +529,43 @@ fn apply(change: &Change, lang: Lang) -> Applied {
     (Ok(change.done.clone()), change.take_back(change.steps.len()))
 }
 
+/// What this setting is after a change that didn't work, and why it didn't.
+fn after_an_error(
+    setting: Setting,
+    before: &(Power, Battery),
+    now: &(Power, Battery),
+    why: &str,
+    lang: Lang,
+) -> String {
+    let capital = |name: &str| name.split_at_checked(1).map(|(first, rest)| first.to_uppercase() + rest);
+    let value = |(power, battery): &(Power, Battery)| match setting {
+        Setting::BalancedProfile => power.profile.as_deref().and_then(capital),
+        Setting::BalancedOnCharger => power.asusd.as_ref()?.on_ac.clone(),
+        _ => battery.charge_limit.map(|limit| format!("{}%", lang.num(limit, 0))),
+    };
+    let Some(now) = value(now) else { return sentence(why) };
+    let why = sentence(why);
+    let name = match setting {
+        Setting::BalancedProfile => lang.t("The power profile", "Profil daya"),
+        Setting::BalancedOnCharger => lang.t("The profile on the charger", "Profil saat dicas"),
+        _ => lang.t("The charge limit", "Batas isi daya"),
+    };
+    if value(before).as_ref() == Some(&now) {
+        lang.t(format!("{name} is still {now}. {why}"), format!("{name} masih {now}. {why}"))
+    } else {
+        lang.t(format!("{name} is {now} now. {why}"), format!("{name} sekarang {now}. {why}"))
+    }
+}
+
 /// Run all of them, also after one that fails: a program that doesn't answer must not keep the
 /// others from putting back their part. Then the whole way back can be tried again.
 fn take_back(back: TakeBack, lang: Lang) -> Applied {
     let results: Vec<_> = back.commands.iter().map(|command| apply_one(command, lang)).collect();
     match results.into_iter().find_map(Result::err) {
-        Some(failed) => (Err(failed.why), Some(back)),
+        Some(failed) => {
+            let state = lang.t("This is not back to how it was yet.", "Ini belum kembali seperti semula.");
+            (Err(format!("{state} {}", sentence(&failed.why))), Some(back))
+        }
         None => (Ok(back.done), None),
     }
 }
@@ -537,24 +579,32 @@ struct Failed {
 fn apply_one(command: &[String], lang: Lang) -> Result<(), Failed> {
     let words: Vec<&str> = command.iter().map(String::as_str).collect();
     let program = words.first().copied().unwrap_or_default();
-    let code = util::run(&words, APPLY_TIMEOUT).code;
-    let why = match code {
-        0 => return Ok(()),
-        127 => lang.t(format!("{program} is not installed"), format!("{program} belum terpasang")),
-        124 => lang.t(format!("{program} did not answer"), format!("{program} tidak merespons")),
-        _ => {
+    let Err(failure) = util::attempt(&words, APPLY_TIMEOUT) else { return Ok(()) };
+    let may_have_worked = failure == Failure::TimedOut;
+    let why = match failure {
+        Failure::Missing => {
+            lang.t(format!("{program} is not installed"), format!("{program} belum terpasang"))
+        }
+        Failure::TimedOut => {
+            lang.t(format!("{program} did not answer"), format!("{program} tidak merespons"))
+        }
+        Failure::Error(Some(why)) => lang.t(
+            format!("{program} stopped with an error: {why}"),
+            format!("{program} berhenti karena ada kesalahan: {why}"),
+        ),
+        Failure::Error(None) => {
             let command = words.join(" ");
             lang.t(format!("This did not work: {command}"), format!("Ini tidak berhasil: {command}"))
         }
     };
-    Err(Failed { why, may_have_worked: code == 124 })
+    Err(Failed { why, may_have_worked })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::checks::Step;
-    use crate::lang::Lang::En;
+    use crate::lang::Lang::{En, Id};
 
     fn command(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| w.to_string()).collect()
@@ -586,6 +636,11 @@ mod tests {
                 back(&["1"]),
             ),
             (&[&["not-a-command"]], failed("not-a-command is not installed"), None),
+            (
+                &[&["sh", "-c", "echo 'No such profile.' >&2; exit 1"]],
+                failed("sh stopped with an error: No such profile"),
+                None,
+            ),
             // What was stopped because it took too long may have done its work. 124 stands for that.
             (&[&["true"], &["sh", "-c", "exit 124"]], failed("sh did not answer"), back(&["2", "1"])),
         ] {
@@ -607,9 +662,29 @@ mod tests {
             done: "Changed back.".into(),
         };
         let (result, again) = take_back(restore(&["false"]), En);
-        assert_eq!((result, again), (Err("This did not work: false".into()), Some(restore(&["false"]))));
+        let why = "This is not back to how it was yet. This did not work: false.";
+        assert_eq!((result, again), (Err(why.into()), Some(restore(&["false"]))));
         assert!(std::path::Path::new(&file).exists(), "the other command did its part");
         assert_eq!(take_back(restore(&["true"]), En), (Ok("Changed back.".into()), None));
+    }
+
+    #[test]
+    fn after_an_error_the_user_knows_what_applies_now() {
+        let laptop = |profile: &str, limit: f64| {
+            let power = Power { profile: Some(profile.into()), ..Power::default() };
+            (power, Battery { charge_limit: Some(limit), ..Battery::default() })
+        };
+        let (fast, calm) = (laptop("performance", 100.0), laptop("balanced", 80.0));
+        let unknown = Default::default();
+        let text = |setting, now, lang| after_an_error(setting, &fast, now, "x did not answer", lang);
+        let (profile, limit) = (Setting::BalancedProfile, Setting::ChargeLimit);
+        assert_eq!(text(profile, &fast, En), "The power profile is still Performance. x did not answer.");
+        // The first of two steps worked, or it took too long but got through.
+        assert_eq!(text(profile, &calm, En), "The power profile is Balanced now. x did not answer.");
+        assert_eq!(text(limit, &fast, Id), "Batas isi daya masih 100%. x did not answer.");
+        // It can't be read now, so nothing is claimed.
+        assert_eq!(text(limit, &unknown, En), "x did not answer.");
+        assert_eq!(text(Setting::BalancedOnCharger, &fast, En), "x did not answer.");
     }
 
     #[test]

@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn a_message_without_end_leaves_the_rest_of_the_window_alone() {
         let mut a = with_checks(app(En), checks());
-        a.on_event(Event::TerminalDone(Err("much too long ".repeat(200))));
+        a.on_event(Event::TerminalDone("sudo x".into(), Err("much too long ".repeat(200))));
         let page = lines(&render(&mut a, 60, 16));
         assert!(page[0].contains("Health") && page[2].contains("things need"), "{page:#?}");
         assert!(page[15].ends_with("q quit"), "{page:#?}");

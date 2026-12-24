@@ -435,7 +435,7 @@ mod tests {
         let mut a = with_checks(app(En), list);
         a.resize(60, 16);
         open(&mut a, "updates");
-        a.on_event(Event::TerminalDone(Err("word ".repeat(100))));
+        a.on_event(Event::TerminalDone("sudo x".into(), Err("word ".repeat(100))));
         let hidden = lines(&render(&mut a, 60, 16)).join("\n");
         assert!(!hidden.contains("Update sehatop"), "{hidden}");
         assert!(key(&mut a, KeyCode::Enter).is_empty() && a.dialog.is_none(), "now it is in view");
@@ -447,20 +447,20 @@ mod tests {
     #[test]
     fn a_result_stays_until_it_is_put_away() {
         let done = |a: &mut App| {
-            a.on_event(Event::TerminalDone(Ok(())));
-            assert_eq!(bar(a, 113, 33), "✓ Done");
+            a.on_event(Event::TerminalDone("sudo x".into(), Ok(())));
+            assert_eq!(bar(a, 113, 33), "✓ The command ended without an error.");
         };
         let mut a = with_checks(app(En), checks());
         done(&mut a);
         for code in [KeyCode::Down, KeyCode::Right, KeyCode::Left, KeyCode::Char('?'), KeyCode::Char('?')] {
             key(&mut a, code);
-            assert_eq!(bar(&mut a, 113, 33), "✓ Done", "{code:?}");
+            assert_eq!(bar(&mut a, 113, 33), "✓ The command ended without an error.", "{code:?}");
         }
         key(&mut a, KeyCode::Esc);
         assert_eq!(bar(&mut a, 113, 33), "");
         done(&mut a);
         key(&mut a, KeyCode::Tab);
-        assert_ne!(bar(&mut a, 113, 33), "✓ Done");
+        assert_ne!(bar(&mut a, 113, 33), "✓ The command ended without an error.");
         // A remark about a key goes with the next one.
         a.on_event(Event::Scan(ScanEvent::Item(item("rust", None, true))));
         key(&mut a, KeyCode::Char(' '));

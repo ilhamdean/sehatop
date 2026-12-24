@@ -15,10 +15,11 @@ use ratatui::crossterm::cursor::{MoveTo, Show};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
-    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 
+use super::text::wrap;
 use crate::lang::Lang;
 
 /// The app's own screen is showing. Leaving it twice would move the cursor over the text below.
@@ -134,12 +135,34 @@ fn restore_on_panic() {
 /// Run a command where the user can see it and type a password. Call this inside `Screen::lend`.
 /// `Err` holds a sentence for the user.
 pub fn run_visibly(command: &str, lang: Lang) -> Result<(), String> {
-    say(&format!("\n$ {command}\n"));
+    introduce(command, lang);
     let result = run_in_shell(command, lang);
     if let Err(why) = &result {
         say(&format!("\n{why}."));
     }
     result
+}
+
+/// The app is gone from the screen now. Say what comes, and what a password prompt keeps to itself.
+fn introduce(command: &str, lang: Lang) {
+    let width = terminal::size().map_or(80, |(width, _)| width);
+    let text = wrap(introduction(command, lang), width.into()).join("\n");
+    say(&format!("\n{text}\n\n$ {command}\n"));
+}
+
+fn introduction(command: &str, lang: Lang) -> &'static str {
+    if command.contains("sudo ") {
+        lang.t(
+            "This command needs your password. Nothing appears while you type it. Ctrl+C stops the command.",
+            "Perintah ini butuh kata sandimu. Saat diketik memang tidak ada yang muncul. Tekan Ctrl+C \
+             kalau mau berhenti.",
+        )
+    } else {
+        lang.t(
+            "sehatop runs this command for you. Ctrl+C stops it.",
+            "sehatop menjalankan perintah ini untukmu. Tekan Ctrl+C kalau mau berhenti.",
+        )
+    }
 }
 
 fn run_in_shell(command: &str, lang: Lang) -> Result<(), String> {
@@ -148,14 +171,16 @@ fn run_in_shell(command: &str, lang: Lang) -> Result<(), String> {
     match status.ok().and_then(|s| s.code()) {
         Some(0) => Ok(()),
         // Saying no to apt's question ends with a code too.
-        Some(_) => Err(lang.t("Stopped, or ended with an error", "Dibatalkan, atau ada kesalahan").into()),
+        Some(_) => Err(lang
+            .t("The command was stopped or ended with an error", "Perintahnya dibatalkan atau ada kesalahan")
+            .into()),
         None => Err(lang.t("The command did not finish", "Perintahnya tidak selesai").into()),
     }
 }
 
 /// The same for a command whose output is for the app. What it says to the user stays visible.
-pub fn read_visibly(command: &[&str]) -> Option<String> {
-    say(&format!("\n$ {}\n", command.join(" ")));
+pub fn read_visibly(command: &[&str], lang: Lang) -> Option<String> {
+    introduce(&command.join(" "), lang);
     let (program, args) = command.split_first()?;
     let output = process::Command::new(program)
         .args(args)
@@ -227,10 +252,17 @@ mod tests {
     }
 
     #[test]
+    fn only_a_command_with_sudo_is_said_to_need_a_password() {
+        assert!(introduction("sudo dnf upgrade && flatpak update", En).contains("needs your password"));
+        assert!(introduction("echo 80 | sudo tee /sys/x", Id).contains("kata sandimu"));
+        assert!(!introduction("flatpak update", En).contains("password"));
+    }
+
+    #[test]
     fn an_error_is_not_called_unfinished() {
         assert_eq!(run_in_shell("true", En), Ok(()));
-        assert_eq!(run_in_shell("exit 3", En), Err("Stopped, or ended with an error".into()));
-        assert_eq!(run_in_shell("exit 3", Id), Err("Dibatalkan, atau ada kesalahan".into()));
+        assert_eq!(run_in_shell("exit 3", En), Err("The command was stopped or ended with an error".into()));
+        assert_eq!(run_in_shell("exit 3", Id), Err("Perintahnya dibatalkan atau ada kesalahan".into()));
         assert_eq!(run_in_shell("kill -KILL $$", En), Err("The command did not finish".into()));
     }
 }

@@ -10,6 +10,13 @@ fn char_width(c: char) -> usize {
     width(c.encode_utf8(&mut [0; 4]))
 }
 
+/// The text with a full stop, unless it ends in another way. The words of a command may be a question
+/// or cut off.
+pub fn sentence(text: &str) -> String {
+    let stop = if text.ends_with(['.', '?', '!', '…']) { "" } else { "." };
+    format!("{text}{stop}")
+}
+
 /// The text itself, or its beginning with "…" when it is wider than `max` cells.
 pub fn fit(text: &str, max: usize) -> String {
     if width(text) <= max {

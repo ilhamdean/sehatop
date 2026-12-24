@@ -11,10 +11,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use chrono::{Local, NaiveDate};
 use rustix::fs::{FallocateFlags, OFlags};
 use serde_json::Value;
 
 use super::{DISK_TESTS, Speed, round1, wait_until};
+use crate::history::{self, Entry};
 use crate::lang::Lang;
 use crate::util;
 
@@ -139,19 +141,76 @@ fn run_tests(
 /// Less than this is the normal background work of a system.
 const OTHERS_BUSY_MB_S: f64 = 10.0;
 
-/// What to know about the result of `disk_speed`.
-pub fn disk_verdict(data: &Value, lang: Lang) -> String {
-    if data["others_mb_s"].as_f64().is_some_and(|speed| speed >= OTHERS_BUSY_MB_S) {
-        return lang
-            .t(
-                "Other programs were using the disk too, so it may be faster than this. Close them, then \
-                 test again.",
-                "Program lain juga sedang memakai disk, jadi aslinya mungkin lebih cepat dari ini. Tutup \
-                 dulu, lalu tes lagi.",
-            )
-            .to_string();
+fn was_disturbed(data: &Value) -> bool {
+    data["others_mb_s"].as_f64().is_some_and(|speed| speed >= OTHERS_BUSY_MB_S)
+}
+
+/// Tests of the same SSD a few minutes apart have differed by a sixth. Up to a quarter they count as
+/// the same.
+const SAME_SPEED: f64 = 0.75;
+
+/// What each of `DISK_TESTS` does, for a sentence.
+const DOING: [(&str, &str); DISK_TESTS.len()] = [
+    ("reading large files", "membaca file besar"),
+    ("reading many small files", "membaca banyak file kecil"),
+    ("reading small files one by one", "membaca file kecil satu per satu"),
+    ("writing large files", "menulis file besar"),
+    ("writing many small files", "menulis banyak file kecil"),
+    ("writing small files one by one", "menulis file kecil satu per satu"),
+];
+
+/// What to know about the result of `disk_speed`. Which speed is good depends on the disk, so it is only
+/// compared with earlier tests of this laptop.
+pub fn disk_verdict(data: &Value, history: &[Entry], lang: Lang) -> String {
+    verdict_on(data, history, lang, Local::now().date_naive())
+}
+
+fn verdict_on(data: &Value, history: &[Entry], lang: Lang, today: NaiveDate) -> String {
+    let earlier = history.iter().rev().filter(|entry| entry.kind == "disk" && !was_disturbed(&entry.data));
+    let compared = earlier.filter_map(|entry| compare(data, entry, lang, today)).next();
+    if !was_disturbed(data) {
+        let first = lang.t(
+            "The next test will be compared with this one.",
+            "Tes berikutnya akan dibandingkan dengan tes ini.",
+        );
+        return compared.unwrap_or_else(|| first.to_string());
     }
-    lang.t("The test is finished.", "Tesnya sudah selesai.").to_string()
+    let others = lang.t(
+        "Other programs were using the disk too, so it may be faster than this. Close them, then test again.",
+        "Program lain juga sedang memakai disk, jadi aslinya mungkin lebih cepat dari ini. Tutup dulu, \
+         lalu tes lagi.",
+    );
+    compared.map_or(others.to_string(), |compared| format!("{compared} {others}"))
+}
+
+/// "Slower than on 9 Dec at reading large files: 1,100 instead of 1,950 MB/s." All six tests count, and
+/// the one that changed the most is named, a slower one first. `None` if they have no test in common.
+fn compare(data: &Value, entry: &Entry, lang: Lang, today: NaiveDate) -> Option<String> {
+    let speed = |data: &Value, test: &str| data["tests"][test]["mb_s"].as_f64().filter(|speed| *speed > 0.0);
+    let mut tests: Vec<(f64, f64, usize)> = (0..DISK_TESTS.len())
+        .filter_map(|i| Some((speed(data, DISK_TESTS[i].0)?, speed(&entry.data, DISK_TESTS[i].0)?, i)))
+        .collect();
+    let share = |(now, before, _): &(f64, f64, usize)| now / before;
+    tests.sort_by(|a, b| share(a).total_cmp(&share(b)));
+    let (slowest, fastest) = (*tests.first()?, *tests.last()?);
+    let when = if entry.date() == Some(today) {
+        lang.t("earlier today", "tadi").to_string()
+    } else {
+        let day = history::day(entry, lang, today);
+        lang.t(format!("on {day}"), format!("tanggal {day}"))
+    };
+    let (word, (now, before, test)) = if share(&slowest) < SAME_SPEED {
+        (lang.t("Slower", "Lebih lambat"), slowest)
+    } else if share(&fastest) > 1.0 / SAME_SPEED {
+        (lang.t("Faster", "Lebih cepat"), fastest)
+    } else {
+        return Some(lang.t(format!("About as fast as {when}."), format!("Kira-kira secepat {when}.")));
+    };
+    let (now, before) = (lang.num(now, 0), lang.num(before, 0));
+    Some(lang.t(
+        format!("{word} than {when} at {}: {now} instead of {before} MB/s.", DOING[test].0),
+        format!("{word} daripada {when} saat {}: {now} MB/s, sebelumnya {before} MB/s.", DOING[test].1),
+    ))
 }
 
 /// The counters of the disk that holds this folder. btrfs has none under this number.
@@ -434,16 +493,71 @@ mod tests {
         (dir, path, file)
     }
 
+    /// The history entry of a test with these speeds, in the order of `DISK_TESTS`.
+    fn tested(day: &str, speeds: [f64; 6], others: f64) -> Entry {
+        let tests: serde_json::Map<String, Value> = DISK_TESTS
+            .iter()
+            .zip(speeds)
+            .map(|((key, ..), mb_s)| (key.to_string(), serde_json::json!({ "mb_s": mb_s })))
+            .collect();
+        let data = serde_json::json!({ "tests": tests, "others_mb_s": others });
+        Entry { ts: format!("{day}T09:30:00+08:00"), kind: "disk".into(), data, source: None }
+    }
+
+    #[test]
+    fn a_result_is_compared_with_the_last_test() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let usual = [1950.0, 450.0, 85.0, 1550.0, 420.0, 100.0];
+        let with = |test: usize, speed: f64| {
+            let mut speeds = usual;
+            speeds[test] = speed;
+            speeds
+        };
+        let text = |now: [f64; 6], history: &[Entry], lang| {
+            verdict_on(&tested("2026-12-24", now, 0.0).data, history, lang, today)
+        };
+        let last = [tested("2026-12-01", with(0, 100.0), 0.0), tested("2026-12-09", usual, 0.0)];
+        assert_eq!(text(with(0, 1660.0), &last, Lang::En), "About as fast as on 9 Dec.");
+        assert_eq!(text(usual, &last, Lang::Id), "Kira-kira secepat tanggal 9 Des.");
+        let slower = "Slower than on 9 Dec at reading large files: 1,100 instead of 1,950 MB/s.";
+        assert_eq!(text(with(0, 1100.0), &last, Lang::En), slower);
+        assert_eq!(
+            text(with(4, 28.0), &last, Lang::Id),
+            "Lebih lambat daripada tanggal 9 Des saat menulis banyak file kecil: 28 MB/s, sebelumnya 420 MB/s."
+        );
+        let faster = "Faster than on 9 Dec at writing large files: 3,000 instead of 1,550 MB/s.";
+        assert_eq!(text(with(3, 3000.0), &last, Lang::En), faster);
+        // What got slower is the news, also when something else got faster.
+        let mut mixed = with(3, 9000.0);
+        mixed[0] = 1100.0;
+        assert_eq!(text(mixed, &last, Lang::En), slower);
+
+        let old = [tested("2025-12-09", usual, 0.0)];
+        assert_eq!(text(usual, &old, Lang::En), "About as fast as on 9 Dec 2025.");
+        let old = [tested("2026-12-24", usual, 0.0)];
+        assert_eq!(text(usual, &old, Lang::En), "About as fast as earlier today.");
+        // Nothing to compare with: no test yet, or only one that was disturbed or has no speeds.
+        let first = "The next test will be compared with this one.";
+        assert_eq!(text(usual, &[], Lang::En), first);
+        let mut empty = tested("2026-12-09", usual, 0.0);
+        empty.data = serde_json::json!({ "tests": { DISK_TESTS[0].0: null } });
+        assert_eq!(text(usual, &[empty, tested("2026-12-10", with(0, 1.0), 40.0)], Lang::En), first);
+    }
+
     #[test]
     fn a_disk_that_others_use_is_not_judged() {
         let stat = "  201 5 4000 77 300 9 6000 88 0 120 165 0 0 0 0 0 0";
         assert_eq!(parse_moved(stat), Some(10_000 * 512));
         assert_eq!(parse_moved("201 5"), None);
-        let text = |others: Value| disk_verdict(&serde_json::json!({ "others_mb_s": others }), Lang::En);
+        let text = |others: Value| disk_verdict(&serde_json::json!({ "others_mb_s": others }), &[], Lang::En);
         assert!(text(serde_json::json!(265.0)).starts_with("Other programs were using the disk too"));
         for quiet in [serde_json::json!(2.5), Value::Null] {
-            assert_eq!(text(quiet), "The test is finished.");
+            assert_eq!(text(quiet), "The next test will be compared with this one.");
         }
+        let speeds = [100.0; 6];
+        let busy = tested("2026-12-24", speeds, 265.0).data;
+        let text = disk_verdict(&busy, &[tested("2020-12-09", speeds, 0.0)], Lang::En);
+        assert!(text.starts_with("About as fast as on 9 Dec 2020. Other programs were using"), "{text}");
     }
 
     #[test]

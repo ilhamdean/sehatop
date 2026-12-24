@@ -13,6 +13,7 @@ mod cleanup;
 mod detail;
 mod dialog;
 mod drawn;
+mod ending;
 #[cfg(test)]
 mod fixtures;
 mod frame;

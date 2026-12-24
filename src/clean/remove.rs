@@ -254,7 +254,10 @@ impl Refusal {
             Refusal::Recent => {
                 lang.t("Its project was used recently, left alone", "Proyeknya baru saja dipakai, dibiarkan")
             }
-            Refusal::InUse => lang.t("In use now, left alone", "Sedang dipakai, dibiarkan"),
+            Refusal::InUse => lang.t(
+                "A program is using it. Close it, then tick this again",
+                "Sedang dipakai program lain. Tutup dulu, lalu centang lagi",
+            ),
             Refusal::Unknown => lang.t(
                 "Running programs could not be checked, left alone",
                 "Program yang berjalan tidak bisa dicek, dibiarkan",

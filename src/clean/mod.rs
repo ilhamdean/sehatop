@@ -20,7 +20,7 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use crate::lang::Lang;
-use crate::util;
+use crate::util::{self, Failure};
 
 /// Every key, in the order the lines are meant to be shown. They arrive in the order they are
 /// found, which is a little different every time.
@@ -410,15 +410,20 @@ const LONGEST_CLEAN: Duration = Duration::from_secs(600);
 
 fn run(words: &[String], shown: &str, lang: Lang) -> Result<(), String> {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    match util::run(&words, LONGEST_CLEAN).code {
-        0 => Ok(()),
-        124 => Err(lang.t(
+    let stopped =
+        lang.t(format!("{shown} stopped with an error"), format!("{shown} berhenti karena ada kesalahan"));
+    util::attempt(&words, LONGEST_CLEAN).map_err(|failure| match failure {
+        Failure::TimedOut => lang.t(
             format!("{shown} was stopped after 10 minutes"),
             format!("{shown} dihentikan setelah 10 menit"),
-        )),
-        _ => Err(lang
-            .t(format!("{shown} stopped with an error"), format!("{shown} berhenti karena ada kesalahan"))),
-    }
+        ),
+        Failure::Missing => lang.t(
+            format!("{shown} did not run, the program is missing"),
+            format!("{shown} tidak jalan, programnya tidak ada"),
+        ),
+        Failure::Error(Some(why)) => format!("{stopped}: {why}"),
+        Failure::Error(None) => stopped,
+    })
 }
 
 #[cfg(test)]
@@ -476,6 +481,7 @@ mod tests {
         let in_terminal = "touch must-not-run".to_string();
         let items = vec![
             command("npm", &["false"]),
+            command("pip", &["sh", "-c", "echo 'No space left.' >&2; false"]),
             item("steam", Lang::En, None),
             Item {
                 job: Some(Job { shown: String::new(), work: Work::Terminal(in_terminal) }),
@@ -490,6 +496,7 @@ mod tests {
         drop(tx);
         let events: Vec<CleanEvent> = rx.into_iter().collect();
         let failed = Err("false stopped with an error".to_string());
+        let why = "sh -c echo 'No space left.' >&2; false stopped with an error: No space left".to_string();
         let left = format!("Changed since it was measured, left alone: {}", util::tilde(&keep));
         use CleanEvent::{AllDone, Finished, Started};
         assert_eq!(
@@ -497,6 +504,8 @@ mod tests {
             [
                 Started("npm"),
                 Finished("npm", failed),
+                Started("pip"),
+                Finished("pip", Err(why)),
                 Started("thumbnails"),
                 Finished("thumbnails", Err(left)),
                 Started("rust"),

@@ -11,10 +11,10 @@ use super::chart;
 use super::hint::Hint;
 use super::table::{Columns, Line};
 use super::text::sentences;
-use crate::bench::{DISK_TESTS, Sample, Speed};
+use crate::bench::{COOLDOWN_SECONDS, DISK_TESTS, Sample, Speed};
 use crate::lang::Lang;
 
-/// Long enough for a laptop to reach the temperature it stays at, short enough to wait for.
+/// The load: long enough for a laptop to reach the temperature it stays at, short enough to wait for.
 pub const STRESS_SECONDS: u64 = 30;
 
 const TOP: u16 = 2;
@@ -105,11 +105,11 @@ impl TestRun {
     fn draw_stress(&self, c: &mut Canvas, y: u16, sample: Option<&Sample>) -> u16 {
         let lang = c.lang;
         let done = sample.map_or(0, |s| s.t.max(0.0).round() as u64);
-        let left = STRESS_SECONDS.saturating_sub(done);
-        let running = if left > 0 {
+        let left = (STRESS_SECONDS + COOLDOWN_SECONDS).saturating_sub(done);
+        let running = if done < STRESS_SECONDS {
             lang.t("Running", "Sedang berjalan")
         } else {
-            lang.t("Cooling down for a few seconds", "Mendinginkan sebentar")
+            lang.t("Cooling down", "Mendinginkan")
         };
         self.heading(c, y, running);
         let show = |value: Option<f64>, unit: &str| {
@@ -187,7 +187,7 @@ mod tests {
         key(&mut a, KeyCode::Enter);
         assert!(key(&mut a, KeyCode::Char(number)).is_empty(), "a test always asks first");
         let page = lines(&render(&mut a, 100, 28)).join("\n");
-        assert!(page.contains("The laptop will get hot and loud for 30 seconds."), "{page}");
+        assert!(page.contains("hot and loud for 30 seconds, then it cools"), "{page}");
         assert_eq!(key(&mut a, KeyCode::Enter), [Effect::StressTest]);
         a
     }
@@ -203,7 +203,7 @@ mod tests {
         let page = pane(&mut a, 100, 28);
         assert_eq!(page[0], "Load test");
         assert_eq!(page[2], "Running");
-        assert_eq!(page[3], "Time left               23 seconds");
+        assert_eq!(page[3], "Time left               33 seconds");
         assert_eq!(page[4], "Temperature             88°C");
         assert_eq!(page[5], "CPU speed               3,400 MHz");
         assert_eq!(page[6], "Power                   -");
@@ -212,6 +212,15 @@ mod tests {
         // The chart fits a small terminal too, and is left out below that.
         assert!(pane(&mut a, 80, 24)[8].starts_with("Temperature, last 2 minutes"));
         assert_eq!(pane(&mut a, 60, 16)[8], "");
+        // The time runs on while the laptop cools down.
+        for (t, heading, left) in [(29.6, "Cooling down", "10 s"), (33.1, "Cooling down", "7 s")] {
+            a.on_event(sample(t, 70.0));
+            let page = pane(&mut a, 60, 16);
+            assert_eq!(
+                (&page[2][..], &page[3][..]),
+                (heading, &format!("Time left               {left}econds")[..])
+            );
+        }
     }
 
     #[test]
@@ -293,12 +302,12 @@ mod tests {
             key(&mut a, KeyCode::Char('1'));
             key(&mut a, KeyCode::Enter);
             a.on_event(Event::DiskResult(0, Some(Speed { mb_s: 1834.4, iops: 1749.0, lat_us: None })));
-            let effects = a.on_event(Event::DiskDone(Some(Value::Null)));
+            let effects = a.on_event(Event::DiskDone(Some((Value::Null, "About as fast.".into()))));
             assert_eq!(effects, [Effect::Save { kind: "disk", data: Value::Null }]);
             a.on_event(Event::Saved(Err("disk full".into())));
             let page = pane(&mut a, 80, 24);
             assert_eq!(page[0], lang.t("Disk speed test", "Tes kecepatan disk"));
-            assert_eq!(page[2], lang.t("The test is finished.", "Tesnya sudah selesai."));
+            assert_eq!(page[2], "About as fast.");
             assert_eq!(page[4], lang.t("Results", "Hasil"));
             let shown = bar(&mut a, 80, 24);
             assert!(

@@ -28,9 +28,10 @@ const ASK_TIMEOUT: Duration = Duration::from_millis(200);
 
 type Rgb = (u8, u8, u8);
 
-/// Only for the tint behind a result: the terminal's own green and red can't be mixed, because
-/// nobody knows their values.
+/// Only for the tint behind a result: the terminal's own colours can't be mixed, because nobody knows
+/// their values.
 const GREEN: Rgb = (64, 160, 64);
+const YELLOW: Rgb = (190, 150, 30);
 const RED: Rgb = (200, 60, 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +137,7 @@ impl Theme {
         match tone {
             Tone::Plain => self.mixed_grey(QUIET),
             Tone::Good => Some(rgb(mix(bg, GREEN, TINT))),
+            Tone::Partly => Some(rgb(mix(bg, YELLOW, TINT))),
             Tone::Bad => Some(rgb(mix(bg, RED, TINT))),
         }
     }
