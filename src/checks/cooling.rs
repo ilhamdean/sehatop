@@ -181,6 +181,14 @@ struct Facts<'a> {
 }
 
 impl Facts<'_> {
+    /// The temperature before the last test, when that alone may have made its result worse. Where
+    /// the speed was held back by something else it doesn't matter.
+    fn started_hot(&self) -> Option<f64> {
+        let (test, _) = self.test?;
+        let matters = !matches!(self.verdict, Some(Verdict::HeldBack | Verdict::SlowOnPurpose));
+        test.num("start_temp_c").filter(|start| matters && *start >= HOT)
+    }
+
     /// Set only when it happens often enough to be a finding.
     fn often_slowed(&self) -> Option<Everyday> {
         self.everyday.filter(Everyday::often)
@@ -207,7 +215,7 @@ pub(super) fn cooling(input: &Input) -> Option<Check> {
     check.detail.temperature_limit = Some(HOT);
     check.detail.text = text(&facts, lang);
     check.detail.actions = actions(&facts, input);
-    check.detail.measurements = measurements(&facts, cpu, lang);
+    check.detail.measurements = measurements(&facts, cpu, input);
     Some(check)
 }
 
@@ -226,15 +234,16 @@ fn findings(facts: &Facts, lang: Lang) -> Vec<Finding> {
         }
         (Some(Verdict::HeldBack), Some((test, _))) => {
             let speed = far_below(test).map(|(speed, _)| mhz(speed, lang)).unwrap_or_default();
+            let speed = lang.t(format!("only {speed}"), format!("cuma {speed}"));
             let weight = slowness(test).into_iter().collect();
             add("held-back", sentence(Verdict::HeldBack, lang), speed, None, weight);
         }
         _ => {}
     }
     if let Some(everyday) = facts.often_slowed() {
-        let text = lang.t("Slowed by heat in daily use", "Melambat karena kepanasan");
+        let text = lang.t("Slowed by heat in daily use", "Sering kepanasan");
         let weight = vec![(everyday.share(), MUCH_MORE)];
-        add("slowed-daily", text, time(everyday.slowed, lang), None, weight);
+        add("slowed-daily", text, slowed_for(everyday.slowed, lang), None, weight);
     }
     if let Some(idle) = facts.hot_idle {
         let text = lang.t("Runs hot even when idle", "Panas walau sedang santai");
@@ -306,6 +315,9 @@ fn text(facts: &Facts, lang: Lang) -> String {
     let tested = facts.verdict.zip(facts.test);
     if let Some((verdict, (entry, max))) = tested {
         parts.push(explain(entry, &degrees(max, lang), verdict, lang));
+        // With no speed to compare with, that was the whole explanation.
+        let start = facts.started_hot().filter(|_| verdict != Verdict::SpeedUnknown);
+        parts.extend(start.map(|start| started_hot(start, lang)));
     }
     if let Some(everyday) = facts.often_slowed() {
         // Behind a test that found a problem it is one more fact, and the measurements tell how long.
@@ -356,6 +368,21 @@ fn text(facts: &Facts, lang: Lang) -> String {
         );
     }
     parts.join(" ")
+}
+
+/// After a load test, and on the Health page for as long as that test is the last one.
+pub(crate) fn started_hot(start: f64, lang: Lang) -> String {
+    let start = degrees(start, lang);
+    lang.t(
+        format!(
+            "The CPU was already at {start} before the test, so the result may look worse than it is. \
+             Close heavy programs, let the laptop cool down, then test again."
+        ),
+        format!(
+            "CPU sudah {start} sebelum tes, jadi hasilnya bisa terlihat lebih buruk dari yang \
+             sebenarnya. Tutup program yang berat, tunggu laptop dingin, lalu tes lagi."
+        ),
+    )
 }
 
 fn explain(test: &Entry, max: &str, verdict: Verdict, lang: Lang) -> String {
@@ -525,20 +552,24 @@ fn actions(facts: &Facts, input: &Input) -> Vec<Action> {
     if facts.verdict == Some(Verdict::SlowOnPurpose) {
         actions.extend(power.and_then(|p| power::faster_profile(p, lang)));
     }
+    // Before anything is cleaned or replaced, because the next test may find nothing.
+    let place = if facts.started_hot().is_some() { 0 } else { actions.len() };
     let label = if facts.test.is_some() {
         lang.t("Test again", "Tes ulang")
     } else {
         lang.t("Start the load test", "Mulai tes beban")
     };
-    actions.push(Action {
+    let test = Action {
         label: label.to_string(),
         hint: lang.t("30 seconds", "30 detik").to_string(),
         kind: ActionKind::StressTest,
-    });
+    };
+    actions.insert(place, test);
     actions
 }
 
-fn measurements(facts: &Facts, cpu: &Cpu, lang: Lang) -> Vec<Measurement> {
+fn measurements(facts: &Facts, cpu: &Cpu, input: &Input) -> Vec<Measurement> {
+    let lang = input.lang;
     let mut all = Vec::new();
     if let Some((entry, max)) = facts.test {
         let limit = degrees(HOT, lang);
@@ -556,7 +587,7 @@ fn measurements(facts: &Facts, cpu: &Cpu, lang: Lang) -> Vec<Measurement> {
             all.push(Measurement::new(name, format!("{} W", lang.num(watts, 0)), ""));
         }
         // All of these are from one test. Its day stands next to the last one, if there is room.
-        let day = lang.day(&entry.ts);
+        let day = input.day(&entry.ts);
         match all.last_mut().filter(|last| last.note.is_empty()) {
             Some(last) => last.note = lang.t(format!("tested on {day}"), format!("dites {day}")),
             None => all.push(Measurement::new(lang.t("Last tested", "Terakhir dites"), day, "")),
@@ -628,6 +659,14 @@ fn time(minutes: f64, lang: Lang) -> String {
     let digits = usize::from(tenths < 100.0 && tenths % 10.0 != 0.0);
     let unit = lang.t(if tenths == 10.0 { "hour" } else { "hours" }, "jam");
     format!("{} {unit}", lang.num(minutes / 60.0, digits))
+}
+
+/// The same in the list, where it stands alone: "slowed 42 min", "slowed 3.4 h".
+fn slowed_for(minutes: f64, lang: Lang) -> String {
+    let time = time(minutes, lang);
+    let (number, _) = time.split_once(' ').unwrap_or((&time, ""));
+    let unit = if minutes.round() < 60.0 { lang.t("min", "mnt") } else { lang.t("h", "jam") };
+    lang.t(format!("slowed {number} {unit}"), format!("lambat {number} {unit}"))
 }
 
 #[cfg(test)]
@@ -852,7 +891,7 @@ mod tests {
     #[test]
     fn a_held_back_cpu_is_explained_with_both_speeds() {
         let check = after_test(stuck(json!({})));
-        assert_eq!((check.value.as_str(), check.meter), ("400 MHz", None));
+        assert_eq!((check.value.as_str(), check.meter), ("only 400 MHz", None));
         let text = "The CPU ran at only 400 MHz under load, although it should reach at least 2,700 MHz.";
         assert!(check.detail.text.starts_with(text), "{}", check.detail.text);
         assert_eq!(labels(&check), ["Find out what holds the CPU back", "Test again"]);
@@ -862,6 +901,44 @@ mod tests {
         // Without a guaranteed speed it promises only what it judges by.
         let amd = after_test(stuck(json!({"base_mhz": null})));
         assert!(amd.detail.text.contains("at least 1,125 MHz"), "{}", amd.detail.text);
+    }
+
+    #[test]
+    fn a_test_that_started_hot_is_repeated_before_anything_else() {
+        let after = |start: f64, edit: Value| {
+            let mut test = json!({"start_temp_c": start, "max_temp_c": 97, "start_mhz": 4000,
+                "avg_mhz_late": 3000, "throttle_events": 900});
+            test.as_object_mut().unwrap().extend(edit.as_object().unwrap().clone());
+            after_test(test)
+        };
+        let warning = "already at 92°C before the test, so the result may look worse than it is.";
+        let hot = after(92.0, json!({}));
+        assert_eq!((hot.level, &*hot.sentence), HOT_AT_WORK);
+        assert!(hot.detail.text.contains(warning), "{}", hot.detail.text);
+        let first = "Use the Balanced power profile";
+        let others = [first, "Clean the dust from the fans", "Replace the thermal paste"];
+        assert_eq!(labels(&hot), [&["Test again"][..], &others].concat());
+        let cool = after(89.0, json!({}));
+        assert!(!cool.detail.text.contains("before the test"), "{}", cool.detail.text);
+        assert_eq!(labels(&cool), [&others[..], &["Test again"]].concat());
+        // This one says it in its own words already.
+        let unclear = after(92.0, json!({"start_mhz": null, "throttle_events": null})).detail.text;
+        assert!(unclear.contains("already hot at the start") && !unclear.contains("worse"), "{unclear}");
+        // Not slow because of heat, so a cooler start would change nothing.
+        let held_back = after_test(stuck(json!({"start_temp_c": 92})));
+        assert!(!held_back.detail.text.contains("before the test"), "{}", held_back.detail.text);
+        assert_eq!(labels(&held_back)[1], "Test again");
+    }
+
+    #[test]
+    fn a_test_of_last_year_is_dated_with_its_year() {
+        let note = |day| {
+            let test = json!({"max_temp_c": 95, "avg_w": 47});
+            let check = line(&sample(), &[entry(day, "stress", test)], "cooling");
+            measured(&check, "Power under load").unwrap().note.clone()
+        };
+        assert_eq!(note("2026-12-09"), "tested on 9 Dec");
+        assert_eq!(note("2025-12-09"), "tested on 9 Dec 2025");
     }
 
     /// The sample laptop, slowed down by heat for this long.
@@ -880,7 +957,10 @@ mod tests {
         assert_eq!(sentence(&slowed_for(9.9, 60.0)), nothing, "too short");
         assert_eq!(sentence(&slowed_for(10.0, 1001.0)), nothing, "too seldom");
         let check = line(&slowed_for(202.0, 2009.0), &[], "cooling");
-        assert_eq!((check.level, check.value.as_str(), check.meter), (Level::Attention, "3.4 hours", None));
+        assert_eq!(
+            (check.level, check.value.as_str(), check.meter),
+            (Level::Attention, "slowed 3.4 h", None)
+        );
         assert!(check.detail.text.contains("for 3.4 hours since the laptop was started"));
         assert!(!check.detail.text.contains("test"), "{}", check.detail.text);
         let actions = [
@@ -1174,7 +1254,7 @@ mod tests {
         };
         let held_back = line(&sample(), &history, "cooling");
         let (level, sentence, value, text) = shown(std::slice::from_ref(&held_back), &data);
-        assert_eq!((level, &*sentence, &*value), (DAILY.0, DAILY.1, "3.4 hours"));
+        assert_eq!((level, &*sentence, &*value), (DAILY.0, DAILY.1, "slowed 3.4 h"));
         assert!(text.ends_with(" You already know: held back, but not by heat."), "{text}");
         // What is known is still explained.
         assert!(text.contains("The CPU ran at only 1,400 MHz under load"), "{text}");

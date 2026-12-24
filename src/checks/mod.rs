@@ -4,7 +4,7 @@
 use chrono::{Local, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 
-use crate::history::Entry;
+use crate::history::{self, Entry};
 use crate::known::{self, Known};
 use crate::lang::Lang;
 use crate::model::{Battery, Data, Power, Release};
@@ -19,7 +19,7 @@ mod power;
 mod release;
 mod updates;
 
-pub(crate) use cooling::{slow_test, slowed_by_heat, too_slow};
+pub(crate) use cooling::{slow_test, slowed_by_heat, started_hot, too_slow};
 /// Where the lines of the Health page start to warn. The History page draws the same limits.
 pub(crate) use {
     battery::WORN as BATTERY_LIMIT, cooling::HOT as HEAT_LIMIT, disk::FILLING_UP as DISK_LIMIT,
@@ -148,7 +148,9 @@ pub enum ActionKind {
 pub enum Setting {
     BalancedProfile,
     BalancedOnCharger,
+    /// Stop charging at 80%, and charge until it is full again.
     ChargeLimit,
+    FullCharge,
 }
 
 /// Steps that change a setting, and what they did in words.
@@ -198,7 +200,8 @@ pub fn change(setting: Setting, power: &Power, battery: &Battery, lang: Lang) ->
     match setting {
         Setting::BalancedProfile => power::to_balanced(power, lang),
         Setting::BalancedOnCharger => Some(power::to_balanced_on_charger(power, lang)),
-        Setting::ChargeLimit => battery::to_gentle_limit(battery, lang),
+        Setting::ChargeLimit => battery::to_limit(battery, battery::GENTLE_LIMIT, lang),
+        Setting::FullCharge => battery::to_limit(battery, battery::FULL, lang),
     }
 }
 
@@ -218,11 +221,20 @@ struct Input<'a> {
     now: NaiveDateTime,
 }
 
+impl Input<'_> {
+    /// "9 Dec", with its year when it isn't the last 9 December.
+    fn day(&self, iso: &str) -> String {
+        let day = iso.get(..10).and_then(|day| day.parse().ok());
+        day.map_or_else(|| self.lang.day(iso), |day| history::day_text(day, self.now.date(), self.lang))
+    }
+}
+
 fn evaluate_at(data: &Data, history: &[Entry], known: &Known, lang: Lang, now: NaiveDateTime) -> Vec<Check> {
-    let mut checks = apply_rules(&Input { data, history, lang, now });
+    let input = Input { data, history, lang, now };
+    let mut checks = apply_rules(&input);
     checks.retain(|check| !check.silent);
     for check in &mut checks {
-        check.leave_out(known, lang);
+        check.leave_out(known, &input);
     }
     checks.sort_by_key(|c| (c.level, !c.urgent));
     checks
@@ -234,16 +246,25 @@ pub fn solved(data: &Data, history: &[Entry], known: &Known) -> known::Edit {
     known.solved(&apply_rules(&Input { data, history, lang: Lang::En, now }))
 }
 
+/// The line that shows what came of an action when the line that offered it is gone.
+pub fn result_of(id: &str) -> Option<&'static str> {
+    match id {
+        "charge-limit" => Some("battery"),
+        "asus-power" => Some("power-profile"),
+        _ => None,
+    }
+}
+
 /// What the readings say, whatever the user has put aside.
 fn apply_rules(input: &Input) -> Vec<Check> {
     // Also the order of the lines within a level.
     let rules: [fn(&Input) -> Option<Check>; 15] = [
         cooling::cooling,
+        release::release,
         battery::battery,
         memory::memory,
         disk::disk,
         disk::ssd,
-        release::release,
         logs::wifi,
         logs::system,
         power::profile,
@@ -350,10 +371,11 @@ impl Check {
     }
 
     /// Show the first finding that the user doesn't know about. Without one the line goes to Known.
-    fn leave_out(&mut self, known: &Known, lang: Lang) {
+    fn leave_out(&mut self, known: &Known, input: &Input) {
+        let lang = input.lang;
         let note = |finding: &Finding| known.note(self.id, finding);
         let Some(open) = self.findings.iter().find(|finding| note(finding).is_none()).cloned() else {
-            if let Some(day) = self.findings.first().and_then(note).map(|note| lang.day(&note.day)) {
+            if let Some(day) = self.findings.first().and_then(note).map(|note| input.day(&note.day)) {
                 self.hide(&day, lang);
             }
             return;
@@ -615,6 +637,16 @@ mod tests {
         assert_eq!(ids, ["disk", "cooling", "battery"]);
     }
 
+    /// A laptop without security updates is a danger to its user, a worn battery is only a bother.
+    #[test]
+    fn the_end_of_support_comes_before_the_battery() {
+        let mut data = sample();
+        data.system.as_mut().unwrap().support.as_mut().unwrap().until = "2026-11-14".into();
+        let checks = evaluate_at(&data, &[old_stress()], &Known::default(), En, now());
+        let ids: Vec<_> = checks.iter().take(3).map(|c| c.id).collect();
+        assert_eq!(ids, ["cooling", "release", "battery"]);
+    }
+
     #[test]
     fn nothing_is_said_about_what_was_not_read() {
         assert_eq!(evaluate_at(&Data::default(), &[old_stress()], &Known::default(), En, now()), []);
@@ -684,6 +716,9 @@ mod tests {
         assert_eq!(all.last(), Some(&aside), "the last line of all");
         assert_eq!((aside.level, &aside.sentence, &aside.value), (Level::Known, &open.sentence, &open.value));
         assert!(aside.detail.text.contains("You put this aside on 24 Dec."), "{}", aside.detail.text);
+        let next_year = now() + chrono::TimeDelta::days(365);
+        let later = battery(&evaluate_at(&data, &[], &known, En, next_year)).detail.text;
+        assert!(later.contains("You put this aside on 24 Dec 2026."), "{later}");
         let last = aside.detail.actions.last().unwrap();
         assert_eq!(last.kind, ActionKind::BringBack("battery"));
         // Everything else that can be done about it stays.
@@ -1084,6 +1119,7 @@ mod tests {
         }
         // The day of the last security updates, and the one of the normal support.
         for (until, normal) in [
+            ("2025-05-31", None),
             ("2026-07-09", None),
             ("2026-12-24", None),
             ("2026-12-25", None),

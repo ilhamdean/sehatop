@@ -14,17 +14,19 @@ use crate::util::tilde;
 
 impl App {
     /// The same for a number key, Enter and a click. An action that is out of view only comes into
-    /// view: nothing runs before the user could see what it is.
+    /// view, and one that a key finds in the place of another is only selected: nothing runs before
+    /// the user could see what it is.
     pub fn run_action(&mut self, index: usize, area: Rect) -> Vec<Effect> {
         let lang = self.lang;
         let Some(check) = self.selected_check() else { return Vec::new() };
         let Some(action) = check.detail.actions.get(index).cloned() else { return Vec::new() };
         let list = detail::list(check, lang, area);
         let seen = list.shows(self.pane.at, index);
+        let chosen = !std::mem::take(&mut self.pane.moved);
         self.pane.at = if seen { list.pick(self.pane.at, index) } else { list.reveal(self.pane.at, index) };
         self.pane.entered = true;
         self.selected.pin(&self.check_ids());
-        if !seen {
+        if !(seen && chosen) {
             return Vec::new();
         }
         self.message = None;
@@ -144,9 +146,11 @@ mod tests {
 
     use super::super::app::Event;
     use super::super::drawn::Click;
-    use super::super::fixtures::{app, bar, checks, click, key, lines, open, release, render, with_checks};
+    use super::super::fixtures::{
+        app, bar, checks, click, footer, key, lines, open, pane, release, render, with_checks,
+    };
     use super::*;
-    use crate::checks::{Check, Level, Setting, TakeBack};
+    use crate::checks::{Action, Check, Level, Setting, TakeBack};
     use crate::clean::ScanEvent;
     use crate::known::Known;
     use crate::lang::Lang::{En, Id};
@@ -227,9 +231,128 @@ mod tests {
 
     /// The lines of a laptop with a worn battery, as the rules make them.
     fn evaluated(known: &Known) -> Vec<Check> {
+        with_limit(60.0, known)
+    }
+
+    fn with_limit(charge_limit: f64, known: &Known) -> Vec<Check> {
         let mut data = model::sample();
         data.cpu = None;
+        data.battery.as_mut().unwrap().charge_limit = Some(charge_limit);
         crate::checks::evaluate(&data, &[], known, En)
+    }
+
+    /// The row of the pane with the selection, which has another background than the title.
+    fn marked(a: &mut App) -> Option<String> {
+        let rows = pane(a, 113, 33);
+        let area = a.layout().pane();
+        let buffer = render(a, 113, 33);
+        let background = |y: usize| buffer[(area.x, area.y + y as u16)].bg;
+        (1..rows.len()).find(|y| background(*y) != background(0)).map(|y| rows[y].clone())
+    }
+
+    #[test]
+    fn after_a_change_the_result_is_selected_and_the_same_key_does_nothing_new() {
+        for (w, h) in [(80, 24), (113, 33)] {
+            let mut a = with_checks(app(En), with_limit(100.0, &Known::default()));
+            a.resize(w, h);
+            open(&mut a, "charge-limit");
+            assert_eq!(key(&mut a, KeyCode::Char('1')), [Effect::Apply(Setting::ChargeLimit)]);
+            a.on_event(Event::Applied(Ok("The charge limit changed.".into()), None));
+            a.set_checks(with_limit(80.0, &Known::default()), String::new());
+            assert_eq!(selected(&a).0, "battery");
+            // Its guide would open now, and with a new battery it would charge to 100% again.
+            assert!(key(&mut a, KeyCode::Char('1')).is_empty() && a.pane.guide.is_none());
+        }
+        // In the wide window it is marked now, so the next one means it.
+        let mut a = with_checks(app(En), with_limit(100.0, &Known::default()));
+        a.resize(113, 33);
+        open(&mut a, "charge-limit");
+        a.set_checks(with_limit(80.0, &Known::default()), String::new());
+        key(&mut a, KeyCode::Char('2'));
+        assert!(marked(&mut a).unwrap().contains("Charge to 100% again"));
+        assert_eq!(key(&mut a, KeyCode::Char('2')), [Effect::Apply(Setting::FullCharge)]);
+    }
+
+    #[test]
+    fn a_line_without_a_result_leaves_the_selection_in_its_place() {
+        let mut a = with_checks(app(En), checks());
+        a.resize(113, 33);
+        open(&mut a, "power");
+        let mut list = checks();
+        list.retain(|check| check.id != "power");
+        a.set_checks(list, String::new());
+        assert_eq!(selected(&a).0, "boot");
+        assert!(key(&mut a, KeyCode::Char('1')).is_empty() && a.dialog.is_none());
+        key(&mut a, KeyCode::Char('1'));
+        assert!(a.dialog.is_some());
+        // Somebody who goes there, or points at it, means it.
+        let ways: [fn(&mut App) -> Vec<Effect>; 2] = [
+            |a| {
+                key(a, KeyCode::Down);
+                key(a, KeyCode::Up);
+                key(a, KeyCode::Char('1'))
+            },
+            |a| click(a, Click::Action(0)),
+        ];
+        for way in ways {
+            let mut a = with_checks(app(En), checks());
+            a.resize(113, 33);
+            open(&mut a, "power");
+            let mut list = checks();
+            list.retain(|check| check.id != "power");
+            a.set_checks(list, String::new());
+            way(&mut a);
+            assert!(a.dialog.is_some());
+        }
+    }
+
+    #[test]
+    fn enter_never_puts_a_line_aside_that_only_lost_its_action() {
+        let known = Known::default();
+        let mut found = evaluated(&known);
+        let battery = found.iter().position(|check| check.id == "battery").unwrap();
+        let aside = found[battery].detail.actions.pop().unwrap();
+        let guide = found[battery].detail.actions[0].clone();
+        let update = Action {
+            label: "Update sehatop to 0.4.1".into(),
+            hint: String::new(),
+            kind: ActionKind::UpdateSehatop(release()),
+        };
+        let mut with_actions = |actions: &[&Action]| {
+            found[battery].detail.actions = actions.iter().map(|action| (*action).clone()).collect();
+            found.clone()
+        };
+        let before = with_actions(&[&guide, &update, &aside]);
+        // The first action is next, and not the one that takes its place. Enter only marks it.
+        let after = with_actions(&[&guide, &aside]);
+        for first in [KeyCode::Enter, KeyCode::Up] {
+            let mut a = with_checks(app(En), before.clone());
+            a.resize(113, 33);
+            open(&mut a, "battery");
+            key(&mut a, KeyCode::Down);
+            a.set_checks(after.clone(), String::new());
+            assert!(marked(&mut a).unwrap().contains("Replace the battery"));
+            assert!(key(&mut a, first).is_empty() && a.pane.guide.is_none());
+            assert!(marked(&mut a).unwrap().contains("Replace the battery"));
+            key(&mut a, KeyCode::Enter);
+            assert!(a.pane.guide.is_some());
+        }
+        // Nothing but "I know about this" is left, or there was nothing else. It isn't marked.
+        for before in [before, with_actions(&[&aside])] {
+            let mut a = with_checks(app(En), before);
+            a.resize(113, 33);
+            open(&mut a, "battery");
+            a.set_checks(with_actions(&[&aside]), String::new());
+            for _ in 0..2 {
+                assert_eq!(marked(&mut a), None);
+                assert!(!footer(&mut a, 113, 33).contains("Enter"));
+                key(&mut a, KeyCode::Esc);
+                key(&mut a, KeyCode::Enter);
+            }
+            assert!(key(&mut a, KeyCode::Enter).is_empty());
+            assert!(marked(&mut a).unwrap().contains("I know about this"));
+            assert_eq!(key(&mut a, KeyCode::Enter), [Effect::PutAside("battery", None)]);
+        }
     }
 
     fn selected(a: &App) -> (&'static str, Level) {

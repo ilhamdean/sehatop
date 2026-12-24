@@ -305,8 +305,8 @@ fn ssd_result(checks: &[&Entry], last: &Entry, disk: &Disk, input: &Input) -> Ch
     if check.findings.is_empty() {
         check.detail.actions.push(speed_test(lang));
     }
-    check.detail.measurements = ssd_measurements(checks, last, left, lang);
-    let checked = if disk.smart.is_some() { lang.t("today", "hari ini").into() } else { lang.day(&last.ts) };
+    check.detail.measurements = ssd_measurements(checks, last, left, input);
+    let checked = if disk.smart.is_some() { lang.t("today", "hari ini").into() } else { input.day(&last.ts) };
     let name = lang.t("Last checked", "Terakhir dicek");
     check.detail.measurements.push(Measurement::new(name, checked, ""));
     check
@@ -508,7 +508,8 @@ fn ssd_text(problems: &[Problem], used: Option<f64>, pace: Option<&Pace>, lang: 
     parts.join(" ")
 }
 
-fn ssd_measurements(checks: &[&Entry], last: &Entry, left: Option<f64>, lang: Lang) -> Vec<Measurement> {
+fn ssd_measurements(checks: &[&Entry], last: &Entry, left: Option<f64>, input: &Input) -> Vec<Measurement> {
+    let lang = input.lang;
     let count = |key: &str| last.num(key).map(|n| lang.num(n, 0));
     let mut all = Vec::new();
     if let Some(used) = last.num("percentage_used") {
@@ -536,16 +537,17 @@ fn ssd_measurements(checks: &[&Entry], last: &Entry, left: Option<f64>, lang: La
     }
     if let Some(total) = count("unsafe_shutdowns") {
         let name = lang.t("Sudden power losses", "Mati mendadak");
-        all.push(Measurement::new(name, total, more_shutdowns(checks, lang).unwrap_or_default()));
+        all.push(Measurement::new(name, total, more_shutdowns(checks, input).unwrap_or_default()));
     }
     all
 }
 
 /// "3 more since 8 Dec", when the count went up since the check before.
-fn more_shutdowns(checks: &[&Entry], lang: Lang) -> Option<String> {
+fn more_shutdowns(checks: &[&Entry], input: &Input) -> Option<String> {
+    let lang = input.lang;
     let [.., before, last] = checks else { return None };
     let more = last.num("unsafe_shutdowns")? - before.num("unsafe_shutdowns")?;
-    let (n, day) = (lang.num(more, 0), lang.day(&before.ts));
+    let (n, day) = (lang.num(more, 0), input.day(&before.ts));
     (more > 0.0).then(|| lang.t(format!("{n} more since {day}"), format!("tambah {n} sejak {day}")))
 }
 
@@ -736,6 +738,15 @@ mod tests {
         assert_eq!((check.level, &*check.value), (Level::Good, "25% worn"));
         assert_eq!(measured(&check, "At this pace"), None);
         assert_eq!(measured(&check, "Sudden power losses").unwrap().note, "");
+    }
+
+    #[test]
+    fn a_health_of_last_year_is_dated_with_its_year() {
+        let old =
+            |day, losses| entry(day, "smart", json!({"percentage_used": 4, "unsafe_shutdowns": losses}));
+        let check = line(&with(|_| ()), &[old("2025-10-08", 3), old("2025-11-14", 5)], "ssd");
+        assert_eq!(measured(&check, "Last checked").unwrap().value, "14 Nov 2025");
+        assert_eq!(measured(&check, "Sudden power losses").unwrap().note, "2 more since 8 Oct 2025");
     }
 
     /// The app saves the live health while the page may be open.

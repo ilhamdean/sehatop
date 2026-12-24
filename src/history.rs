@@ -613,7 +613,7 @@ impl Topic {
 }
 
 /// "12 Dec", with its year when it isn't the last 12 December.
-fn day_text(day: NaiveDate, today: NaiveDate, lang: Lang) -> String {
+pub(crate) fn day_text(day: NaiveDate, today: NaiveDate, lang: Lang) -> String {
     let short = lang.day(&day.to_string());
     if (today - day).num_days() > OTHER_YEAR_DAYS { format!("{short} {}", day.year()) } else { short }
 }
