@@ -55,10 +55,15 @@ fn words(command: &str, lang: Lang) -> (String, &'static str) {
         )
     } else if has("charge_control_end_threshold") {
         let limit = command.split_whitespace().nth(1).unwrap_or_default();
-        let done = lang.t(
-            format!("The charge limit is {limit}% now. Most laptops forget it after a restart."),
-            format!("Batas isi daya sekarang {limit}%. Di kebanyakan laptop ini hilang setelah restart."),
-        );
+        // Without a limit there is nothing to forget.
+        let done = if limit == "100" {
+            lang.t("The battery is charged to 100% again.", "Baterai diisi sampai 100% lagi.").to_string()
+        } else {
+            lang.t(
+                format!("The charge limit is {limit}% now. Most laptops forget it after a restart."),
+                format!("Batas isi daya sekarang {limit}%. Di kebanyakan laptop ini hilang setelah restart."),
+            )
+        };
         return (done, lang.t("The charge limit was not changed.", "Batas isi daya tidak berubah."));
     } else if has("asusd.ron") {
         (
@@ -185,6 +190,6 @@ mod tests {
         assert_eq!(ending(trim, En), Err("TRIM is still off. The command did not finish.".into()));
         assert_eq!(ending("true", En), Err("The command did not finish.".into()));
         let limit = "echo 100 | sudo tee /sys/class/power_supply/BAT*/charge_control_end_threshold";
-        assert!(of_command(limit, Ok(()), Id).unwrap().starts_with("Batas isi daya sekarang 100%."));
+        assert_eq!(of_command(limit, Ok(()), Id), Ok("Baterai diisi sampai 100% lagi.".into()));
     }
 }

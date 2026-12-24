@@ -3,6 +3,7 @@
 use chrono::{Datelike, NaiveDate};
 
 use super::{Action, Check, Input, Level, Measurement};
+use crate::history;
 use crate::lang::Lang;
 use crate::model::UpgradeTool;
 
@@ -43,7 +44,8 @@ pub(super) fn release(input: &Input) -> Option<Check> {
     let os = input.data.system.as_ref().and_then(|s| s.os.as_deref());
     let system = os.unwrap_or(lang.t("This version of Linux", "Versi Linux ini"));
     let last = full_day(supported.last, lang);
-    let (level, sentence, reason, text) = if supported.over() {
+    let day = short_day(supported.last, input);
+    let (level, sentence, value, reason, text) = if supported.over() {
         let text = lang.t(
             format!(
                 "{system} got its last security updates on {last}. Holes that are found now stay open, so \
@@ -55,8 +57,10 @@ pub(super) fn release(input: &Input) -> Option<Check> {
                  yang lebih baru."
             ),
         );
-        let sentence = lang.t("No more security updates", "Tidak dapat pembaruan keamanan");
-        (Level::Attention, sentence, "ended", text)
+        // Short enough for the smallest window, where a longer one would lose its last word.
+        let sentence = lang.t("Support has ended", "Dukungan berakhir");
+        let value = lang.t(format!("ended {day}"), format!("habis {day}"));
+        (Level::Attention, sentence, value, "ended", text)
     } else {
         let text = lang.t(
             format!(
@@ -68,10 +72,11 @@ pub(super) fn release(input: &Input) -> Option<Check> {
                  tidak ditutup lagi. Pindah ke versi yang lebih baru sebelum tanggal itu."
             ),
         );
-        let sentence = lang.t("Security updates end soon", "Sebentar lagi tanpa pembaruan");
-        (Level::Suggestion, sentence, "ends-soon", text)
+        let sentence = lang.t("Support ends soon", "Dukungan akan habis");
+        let value = lang.t(format!("until {day}"), format!("sampai {day}"));
+        (Level::Suggestion, sentence, value, "ends-soon", text)
     };
-    let mut check = Check::new("release", level, lang.t("Linux version", "Versi Linux"), sentence, &last);
+    let mut check = Check::new("release", level, lang.t("Linux version", "Versi Linux"), sentence, value);
     // Another version has another last day, so a note about this one never hides the next.
     check.only(reason, vec![(f64::from(supported.last.num_days_from_ce()), 1.0)]);
     check.detail.text = text;
@@ -90,6 +95,17 @@ pub(super) fn release(input: &Input) -> Option<Check> {
     Some(check)
 }
 
+/// "14 Nov", or "Nov 2025" when that is long ago: the list has no room for the day as well.
+fn short_day(day: NaiveDate, input: &Input) -> String {
+    let short = history::day_text(day, input.now.date(), input.lang);
+    if short == full_day(day, input.lang) { month(&short) } else { short }
+}
+
+/// "May 2029" of "31 May 2029"
+fn month(day: &str) -> String {
+    day.split_once(' ').map_or(day, |(_, month)| month).to_string()
+}
+
 /// "31 May 2029"
 fn full_day(day: NaiveDate, lang: Lang) -> String {
     format!("{} {}", lang.day(&day.to_string()), day.year())
@@ -97,8 +113,7 @@ fn full_day(day: NaiveDate, lang: Lang) -> String {
 
 /// The row on the page about updates: "until May 2029".
 pub(super) fn measurement(supported: &Supported, lang: Lang) -> Measurement {
-    let day = full_day(supported.last, lang);
-    let month = day.split_once(' ').map_or(day.as_str(), |(_, month)| month);
+    let month = month(&full_day(supported.last, lang));
     let value = if supported.over() {
         lang.t(format!("ended in {month}"), format!("berakhir {month}"))
     } else {
@@ -218,14 +233,24 @@ mod tests {
     #[test]
     fn the_line_names_the_day() {
         let check = line(&with("2026-07-09", |_| ()), &[], "release");
-        assert_eq!((&*check.name, &*check.sentence), ("Linux version", "No more security updates"));
-        assert_eq!(check.value, "9 Jul 2026");
+        assert_eq!((&*check.name, &*check.sentence), ("Linux version", "Support has ended"));
+        assert_eq!(check.value, "ended 9 Jul");
         assert!(
             check.detail.text.starts_with("Pop!_OS 24.04 LTS got its last security updates on 9 Jul 2026.")
         );
         let check = find(&with("2027-01-15", |_| ()), &[], Id, "release").unwrap();
-        assert_eq!((&*check.name, &*check.sentence), ("Versi Linux", "Sebentar lagi tanpa pembaruan"));
+        assert_eq!((&*check.name, &*check.sentence), ("Versi Linux", "Dukungan akan habis"));
+        assert_eq!(check.value, "sampai 15 Jan");
         assert_eq!(measured(&check, "Pembaruan terakhir").unwrap().note, "22 hari lagi");
+    }
+
+    #[test]
+    fn the_end_of_support_long_ago_is_named_with_its_year() {
+        let data = with("2025-11-14", |_| ());
+        let value = |lang| find(&data, &[], lang, "release").unwrap().value;
+        assert_eq!([value(En), value(Id)], ["ended Nov 2025", "habis Nov 2025"]);
+        let check = line(&data, &[], "release");
+        assert_eq!(measured(&check, "Last security updates").unwrap().value, "14 Nov 2025");
     }
 
     #[test]

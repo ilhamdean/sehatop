@@ -248,17 +248,8 @@ pub fn verdict(result: &StressResult, lang: Lang) -> String {
     if let Some(slow) = checks::too_slow(result, lang) {
         return format!("{heat}. {slow}");
     }
-    if let Some(start) = result.start_temp_c.filter(|t| *t >= HOT_C).map(|t| lang.num(t, 0)) {
-        return lang.t(
-            format!(
-                "The CPU was already at {start}°C before the test, so the result may look worse than it is. \
-                 Close heavy programs, let the laptop cool down, then test again."
-            ),
-            format!(
-                "CPU sudah {start}°C sebelum tes, jadi hasilnya bisa terlihat lebih buruk dari yang \
-                 sebenarnya. Tutup program yang berat, tunggu laptop dingin, lalu tes lagi."
-            ),
-        );
+    if let Some(start) = result.start_temp_c.filter(|t| *t >= HOT_C) {
+        return checks::started_hot(start, lang);
     }
     let by_heat = checks::slowed_by_heat(result);
     let lost_speed = |(from, to): &(f64, f64)| (from - to) / from >= LOST_SPEED;

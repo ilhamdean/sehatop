@@ -19,7 +19,7 @@ use super::selection::Selection;
 use super::test_run::TestRun;
 use super::theme::Theme;
 use crate::bench::{Sample, Speed, StressResult};
-use crate::checks::{Action, Check, Setting, TakeBack};
+use crate::checks::{self, Action, ActionKind, Check, Setting, TakeBack};
 use crate::clean::{CleanEvent, Item, ScanEvent};
 use crate::history::{Entry, Trend};
 use crate::known::Edit;
@@ -265,9 +265,11 @@ impl App {
             (app.selected_check().map(|check| check.id), health::row_of(&app.checks, index))
         };
         let (id, row) = place(self);
-        let action = self.selected_action().map(|a| a.label.clone());
+        let chosen = self.selected.pinned();
+        let action = self.selected_action().cloned();
         self.checks = checks;
         self.headline = headline;
+        self.go_to_result(id);
         self.selected.follow(&self.check_ids());
         if !self.checking() {
             // The first line is only a guess until everything is in. From then on the user reads.
@@ -276,29 +278,46 @@ impl App {
         let (now, new_row) = place(self);
         self.selected.shift(row, new_row);
         if now == id {
-            self.follow_action(action.as_deref());
+            self.follow_action(action.as_ref());
         } else {
             // A guide can still be read to its end.
-            self.pane = Pane { guide: self.pane.guide.take(), ..Pane::default() };
+            self.pane = Pane { guide: self.pane.guide.take(), moved: chosen, ..Pane::default() };
             self.focus = Focus::List;
             self.close_question();
         }
         self.dirty = true;
     }
 
-    fn selected_action(&self) -> Option<&Action> {
+    /// A setting that is right now may need no line any more. Then what came of it is on another one.
+    fn go_to_result(&mut self, selected: Option<&'static str>) {
+        let ids = self.check_ids();
+        let Some(id) = selected.filter(|id| self.selected.pinned() && !ids.contains(id)) else { return };
+        if let Some(line) = checks::result_of(id).and_then(|id| ids.iter().position(|i| *i == id)) {
+            self.selected.go(&ids, self.selected.at(&ids).with_line(line));
+        }
+    }
+
+    pub fn selected_action(&self) -> Option<&Action> {
         self.selected_check()?.detail.actions.get(self.pane.at.line)
     }
 
-    /// Stay on this action while others come and go around it. If it is gone, a question about it
-    /// makes no sense any more.
-    fn follow_action(&mut self, label: Option<&str>) {
+    /// Stay on this action while others come and go around it. If it is gone, the first one is next,
+    /// and a question about it makes no sense any more.
+    fn follow_action(&mut self, before: Option<&Action>) {
         let Some(check) = self.selected_check() else { return };
         let actions = &check.detail.actions;
-        let at = actions.iter().position(|a| Some(a.label.as_str()) == label);
-        let last = actions.len().saturating_sub(1);
+        // "Show it as a finding again" takes the place of "I know about this". The other way round,
+        // one more Enter would hide the line again.
+        let same = |now: &Action, before: &Action| {
+            let kinds = (&before.kind, &now.kind);
+            now.label == before.label || matches!(kinds, (ActionKind::PutAside(_), ActionKind::BringBack(_)))
+        };
+        let before = before.filter(|_| !self.pane.moved);
+        let at = before.and_then(|before| actions.iter().position(|now| same(now, before)));
+        let another = at.is_none() && !actions.is_empty() && (before.is_some() || self.pane.moved);
         if self.pane.entered {
-            self.pane.at.line = at.unwrap_or(self.pane.at.line.min(last));
+            self.pane.at.line = at.unwrap_or(0);
+            self.pane.moved = another;
         }
         if at.is_none() {
             self.close_question();

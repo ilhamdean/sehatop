@@ -53,8 +53,10 @@ impl Known {
     pub fn solved(&self, checks: &[Check]) -> Edit {
         let is_gone = |note: &&String| {
             let Some((id, reason)) = note.split_once('/') else { return false };
+            // "failed" stands for "failed/cups.service" and all the others.
+            let kind = reason.split_once('/').map_or(reason, |(kind, _)| kind);
             checks.iter().filter(|check| check.id == id && check.level != Level::NotChecked).any(|check| {
-                !check.not_ruled_out.contains(&reason) && check.findings.iter().all(|f| f.reason != reason)
+                !check.not_ruled_out.contains(&kind) && check.findings.iter().all(|f| f.reason != reason)
             })
         };
         self.0.keys().filter(is_gone).map(|note| (note.clone(), None)).collect()

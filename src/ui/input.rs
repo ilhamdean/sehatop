@@ -16,6 +16,7 @@ use super::health;
 use super::layout::{Focus, Layout};
 use super::message::Tone;
 use super::scroll::At;
+use crate::checks::ActionKind;
 
 /// Rows for one step of the wheel.
 const WHEEL: isize = 3;
@@ -152,6 +153,9 @@ impl App {
     fn enter_pane(&mut self) {
         if !self.checks.is_empty() {
             self.selected.pin(&self.check_ids());
+            // A line with nothing else to do must not wait for one more Enter to be hidden.
+            let hides = matches!(self.selected_action().map(|a| &a.kind), Some(ActionKind::PutAside(_)));
+            self.pane.moved = hides && (self.pane.moved || !self.pane.entered);
             self.pane.entered = true;
             self.focus = Focus::Pane;
         }
@@ -174,6 +178,7 @@ impl App {
                 return self.run_action(c as usize - '1' as usize, layout.pane());
             }
             code => {
+                self.pane.moved = false;
                 if let Some(check) = self.selected_check() {
                     let list = detail::list(check, self.lang, layout.pane());
                     self.pane.at = list.step(code, self.pane.at);
@@ -294,7 +299,11 @@ impl App {
         self.settle_message(false);
         match (click, self.page) {
             (Click::Page(page), now) if page != now => return self.go(page),
-            (Click::Action(index), _) => return self.run_action(index, layout.pane()),
+            (Click::Action(index), _) => {
+                // Whoever points at an action has seen it.
+                self.pane.moved = false;
+                return self.run_action(index, layout.pane());
+            }
             (Click::Line(index), Page::Health) => self.click_check(index, &layout),
             (Click::Line(index), Page::CleanUp) => self.cleanup.select(index, &layout),
             (Click::Tick(index), _) => {

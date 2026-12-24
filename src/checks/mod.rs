@@ -4,7 +4,7 @@
 use chrono::{Local, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 
-use crate::history::Entry;
+use crate::history::{self, Entry};
 use crate::known::{self, Known};
 use crate::lang::Lang;
 use crate::model::{Battery, Data, Power, Release};
@@ -19,7 +19,7 @@ mod power;
 mod release;
 mod updates;
 
-pub(crate) use cooling::{slow_test, slowed_by_heat, too_slow};
+pub(crate) use cooling::{slow_test, slowed_by_heat, started_hot, too_slow};
 /// Where the lines of the Health page start to warn. The History page draws the same limits.
 pub(crate) use {
     battery::WORN as BATTERY_LIMIT, cooling::HOT as HEAT_LIMIT, disk::FILLING_UP as DISK_LIMIT,
@@ -65,6 +65,7 @@ pub struct Check {
     pub findings: Vec<Finding>,
     /// Reasons of findings that may be there all the same, because a reading for them is missing or
     /// says too little yet. What the user knows about them is kept until they are really gone.
+    /// "failed" stands for the reasons of all the services that failed.
     pub not_ruled_out: Vec<&'static str>,
     /// Nothing is wrong and nobody needs a line that says so. It is not shown, and only lets go what
     /// the user knew about an earlier problem.
@@ -148,7 +149,9 @@ pub enum ActionKind {
 pub enum Setting {
     BalancedProfile,
     BalancedOnCharger,
+    /// Stop charging at 80%, and charge until it is full again.
     ChargeLimit,
+    FullCharge,
 }
 
 /// Steps that change a setting, and what they did in words.
@@ -198,7 +201,8 @@ pub fn change(setting: Setting, power: &Power, battery: &Battery, lang: Lang) ->
     match setting {
         Setting::BalancedProfile => power::to_balanced(power, lang),
         Setting::BalancedOnCharger => Some(power::to_balanced_on_charger(power, lang)),
-        Setting::ChargeLimit => battery::to_gentle_limit(battery, lang),
+        Setting::ChargeLimit => battery::to_limit(battery, battery::GENTLE_LIMIT, lang),
+        Setting::FullCharge => battery::to_limit(battery, battery::FULL, lang),
     }
 }
 
@@ -218,11 +222,20 @@ struct Input<'a> {
     now: NaiveDateTime,
 }
 
+impl Input<'_> {
+    /// "9 Dec", with its year when it isn't the last 9 December.
+    fn day(&self, iso: &str) -> String {
+        let day = iso.get(..10).and_then(|day| day.parse().ok());
+        day.map_or_else(|| self.lang.day(iso), |day| history::day_text(day, self.now.date(), self.lang))
+    }
+}
+
 fn evaluate_at(data: &Data, history: &[Entry], known: &Known, lang: Lang, now: NaiveDateTime) -> Vec<Check> {
-    let mut checks = apply_rules(&Input { data, history, lang, now });
+    let input = Input { data, history, lang, now };
+    let mut checks = apply_rules(&input);
     checks.retain(|check| !check.silent);
     for check in &mut checks {
-        check.leave_out(known, lang);
+        check.leave_out(known, &input);
     }
     checks.sort_by_key(|c| (c.level, !c.urgent));
     checks
@@ -234,16 +247,25 @@ pub fn solved(data: &Data, history: &[Entry], known: &Known) -> known::Edit {
     known.solved(&apply_rules(&Input { data, history, lang: Lang::En, now }))
 }
 
+/// The line that shows what came of an action when the line that offered it is gone.
+pub fn result_of(id: &str) -> Option<&'static str> {
+    match id {
+        "charge-limit" => Some("battery"),
+        "asus-power" => Some("power-profile"),
+        _ => None,
+    }
+}
+
 /// What the readings say, whatever the user has put aside.
 fn apply_rules(input: &Input) -> Vec<Check> {
     // Also the order of the lines within a level.
     let rules: [fn(&Input) -> Option<Check>; 15] = [
         cooling::cooling,
+        release::release,
         battery::battery,
         memory::memory,
         disk::disk,
         disk::ssd,
-        release::release,
         logs::wifi,
         logs::system,
         power::profile,
@@ -350,10 +372,11 @@ impl Check {
     }
 
     /// Show the first finding that the user doesn't know about. Without one the line goes to Known.
-    fn leave_out(&mut self, known: &Known, lang: Lang) {
+    fn leave_out(&mut self, known: &Known, input: &Input) {
+        let lang = input.lang;
         let note = |finding: &Finding| known.note(self.id, finding);
         let Some(open) = self.findings.iter().find(|finding| note(finding).is_none()).cloned() else {
-            if let Some(day) = self.findings.first().and_then(note).map(|note| lang.day(&note.day)) {
+            if let Some(day) = self.findings.first().and_then(note).map(|note| input.day(&note.day)) {
                 self.hide(&day, lang);
             }
             return;
@@ -380,7 +403,7 @@ impl Check {
     fn offer_to_hide(&mut self, lang: Lang) {
         self.detail.actions.push(Action {
             label: lang.t("I know about this", "Aku sudah tahu").to_string(),
-            hint: lang.t("to the end until it worsens", "pindah ke akhir sampai memburuk").to_string(),
+            hint: lang.t("until it gets worse", "sampai memburuk").to_string(),
             kind: ActionKind::PutAside(self.id),
         });
     }
@@ -442,6 +465,11 @@ impl Action {
             kind: ActionKind::Guide { title: label.to_string(), steps },
         }
     }
+}
+
+/// In the place of a value, where the sentence speaks only for the smaller half.
+fn rest_not_read(lang: Lang) -> &'static str {
+    lang.t("rest not read", "sisanya belum")
 }
 
 /// The reasons for which this is true.
@@ -615,6 +643,16 @@ mod tests {
         assert_eq!(ids, ["disk", "cooling", "battery"]);
     }
 
+    /// A laptop without security updates is a danger to its user, a worn battery is only a bother.
+    #[test]
+    fn the_end_of_support_comes_before_the_battery() {
+        let mut data = sample();
+        data.system.as_mut().unwrap().support.as_mut().unwrap().until = "2026-11-14".into();
+        let checks = evaluate_at(&data, &[old_stress()], &Known::default(), En, now());
+        let ids: Vec<_> = checks.iter().take(3).map(|c| c.id).collect();
+        assert_eq!(ids, ["cooling", "release", "battery"]);
+    }
+
     #[test]
     fn nothing_is_said_about_what_was_not_read() {
         assert_eq!(evaluate_at(&Data::default(), &[old_stress()], &Known::default(), En, now()), []);
@@ -684,6 +722,9 @@ mod tests {
         assert_eq!(all.last(), Some(&aside), "the last line of all");
         assert_eq!((aside.level, &aside.sentence, &aside.value), (Level::Known, &open.sentence, &open.value));
         assert!(aside.detail.text.contains("You put this aside on 24 Dec."), "{}", aside.detail.text);
+        let next_year = now() + chrono::TimeDelta::days(365);
+        let later = battery(&evaluate_at(&data, &[], &known, En, next_year)).detail.text;
+        assert!(later.contains("You put this aside on 24 Dec 2026."), "{later}");
         let last = aside.detail.actions.last().unwrap();
         assert_eq!(last.kind, ActionKind::BringBack("battery"));
         // Everything else that can be done about it stays.
@@ -707,8 +748,38 @@ mod tests {
     fn a_note_waits_for_the_reading_it_is_about() {
         let forgets = |note, data: &Data| !testing::gone(data, &[], &Known::of(&[note])).is_empty();
         let ran_out = || testing::finding("memory", Level::Attention, "ran-out", None);
+        let failed = || testing::finding("system", Level::Attention, "failed/cups.service", None);
+        let waiting = || testing::finding("updates", Level::Suggestion, "waiting", None);
+        let updates = |packages, flatpak, has_flatpak| Data {
+            updates: Some(Updates { packages, flatpak, has_flatpak, ..Updates::default() }),
+            ..sample()
+        };
         assert!(forgets(ran_out(), &sample()));
         assert!(!forgets(ran_out(), &Data { logs: None, ..sample() }));
+
+        assert!(forgets(failed(), &sample()));
+        for unread in [
+            |logs: &mut Logs| logs.system_units_unread = true,
+            |logs: &mut Logs| logs.user_units_unread = true,
+            // With something else that is wrong, so the line is there as a finding.
+            |logs: &mut Logs| {
+                logs.system_units_unread = true;
+                logs.unclean_shutdowns = vec!["2026-12-20 01:02:03".into()];
+            },
+        ] {
+            let mut data = sample();
+            unread(data.logs.as_mut().unwrap());
+            assert!(!forgets(failed(), &data), "{:?}", data.logs);
+        }
+
+        assert!(forgets(waiting(), &updates(Some(0), Some(0), true)));
+        assert!(forgets(waiting(), &updates(Some(0), None, false)), "there is no Flatpak");
+        assert!(!forgets(waiting(), &updates(Some(0), None, true)));
+        assert!(!forgets(waiting(), &updates(None, Some(0), true)));
+        // A new sehatop is a finding, although the packages are still unread.
+        let mut data = updates(None, Some(0), true);
+        data.release = Some(Release { version: Version::parse("999.0.0").unwrap(), file: "/x".into() });
+        assert!(!forgets(waiting(), &data));
 
         let new_sehatop = || testing::finding("updates", Level::Suggestion, "sehatop", None);
         let mut data = sample();
@@ -1057,6 +1128,15 @@ mod tests {
                     (0..unclean).map(|i| format!("2026-12-{} 01:02:03", 10 + i)).collect();
             });
         }
+        for (system, user) in [(true, true), (true, false), (false, true)] {
+            for failed in [vec![], vec!["x@1-2.service".to_string(), "x@3-4.service".to_string()]] {
+                change(&|d| {
+                    let logs = d.logs.as_mut().unwrap();
+                    (logs.system_units_unread, logs.user_units_unread) = (system, user);
+                    logs.failed_units = failed.clone();
+                });
+            }
+        }
         change(&|d| d.logs = Some(Logs { has_wifi: true, ..Logs::default() }));
         for (packages, flatpak) in [
             (Some(0), Some(0)),
@@ -1068,7 +1148,9 @@ mod tests {
         ] {
             change(&|d| {
                 let packages_command = Some("sudo apt upgrade".into());
-                d.updates = Some(Updates { packages, packages_command, flatpak, held_back: Some(3) });
+                let has_flatpak = true;
+                let held_back = Some(3);
+                d.updates = Some(Updates { packages, packages_command, flatpak, has_flatpak, held_back });
             });
         }
         for (updates, version) in [
@@ -1084,6 +1166,7 @@ mod tests {
         }
         // The day of the last security updates, and the one of the normal support.
         for (until, normal) in [
+            ("2025-05-31", None),
             ("2026-07-09", None),
             ("2026-12-24", None),
             ("2026-12-25", None),

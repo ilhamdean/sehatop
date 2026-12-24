@@ -199,7 +199,7 @@ pub struct Logs {
     /// Local time of the oldest entry, "2026-12-18 17:24:33".
     pub journal_since: Option<String>,
     /// `false` when the system journal could not be read; the counts below mean nothing then.
-    /// Failed units don't come from the journal and are always right.
+    /// Failed units don't come from the journal, so they are right all the same.
     pub readable: bool,
     /// Why it could not: this user may read it, but searching it took too long.
     pub too_slow: bool,
@@ -216,6 +216,10 @@ pub struct Logs {
     /// Boots that ended without a normal shutdown ("2026-12-09 01:02:03"), oldest first.
     pub unclean_shutdowns: Vec<String>,
     pub failed_units: Vec<String>,
+    /// systemctl could not say which services of the system failed, so none of them is in the list.
+    pub system_units_unread: bool,
+    /// The same for the services of the user.
+    pub user_units_unread: bool,
     /// The boot partition was mounted dirty during this boot.
     pub efi_dirty: bool,
     pub efi_device: Option<String>,
@@ -227,7 +231,9 @@ pub struct Updates {
     pub packages: Option<u32>,
     /// Command that installs them, e.g. "sudo apt upgrade".
     pub packages_command: Option<String>,
+    /// `None` without Flatpak, and when it could not be checked.
     pub flatpak: Option<u32>,
+    pub has_flatpak: bool,
     /// System packages with a newer version that the command above leaves alone (apt only).
     pub held_back: Option<u32>,
 }
@@ -420,6 +426,7 @@ pub fn sample() -> Data {
             packages: Some(0),
             packages_command: some("sudo apt upgrade"),
             flatpak: Some(5),
+            has_flatpak: true,
         }),
         release: None,
     }

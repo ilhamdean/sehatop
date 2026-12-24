@@ -2,6 +2,7 @@
 
 use super::{
     Action, ActionKind, Check, Finding, Input, Level, Measurement, asks_password, counted, reasons, release,
+    rest_not_read,
 };
 use crate::lang::Lang;
 use crate::model::{Release, Updates};
@@ -17,10 +18,11 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
     let newer = latest.filter(|release| release.version > RUNNING);
     let supported = release::supported(input);
     let dead = supported.as_ref().is_some_and(|s| s.over());
-    let unread = updates.packages.is_none() && updates.flatpak.is_none();
-    if unread && newer.is_none() {
+    if updates.packages.is_none() && updates.flatpak.is_none() && newer.is_none() {
         return None;
     }
+    let packages_unread = updates.packages.is_none();
+    let flatpak_unread = updates.flatpak.is_none() && updates.has_flatpak;
     let system = updates.packages.unwrap_or(0).saturating_add(updates.flatpak.unwrap_or(0));
     let total = system.saturating_add(u32::from(newer.is_some()));
     let held_back = updates.held_back.unwrap_or(0);
@@ -49,6 +51,12 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
             "Pembaruan memperbaiki bug dan celah keamanan, jadi jangan ditunda terlalu lama.",
         );
         ("", text)
+    } else if dead && packages_unread {
+        let text = lang.t(
+            "This version of Linux no longer gets security updates.",
+            "Versi Linux ini sudah tidak dapat pembaruan keamanan.",
+        );
+        ("", text)
     } else if dead {
         let text = lang.t(
             "There is nothing to install, because this version of Linux no longer gets security updates.",
@@ -63,6 +71,10 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
              versi itu dibagikan bertahap dan datang sendiri dalam beberapa hari.",
         );
         (lang.t("Nothing to install now", "Belum ada yang perlu dipasang"), text)
+    } else if packages_unread {
+        let text = lang
+            .t("No updates are waiting for the Flatpak apps.", "Tidak ada pembaruan untuk aplikasi Flatpak.");
+        (up_to_date(updates, lang), text)
     } else {
         let text = lang.t(
             "Nothing new was waiting when the system last looked for updates.",
@@ -70,12 +82,19 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
         );
         (up_to_date(updates, lang), text)
     };
-    let mut check = Check::found("updates", name, findings)
-        .unwrap_or_else(|| Check::new("updates", Level::Good, name, good, &*value));
+    let mut check = Check::found("updates", name, findings).unwrap_or_else(|| {
+        // The packages are the bigger half, with everything that keeps the laptop safe.
+        let (level, value) =
+            if packages_unread { (Level::NotChecked, rest_not_read(lang)) } else { (Level::Good, &*value) };
+        Check::new("updates", level, name, good, value)
+    });
     // GitHub may not have answered yet, so there may still be a new sehatop.
-    check.not_ruled_out =
-        reasons([("waiting", unread), ("sehatop", latest.is_none()), ("no-more", supported.is_none())]);
-    check.detail.text = text.to_string();
+    check.not_ruled_out = reasons([
+        ("waiting", packages_unread || flatpak_unread),
+        ("sehatop", latest.is_none()),
+        ("no-more", supported.is_none()),
+    ]);
+    check.detail.text = text.to_string() + unread(packages_unread, flatpak_unread, lang);
     if dead && (total > 0 || newer.is_some()) {
         check.detail.text += lang.t(
             " But this version of Linux itself no longer gets security updates.",
@@ -116,6 +135,25 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
     };
     check.detail.measurements.push(Measurement::new("sehatop", RUNNING.to_string(), note));
     Some(check)
+}
+
+/// What the numbers leave out, because nobody could count it.
+fn unread(packages: bool, flatpak: bool, lang: Lang) -> &'static str {
+    match (packages, flatpak) {
+        (true, true) => lang.t(
+            " The system packages and the Flatpak apps could not be checked, so updates may be waiting there.",
+            " Paket sistem dan aplikasi Flatpak tidak bisa dicek, jadi mungkin ada pembaruan di situ.",
+        ),
+        (true, false) => lang.t(
+            " The system packages could not be checked, so updates may be waiting there.",
+            " Paket sistem tidak bisa dicek, jadi mungkin ada pembaruan di situ.",
+        ),
+        (false, true) => lang.t(
+            " The Flatpak apps could not be checked, so updates may be waiting there.",
+            " Aplikasi Flatpak tidak bisa dicek, jadi mungkin ada pembaruan di situ.",
+        ),
+        (false, false) => "",
+    }
 }
 
 /// System packages are more than apps, so "apps" is only right when they are all from Flatpak.
@@ -175,7 +213,8 @@ mod tests {
 
     fn waiting(packages: Option<u32>, flatpak: Option<u32>) -> Data {
         let packages_command = Some("sudo dnf upgrade".to_string());
-        Data { updates: Some(Updates { packages, packages_command, flatpak, held_back: None }), ..sample() }
+        let updates = Updates { packages, packages_command, flatpak, ..Updates::default() };
+        Data { updates: Some(updates), ..sample() }
     }
 
     #[test]
@@ -222,12 +261,32 @@ mod tests {
         };
         assert_eq!(good(Some(0), Some(0)).sentence, "Everything is up to date");
         assert_eq!(good(Some(0), None).sentence, "System packages are up to date");
-        let flatpak_only = good(None, Some(0));
-        assert_eq!(flatpak_only.sentence, "Flatpak apps are up to date");
-        assert_eq!(measured(&flatpak_only, "System packages").unwrap().value, "not checked");
+        assert!(!good(Some(0), None).detail.text.contains("could not"), "there is no Flatpak");
         assert_eq!(find(&waiting(None, None), &[], En, "updates"), None);
         let id = find(&waiting(Some(0), Some(0)), &[], Id, "updates").unwrap();
         assert_eq!((id.sentence.as_str(), id.value.as_str()), ("Semuanya sudah terbaru", "0 update"));
+    }
+
+    #[test]
+    fn what_could_not_be_checked_is_not_up_to_date() {
+        // Without the packages it is no good news, however many apps there are.
+        let check = line(&waiting(None, Some(0)), &[], "updates");
+        let shown = (check.level, &*check.sentence, &*check.value);
+        assert_eq!(shown, (Level::NotChecked, "Flatpak apps are up to date", "rest not read"));
+        assert_eq!(measured(&check, "System packages").unwrap().value, "not checked");
+        let packages = "The system packages could not be checked, so updates may be waiting there.";
+        let text = |data: &Data| line(data, &[], "updates").detail.text;
+        let nothing = format!("No updates are waiting for the Flatpak apps. {packages}");
+        assert_eq!(text(&waiting(None, Some(0))), nothing);
+        assert!(text(&waiting(None, Some(2))).ends_with(packages));
+        let dead = text(&on_a_dead_release(waiting(None, Some(0))));
+        assert!(dead.contains(packages) && !dead.contains("nothing to install"), "{dead}");
+        // Without a network only Flatpak is missing.
+        let mut offline = waiting(Some(0), None);
+        offline.updates.as_mut().unwrap().has_flatpak = true;
+        let check = line(&offline, &[], "updates");
+        assert_eq!((check.level, &*check.sentence), (Level::Good, "System packages are up to date"));
+        assert!(check.detail.text.contains("The Flatpak apps could not be checked"), "{}", check.detail.text);
     }
 
     /// GitHub has answered with this version.

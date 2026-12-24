@@ -1,9 +1,13 @@
 //! What the system journal tells: WiFi crashes, failed services, disk errors, unclean shutdowns
 //! and a dirty boot partition. Nothing here is guessed when the journal can't be read.
 
+use std::collections::BTreeSet;
+
 use chrono::NaiveDateTime;
 
-use super::{Action, Check, Finding, Input, Level, Measurement, asks_password, counted, guides, reasons};
+use super::{
+    Action, Check, Finding, Input, Level, Measurement, asks_password, counted, guides, reasons, rest_not_read,
+};
 use crate::history::recent_crashes;
 use crate::lang::Lang;
 use crate::model::Logs;
@@ -114,13 +118,14 @@ pub(super) fn system(input: &Input) -> Option<Check> {
         findings.push(Finding { urgent: true, ..finding });
     }
     // One for each service: knowing about one says nothing about the next. The line counts them all.
-    for unit in &logs.failed_units {
+    let services: BTreeSet<String> = logs.failed_units.iter().map(|unit| lasting_name(unit)).collect();
+    for service in services {
         let sentence = if failed == 1 {
             lang.t("A service has failed", "Ada 1 layanan gagal").to_string()
         } else {
             lang.t(format!("{failed} services have failed"), format!("Ada {failed} layanan gagal"))
         };
-        findings.push(Finding::new(format!("failed/{unit}"), Level::Attention, sentence, &*failed_value));
+        findings.push(Finding::new(format!("failed/{service}"), Level::Attention, sentence, &*failed_value));
     }
     if unclean > 0 {
         let sentence = lang.t("Was not shut down properly", "Pernah mati tidak normal");
@@ -129,11 +134,23 @@ pub(super) fn system(input: &Input) -> Option<Check> {
         let finding = Finding::new("unclean-shutdowns", Level::Attention, sentence, value);
         findings.push(Finding { weight: vec![(f64::from(unclean), 1.0)], ..finding });
     }
+    // Only speaks for what could be read.
     let mut check = Check::found("system", name, findings).unwrap_or_else(|| {
-        let sentence = lang.t("All services are running", "Semua layanan berjalan");
-        Check::new("system", Level::Good, name, sentence, &*failed_value)
+        let (level, sentence, value) = if logs.system_units_unread {
+            let sentence = lang.t("No disk errors in the log", "Tidak ada error disk di log");
+            (Level::NotChecked, sentence, rest_not_read(lang))
+        } else if logs.user_units_unread {
+            let sentence = lang.t("System services are running", "Semua layanan sistem berjalan");
+            (Level::Good, sentence, &*failed_value)
+        } else {
+            (Level::Good, lang.t("All services are running", "Semua layanan berjalan"), &*failed_value)
+        };
+        Check::new("system", level, name, sentence, value)
     });
-    check.not_ruled_out = reasons([("unclean-shutdowns", !logs.readable)]);
+    check.not_ruled_out = reasons([
+        ("unclean-shutdowns", !logs.readable),
+        ("failed", logs.system_units_unread || logs.user_units_unread),
+    ]);
     check.detail.text = system_text(logs, disk_errors, input);
     if disk_errors > 0 {
         check.detail.actions.push(guides::save_data(lang));
@@ -151,6 +168,18 @@ pub(super) fn system(input: &Input) -> Option<Check> {
     }
     check.detail.measurements = system_measurements(logs, disk_errors, input);
     Some(check)
+}
+
+/// The name of a service for the note about it. A template that starts for one event has a new name
+/// each time, such as "drkonqi-coredump-processor@3-4711-0.service", so that part is left out.
+/// "user@1000.service" and "getty@tty1.service" are still the same ones tomorrow.
+fn lasting_name(unit: &str) -> String {
+    let parts = unit.split_once('@').and_then(|(name, rest)| Some((name, rest.rsplit_once('.')?)));
+    let Some((name, (instance, ending))) = parts else { return unit.to_string() };
+    let is_digit = |b: u8| b.is_ascii_digit();
+    let lasts = instance.bytes().all(is_digit) || instance.starts_with("tty");
+    let has_number = instance.bytes().any(is_digit);
+    if has_number && !lasts { format!("{name}@.{ending}") } else { unit.to_string() }
 }
 
 /// The log could be read, but not in time. A failing disk is one of the reasons, so this must not
@@ -241,13 +270,18 @@ fn system_text(logs: &Logs, disk_errors: u32, input: &Input) -> String {
     }
     let crashed = !compiler_crashes(logs).is_empty();
     if parts.is_empty() {
+        let running = match (logs.system_units_unread, logs.user_units_unread) {
+            (true, _) => "",
+            (false, true) => {
+                lang.t("The services of the system are running. ", "Semua layanan sistem berjalan. ")
+            }
+            (false, false) => lang.t("All services are running. ", "Semua layanan berjalan. "),
+        };
         let but = lang.t(", but a programming tool crashed", ", tapi ada alat pemrograman yang crash");
         let but = if crashed { but } else { "" };
         parts.push(lang.t(
-            format!(
-                "All services are running. There were no disk errors and no sudden shutdowns {when}{but}."
-            ),
-            format!("Semua layanan berjalan. Tidak ada error disk atau mati mendadak {when}{but}."),
+            format!("{running}There were no disk errors and no sudden shutdowns {when}{but}."),
+            format!("{running}Tidak ada error disk atau mati mendadak {when}{but}."),
         ));
     } else if crashed {
         let too = lang.t("A programming tool crashed too.", "Ada juga alat pemrograman yang crash.");
@@ -263,6 +297,20 @@ fn system_text(logs: &Logs, disk_errors: u32, input: &Input) -> String {
             )
             .to_string(),
         );
+    }
+    let unread = match (logs.system_units_unread, logs.user_units_unread) {
+        (true, true) => lang.t("The services could not be checked.", "Layanannya tidak bisa dicek."),
+        (true, false) => {
+            lang.t("The services of the system could not be checked.", "Layanan sistem tidak bisa dicek.")
+        }
+        (false, true) => lang.t(
+            "The services of your own account could not be checked.",
+            "Layanan di akunmu sendiri tidak bisa dicek.",
+        ),
+        (false, false) => "",
+    };
+    if !unread.is_empty() {
+        parts.push(unread.to_string());
     }
     parts.join(" ")
 }
@@ -351,9 +399,11 @@ pub(super) fn boot_partition(input: &Input) -> Option<Check> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::super::testing::{find, line, measured, terminal};
+    use super::super::evaluate_at;
+    use super::super::testing::{find, gone, line, measured, now, terminal};
     use super::super::{ActionKind, Level};
     use super::*;
+    use crate::known::Known;
     use crate::lang::Lang::{En, Id};
     use crate::model::{Data, sample};
 
@@ -480,6 +530,58 @@ mod tests {
         assert!(matches!(check.detail.actions[0].kind, ActionKind::Guide { .. }));
         assert_eq!(measured(&check, "Failed service").unwrap().value, "cups.service");
         assert_eq!(measured(&check, "Not shut down properly").unwrap().value, "20 Dec");
+    }
+
+    #[test]
+    fn services_that_could_not_be_read_are_not_called_running() {
+        let read = |system_unread, user_unread| {
+            let data = with(|l| (l.system_units_unread, l.user_units_unread) = (system_unread, user_unread));
+            let check = line(&data, &[], "system");
+            assert!(check.detail.text.contains("no disk errors"), "{}", check.detail.text);
+            check
+        };
+        let all = read(false, false);
+        assert_eq!((all.level, &*all.sentence), (Level::Good, "All services are running"));
+        let system = read(false, true);
+        assert_eq!((system.level, &*system.sentence), (Level::Good, "System services are running"));
+        assert!(system.detail.text.starts_with("The services of the system are running."));
+        assert!(system.detail.text.ends_with("The services of your own account could not be checked."));
+        for user_unread in [false, true] {
+            let none = read(true, user_unread);
+            let line = (none.level, &*none.sentence, &*none.value);
+            assert_eq!(line, (Level::NotChecked, "No disk errors in the log", "rest not read"));
+            assert!(!none.detail.text.contains("running"), "{}", none.detail.text);
+            assert!(none.detail.text.ends_with(" could not be checked."), "{}", none.detail.text);
+        }
+    }
+
+    /// Its number is another one each time, and then the note would never fit again.
+    #[test]
+    fn a_service_with_a_new_number_each_time_is_the_same_problem() {
+        for (unit, name) in [
+            ("drkonqi-coredump-processor@3-4711-0.service", "drkonqi-coredump-processor@.service"),
+            ("app-org.kde.konsole@1f2e3d4c.service", "app-org.kde.konsole@.service"),
+            ("user@1000.service", "user@1000.service"),
+            ("getty@tty1.service", "getty@tty1.service"),
+            ("serial-getty@ttyS0.service", "serial-getty@ttyS0.service"),
+            ("app-gnome@autostart.service", "app-gnome@autostart.service"),
+            ("cups2.service", "cups2.service"),
+        ] {
+            assert_eq!(lasting_name(unit), name);
+        }
+        let crashed = |numbers: &[&str]| {
+            let unit = |n: &&str| format!("drkonqi-coredump-processor@{n}.service");
+            with(|l| l.failed_units = numbers.iter().map(unit).collect())
+        };
+        let known = Known::of(&[line(&crashed(&["3-4711-0"]), &[], "system")]);
+        let later = crashed(&["4-5822-0", "5-6933-0"]);
+        assert_eq!(gone(&later, &[], &known), [""; 0]);
+        let checks = evaluate_at(&later, &[], &known, En, now());
+        let check = checks.iter().find(|check| check.id == "system").unwrap();
+        assert_eq!((check.level, &*check.sentence), (Level::Known, "2 services have failed"));
+        // The page shows them as they are.
+        let shown = measured(check, "Failed service").unwrap();
+        assert_eq!(shown.value, "drkonqi-coredump-processor@4-5822-0.service");
     }
 
     #[test]

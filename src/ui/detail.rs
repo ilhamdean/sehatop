@@ -35,12 +35,16 @@ pub struct Pane {
     pub at: At,
     /// The user has been here, so the place is worth showing from the other side too.
     pub entered: bool,
+    /// Nobody has chosen this action: the line or the action that the user was on is gone, or there
+    /// is nothing but "I know about this". The next key only shows it, so the same key pressed again
+    /// never does something else.
+    pub moved: bool,
     pub guide: Option<Sheet>,
 }
 
 impl Default for Pane {
     fn default() -> Pane {
-        Pane { at: At::top(), entered: false, guide: None }
+        Pane { at: At::top(), entered: false, moved: false, guide: None }
     }
 }
 
@@ -145,9 +149,11 @@ fn draw_check(app: &App, check: &Check, c: &mut Canvas) {
                 let hint = if *first { &check.detail.actions[*index].hint } else { "" };
                 let kind = &check.detail.actions[*index].kind;
                 let quiet = matches!(kind, ActionKind::PutAside(_) | ActionKind::BringBack(_));
+                // "I know about this" is never where the selection ends up by itself.
+                let selected = selected && !(quiet && app.pane.moved);
                 action(c, y, (*index, *first), label, hint, (selected, quiet));
                 if selected {
-                    c.select(y, 1, app.focus == Focus::Pane);
+                    c.select(y, 1, app.focus == Focus::Pane && !app.pane.moved);
                 }
             }
             Row::Measurement(m, row) => {
@@ -222,8 +228,8 @@ pub fn hints(app: &App, area: Rect) -> Vec<Hint> {
         } else if list.scrolls() {
             hints.push(Hint::arrows(lang.t("scroll", "gulir")));
         }
-        // Out of view, Enter only brings it back.
-        if actions > 0 && list.shows(app.pane.at, app.pane.at.line) {
+        // Out of view, or when nobody has chosen it, Enter only shows it.
+        if actions > 0 && !app.pane.moved && list.shows(app.pane.at, app.pane.at.line) {
             hints.push(Hint::new("Enter", KeyCode::Enter, lang.t("do it", "jalankan")));
         }
     }
@@ -548,13 +554,14 @@ mod tests {
         let mut a = opened(En);
         a.set_checks(checks()[1..].to_vec(), String::new());
         assert!(!a.in_pane());
-        // Fewer actions than before: the selection moves to the last one that is left.
+        // The selected action is gone: the first Enter shows which one is next, the second runs it.
         let mut a = opened(En);
         keys(&mut a, KeyCode::Down, 3);
         let mut list = checks();
         list[0].detail.actions =
             vec![Action { label: "Clean up".into(), hint: String::new(), kind: ActionKind::OpenCleanUp }];
         a.set_checks(list, String::new());
+        assert!(key(&mut a, KeyCode::Enter).is_empty());
         assert_eq!(key(&mut a, KeyCode::Enter), [Effect::Scan]);
     }
 
