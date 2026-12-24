@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Parser, Subcommand};
 use sehatop::lang::Lang;
-use sehatop::{bench, checks, collect, history, report, ui, update};
+use sehatop::{bench, checks, collect, history, known, report, ui, update};
 
 /// Checks the health of a Linux laptop. Without a command it opens the app.
 #[derive(Parser)]
@@ -64,7 +64,7 @@ fn execute(command: Option<Cmd>, lang: Lang) -> std::io::Result<()> {
         None => ui::run(lang),
         Some(Cmd::Report) => {
             let data = collect::collect_all();
-            let found = checks::evaluate(&data, &history::load(), lang);
+            let found = checks::evaluate(&data, &history::load(), &known::load(), lang);
             let color = out.is_terminal() && std::env::var_os("NO_COLOR").is_none();
             out.write_all(report::render(&data, &found, lang, color).as_bytes())
         }
@@ -111,7 +111,16 @@ fn stress(seconds: u64, lang: Lang) -> std::io::Result<()> {
     let head = lang.t(["second", "temp", "MHz", "watts", "fan"], ["detik", "suhu", "MHz", "watt", "kipas"]);
     writeln!(out, "{:>6} {:>7} {:>7} {:>7} {:>7}", head[0], head[1], head[2], head[3], head[4])?;
     let show = |v: Option<f64>, digits| v.map_or("-".to_string(), |v| lang.num(v, digits));
-    let result = bench::cpu_stress(seconds, 10, &cancel, |s| {
+    let mut cooling = false;
+    let result = bench::cpu_stress(seconds, bench::COOLDOWN_SECONDS, &cancel, |s| {
+        if s.t.round() > seconds as f64 {
+            // The table is about the load. Without a word the rest would look like a program that hangs.
+            if !std::mem::replace(&mut cooling, true) {
+                let text = lang.t("Cooling down for a few seconds", "Mendinginkan sebentar");
+                let _ = writeln!(out, "{text}");
+            }
+            return;
+        }
         let temp = s.temp_c.map_or("-".to_string(), |v| format!("{}°C", lang.num(v, 0)));
         let row =
             format!("{:>6.0} {temp:>7} {:>7} {:>7} {:>7}", s.t, show(s.mhz, 0), show(s.w, 1), show(s.fan, 0));
@@ -151,7 +160,7 @@ fn disk(lang: Lang) -> std::io::Result<()> {
     if cancel.load(Ordering::Relaxed) {
         return Err(stopped(lang));
     }
-    let verdict = bench::disk_verdict(&data, lang);
+    let verdict = bench::disk_verdict(&data, &history::load(), lang);
     history::append("disk", data)?;
     writeln!(out, "\n{verdict}")
 }

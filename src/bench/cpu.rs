@@ -7,19 +7,23 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::{Sample, StressResult, round1, wait_until};
+use crate::checks;
 use crate::collect;
 use crate::lang::Lang;
 use crate::model::Sensors;
 use crate::util::Group;
 
 /// Load every thread for `seconds`, then watch it cool down for `cooldown` seconds. Both parts
-/// stop when `cancel` is set. `on_sample` is called once per second during the load.
+/// stop when `cancel` is set. `on_sample` is called once per second in both.
 pub fn cpu_stress(
     seconds: u64,
     cooldown: u64,
     cancel: &AtomicBool,
     mut on_sample: impl FnMut(&Sample),
 ) -> StressResult {
+    let power = collect::power();
+    let rated = collect::rated();
+    let throttled = collect::throttled_ms();
     let start = collect::sensors();
     let mut samples = Vec::new();
     let mut before = start;
@@ -33,13 +37,7 @@ pub fn cpu_stress(
         }
         load.keep_up();
         let now = collect::sensors();
-        let sample = Sample {
-            t: round1(now.at.saturating_duration_since(begin).as_secs_f64()),
-            temp_c: now.temp_c,
-            mhz: now.mhz,
-            w: collect::watts(&before, &now),
-            fan: now.fan_cpu,
-        };
+        let sample = sample(begin, &before, &now);
         on_sample(&sample);
         samples.push(sample);
         if second <= BASELINE_SECONDS {
@@ -49,16 +47,38 @@ pub fn cpu_stress(
     }
     drop(load);
     let end = collect::sensors();
+    let throttle_ms = rise(throttled, collect::throttled_ms());
     let mut cooling = Vec::new();
-    let begin = Instant::now();
+    let load_over = Instant::now();
     for second in 1..=cooldown {
-        if !wait_until(begin + Duration::from_secs(second), cancel) {
+        if !wait_until(load_over + Duration::from_secs(second), cancel) {
             break;
         }
-        cooling.push(collect::sensors().temp_c);
+        let now = collect::sensors();
+        on_sample(&sample(begin, &before, &now));
+        cooling.push(now.temp_c);
+        before = now;
     }
     let result = summarize(&samples, &start, &end, &cooling, cancel.load(Ordering::Relaxed));
-    StressResult { start_mhz: start_speed(&start, &early, &first, result.avg_mhz_late), ..result }
+    StressResult {
+        start_mhz: start_speed(&start, &early, &first, result.avg_mhz_late),
+        throttle_ms,
+        base_mhz: rated.base_mhz.map(round1),
+        top_mhz: rated.top_mhz.map(round1),
+        on_ac: power.on_ac,
+        profile: power.profile,
+        ..result
+    }
+}
+
+fn sample(begin: Instant, before: &Sensors, now: &Sensors) -> Sample {
+    Sample {
+        t: round1(now.at.saturating_duration_since(begin).as_secs_f64()),
+        temp_c: now.temp_c,
+        mhz: now.mhz,
+        w: collect::watts(before, now),
+        fan: now.fan_cpu,
+    }
 }
 
 /// Long enough for a steady average, and most laptops need longer to get hot.
@@ -173,7 +193,7 @@ fn start_speed(start: &Sensors, early: &[Sensors], first: &[Sensors], late: Opti
     })
 }
 
-/// Everything but `start_mhz`.
+/// What the sensors tell, except for `start_mhz`.
 fn summarize(
     samples: &[Sample],
     start: &Sensors,
@@ -194,10 +214,15 @@ fn summarize(
         max_w: highest(samples.iter().map(|s| s.w)),
         max_fan: highest(samples.iter().map(|s| s.fan)),
         seconds_to_90c: samples.iter().find(|s| s.temp_c.is_some_and(|t| t >= HOT_C)).map(|s| s.t),
-        // A counter that went backwards was reset. How often it counted is unknown, but not below 0.
-        throttle_events: start.pkg_throttle.zip(end.pkg_throttle).map(|(a, b)| (b - a).max(0.0)),
+        throttle_events: rise(start.pkg_throttle, end.pkg_throttle),
         temp_after_cooldown: cooling.last().copied().flatten(),
+        ..StressResult::default()
     }
+}
+
+/// A counter that went backwards was reset. How far it got is unknown, but not below 0.
+fn rise(before: Option<f64>, after: Option<f64>) -> Option<f64> {
+    before.zip(after).map(|(a, b)| (b - a).max(0.0))
 }
 
 /// Average of the readings that exist.
@@ -217,23 +242,22 @@ pub fn verdict(result: &StressResult, lang: Lang) -> String {
             ("This laptop does not report a CPU temperature.", "Laptop ini tidak melaporkan suhu CPU.");
         return lang.t(text.0, text.1).to_string();
     };
-    if let Some(start) = result.start_temp_c.filter(|t| *t >= HOT_C).map(|t| lang.num(t, 0)) {
-        return lang.t(
-            format!(
-                "The CPU was already at {start}°C before the test, so the result may look worse than it is. \
-                 Close heavy programs, let the laptop cool down, then test again."
-            ),
-            format!(
-                "CPU sudah {start}°C sebelum tes, jadi hasilnya bisa terlihat lebih buruk dari yang \
-                 sebenarnya. Tutup program yang berat, tunggu laptop dingin, lalu tes lagi."
-            ),
-        );
-    }
-    let speeds = result.start_mhz.zip(result.avg_mhz_late).filter(|(from, _)| *from > 0.0);
     let heat = heat(max, result.seconds_to_90c, lang);
-    let Some((from, to)) = speeds else {
+    // First of all, because the numbers below only compare the CPU with itself. The words are those
+    // of the Health page, so the two can't disagree.
+    if let Some(slow) = checks::too_slow(result, lang) {
+        return format!("{heat}. {slow}");
+    }
+    if let Some(start) = result.start_temp_c.filter(|t| *t >= HOT_C) {
+        return checks::started_hot(start, lang);
+    }
+    let by_heat = checks::slowed_by_heat(result);
+    let lost_speed = |(from, to): &(f64, f64)| (from - to) / from >= LOST_SPEED;
+    let speeds = result.start_mhz.zip(result.avg_mhz_late).filter(|(from, _)| *from > 0.0);
+    // As slow at the start as later is no speed to compare with, when heat was the reason for both.
+    let Some((from, to)) = speeds.filter(|speeds| lost_speed(speeds) || !by_heat) else {
         // Without a speed to compare with, the counter still tells that heat was the limit.
-        return match result.throttle_events.is_some_and(|n| n > 0.0) {
+        return match by_heat || result.throttle_events.is_some_and(|n| n > 0.0) {
             true => lang.t(
                 format!("{heat}. The CPU had to slow down to protect itself."),
                 format!("{heat}. CPU harus melambat untuk melindungi diri."),
@@ -241,7 +265,7 @@ pub fn verdict(result: &StressResult, lang: Lang) -> String {
             false => format!("{heat}."),
         };
     };
-    if (from - to) / from < LOST_SPEED {
+    if !lost_speed(&(from, to)) {
         return match max >= HOT_C {
             true => {
                 lang.t(format!("{heat}, but kept its speed."), format!("{heat}, tapi kecepatannya tetap."))
@@ -256,7 +280,7 @@ pub fn verdict(result: &StressResult, lang: Lang) -> String {
             format!("CPU turun dari {from} ke {to} MHz, tapi bukan karena panas."),
         ),
         // A missing counter means that the temperature and the speed decide.
-        _ if max >= HOT_C => lang.t(
+        _ if max >= HOT_C || by_heat => lang.t(
             format!("The CPU slowed down from {from} to {to} MHz to protect itself."),
             format!("CPU melambat dari {from} ke {to} MHz untuk melindungi diri."),
         ),
@@ -289,6 +313,7 @@ mod tests {
     use super::*;
     use crate::checks::{self, Level};
     use crate::history::Entry;
+    use crate::known::Known;
 
     fn sensors(temp_c: Option<f64>, pkg_throttle: Option<f64>) -> Sensors {
         Sensors {
@@ -364,7 +389,7 @@ mod tests {
         let data = serde_json::to_value(StressResult { start_mhz, ..result }).unwrap();
         let test =
             Entry { ts: "2026-12-09T09:00:00+07:00".into(), kind: "stress".into(), data, source: None };
-        let checks = checks::evaluate(&crate::model::sample(), &[test], Lang::En);
+        let checks = checks::evaluate(&crate::model::sample(), &[test], &Known::default(), Lang::En);
         let line = checks.into_iter().find(|c| c.id == "cooling").unwrap();
         (line.level, line.sentence)
     }
@@ -434,6 +459,7 @@ mod tests {
     fn a_counter_that_started_again_is_not_negative() {
         let r = summarize(&[], &sensors(None, Some(500.0)), &sensors(None, Some(2.0)), &[], false);
         assert_eq!(r.throttle_events, Some(0.0));
+        assert_eq!((rise(Some(5.0), Some(7.5)), rise(None, Some(7.5))), (Some(2.5), None));
     }
 
     fn result(max: f64, speeds: Option<(f64, f64)>, throttle: Option<f64>) -> StressResult {
@@ -484,6 +510,52 @@ mod tests {
         ];
         for (result, text) in cases {
             assert_eq!(verdict(&result, Lang::En), text);
+        }
+    }
+
+    /// Both read the same rule, so what is printed after a test never contradicts the Health page.
+    #[test]
+    fn verdict_agrees_with_the_health_page_about_a_slow_cpu() {
+        let slow = StressResult {
+            seconds: 30.0,
+            max_temp_c: Some(62.0),
+            start_mhz: Some(400.0),
+            avg_mhz_late: Some(400.0),
+            throttle_events: Some(0.0),
+            throttle_ms: Some(0.0),
+            base_mhz: Some(2700.0),
+            top_mhz: Some(4500.0),
+            on_ac: Some(true),
+            profile: Some("Balanced".into()),
+            ..StressResult::default()
+        };
+        let held_back = "Reached 62°C. The CPU ran at only 400 MHz under load, although it should reach \
+                         at least 2,700 MHz.";
+        let on_purpose = "Reached 62°C. The test ran on battery, where the CPU is slower on purpose.";
+        let heat = StressResult { throttle_events: Some(900.0), throttle_ms: Some(9000.0), ..slow.clone() };
+        let from_the_start = "Reached 62°C. The CPU had to slow down to protect itself.";
+        let later = "Reached 62°C. The CPU slowed down from 4,000 to 400 MHz to protect itself.";
+        let cases = [
+            (slow.clone(), held_back, Level::Attention),
+            // Hot before the test, but the counter says that heat did nothing.
+            (StressResult { start_temp_c: Some(92.0), ..slow.clone() }, held_back, Level::Attention),
+            (StressResult { on_ac: Some(false), ..slow.clone() }, on_purpose, Level::NotChecked),
+            // Far below 90°C, but the counter says that heat is what makes it crawl.
+            (heat.clone(), from_the_start, Level::Attention),
+            (StressResult { start_mhz: Some(4000.0), ..heat }, later, Level::Attention),
+            (StressResult { base_mhz: None, top_mhz: None, ..slow }, "Reached 62°C and kept", Level::Good),
+        ];
+        for (result, text, level) in cases {
+            let said = verdict(&result, Lang::En);
+            assert!(said.starts_with(text), "{said}");
+            let data = serde_json::to_value(&result).unwrap();
+            let test =
+                Entry { ts: "2026-12-09T09:00:00+07:00".into(), kind: "stress".into(), data, source: None };
+            let checks = checks::evaluate(&crate::model::sample(), &[test], &Known::default(), Lang::En);
+            let line = checks.into_iter().find(|c| c.id == "cooling").unwrap();
+            assert_eq!(line.level, level, "{said}");
+            let explained = said.strip_prefix("Reached 62°C. ").is_some_and(|s| line.detail.text == s);
+            assert_eq!(explained, text == held_back || text == on_purpose, "{said}");
         }
     }
 

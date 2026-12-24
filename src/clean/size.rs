@@ -1,6 +1,6 @@
 //! How much room a folder takes on the disk.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +12,11 @@ pub(super) enum Count {
     /// Only files that are linked nowhere else. The clean commands of pnpm and conda keep the
     /// others, because projects still use them, so counting those would promise too much.
     Unshared,
+    /// What deleting the folder frees. pnpm links the files of its store into every project, and a
+    /// file stays on the disk as long as one link to it is left somewhere else. So it only counts
+    /// when all its links were found in this folder. Copies that share their blocks on Btrfs or XFS
+    /// can't be recognised and count in full.
+    Freed,
 }
 
 /// Bytes really used below `root`: files linked twice count once, symlinks are not followed, other
@@ -19,7 +24,8 @@ pub(super) enum Count {
 pub(super) fn folder_size(root: &Path, count: Count, cancel: &AtomicBool) -> Option<u64> {
     let Ok(top) = root.symlink_metadata() else { return Some(0) };
     let mut total = used(&top);
-    let mut linked = HashSet::new();
+    // How often each file with more than one link was found.
+    let mut linked: HashMap<u64, u64> = HashMap::new();
     let mut open = vec![root.to_path_buf()];
     while let Some(folder) = open.pop() {
         let Ok(entries) = std::fs::read_dir(&folder) else { continue };
@@ -34,8 +40,17 @@ pub(super) fn folder_size(root: &Path, count: Count, cancel: &AtomicBool) -> Opt
             }
             if meta.is_dir() {
                 open.push(entry.path());
-            } else if meta.nlink() > 1 && (count == Count::Unshared || !linked.insert(meta.ino())) {
-                continue;
+            } else if meta.nlink() > 1 {
+                let found = linked.entry(meta.ino()).or_default();
+                *found += 1;
+                let counts = match count {
+                    Count::All => *found == 1,
+                    Count::Unshared => false,
+                    Count::Freed => *found == meta.nlink(),
+                };
+                if !counts {
+                    continue;
+                }
             }
             total += used(&meta);
         }
@@ -86,6 +101,23 @@ mod tests {
         let unshared = size(&store, Count::Unshared);
         assert!((2 * MB..3 * MB).contains(&unshared), "{unshared}");
         assert!(size(&store, Count::All) >= 7 * MB);
+    }
+
+    #[test]
+    fn deleting_frees_only_files_without_links_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        write(&store.join("package"), 5 * MB);
+        let modules = dir.path().join("app/node_modules");
+        write(&modules.join("own"), MB);
+        write(&modules.join("twice"), 2 * MB);
+        fs::hard_link(modules.join("twice"), modules.join("again")).unwrap();
+        fs::hard_link(store.join("package"), modules.join("package")).unwrap();
+        let freed = size(&modules, Count::Freed);
+        assert!((3 * MB..4 * MB).contains(&freed), "{freed}");
+        // The store is gone, so the last links are the ones in this folder.
+        fs::remove_dir_all(&store).unwrap();
+        assert!(size(&modules, Count::Freed) >= 8 * MB);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use super::{entries, round, text};
+use super::{entries, release, round, text};
 use crate::model::{Asusd, Battery, Gpu, Memory, Power, ProfileTool, System};
 use crate::util::{self, read_num, run};
 
@@ -27,9 +27,10 @@ fn system_from(root: &Path) -> System {
         cpu: parse_cpu_name(&cpuinfo),
         threads: thread_count(&cpuinfo),
         kernel: text(root.join("proc/sys/kernel/osrelease")),
-        os: parse_os_name(&os_release),
+        os: release::field(&os_release, "PRETTY_NAME"),
         uptime_s: text(root.join("proc/uptime")).and_then(|t| t.split_whitespace().next()?.parse().ok()),
         load: text(root.join("proc/loadavg")).and_then(|t| parse_load(&t)),
+        support: release::support(root, &os_release),
     }
 }
 
@@ -44,12 +45,6 @@ fn thread_count(cpuinfo: &str) -> usize {
         0 => std::thread::available_parallelism().map_or(0, |n| n.get()),
         n => n,
     }
-}
-
-fn parse_os_name(os_release: &str) -> Option<String> {
-    let value = os_release.lines().find_map(|l| l.strip_prefix("PRETTY_NAME="))?;
-    let value = value.trim_matches(['"', '\'']);
-    (!value.is_empty()).then(|| value.to_string())
 }
 
 fn parse_load(loadavg: &str) -> Option<[f64; 3]> {
@@ -85,12 +80,13 @@ fn parse_psi(pressure: &str) -> Option<f64> {
     some.split_whitespace().find_map(|f| f.strip_prefix("avg300="))?.parse().ok()
 }
 
-pub(super) fn power() -> Power {
+pub fn power() -> Power {
     let (tool, profile) = profile();
     Power {
         on_ac: on_ac_from(Path::new("/sys")),
         tool,
         profile,
+        platform_profile: text("/sys/firmware/acpi/platform_profile"),
         graphics: graphics(),
         asusd: util::read("/etc/asusd/asusd.ron").and_then(|t| parse_asusd(&t)),
         has_asusctl: util::has("asusctl"),
@@ -160,10 +156,23 @@ fn on_ac_from(sys: &Path) -> Option<bool> {
         .filter(|d| text(d.join("type")).as_deref() == Some("Mains"))
         .filter_map(|d| read_num(d.join("online")))
         .collect();
-    (!online.is_empty()).then(|| online.contains(&1.0))
+    if online.is_empty() { on_ac_from_battery(sys) } else { Some(online.contains(&1.0)) }
 }
 
-pub(super) fn battery() -> Battery {
+/// Some laptops have no "Mains", for example when they charge over USB-C. A battery says for sure
+/// where the power comes from only while it is being emptied or filled.
+fn on_ac_from_battery(sys: &Path) -> Option<bool> {
+    let batteries = entries(&sys.join("class/power_supply")).into_iter().filter(|dir| is_laptop_battery(dir));
+    let states: Vec<String> = batteries.filter_map(|dir| text(dir.join("status"))).collect();
+    let any = |state: &str| states.iter().any(|s| s == state);
+    match (any("Discharging"), any("Charging")) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        _ => None,
+    }
+}
+
+pub fn battery() -> Battery {
     battery_from(Path::new("/sys"))
 }
 
@@ -329,6 +338,34 @@ mod tests {
     }
 
     #[test]
+    fn a_battery_tells_where_the_power_comes_from_when_no_charger_does() {
+        let on_ac = |status: &str, more: &[(&str, &str)]| {
+            let battery =
+                [("class/power_supply/BAT0/type", "Battery"), ("class/power_supply/BAT0/status", status)];
+            on_ac_from(tree(&[&battery[..], more].concat()).path())
+        };
+        assert_eq!(on_ac("Discharging", &[]), Some(false));
+        assert_eq!(on_ac("Charging", &[]), Some(true));
+        // Kept at its limit, or nobody knows.
+        for unclear in ["Not charging", "Full", "Unknown"] {
+            assert_eq!(on_ac(unclear, &[]), None, "{unclear}");
+        }
+        let mains = [("class/power_supply/AC/type", "Mains"), ("class/power_supply/AC/online", "1")];
+        assert_eq!(on_ac("Discharging", &mains), Some(true), "a weak charger is a charger");
+        let mouse = [
+            ("class/power_supply/hid/type", "Battery"),
+            ("class/power_supply/hid/scope", "Device"),
+            ("class/power_supply/hid/status", "Discharging"),
+        ];
+        assert_eq!(on_ac("Full", &mouse), None);
+        let second = |status| {
+            [("class/power_supply/BAT1/type", "Battery"), ("class/power_supply/BAT1/status", status)]
+        };
+        assert_eq!(on_ac("Unknown", &second("Discharging")), Some(false));
+        assert_eq!(on_ac("Charging", &second("Discharging")), None, "one battery fills the other");
+    }
+
+    #[test]
     fn a_machine_without_hardware_reads_as_absent() {
         let dir = tree(&[]);
         assert_eq!(battery_from(dir.path()), Battery::default());
@@ -337,6 +374,7 @@ mod tests {
         assert_eq!(memory_from(dir.path()), Memory::default());
         let system = system_from(dir.path());
         assert_eq!((system.vendor, system.cpu, system.load), (None, None, None));
+        assert_eq!((system.os, system.support), (None, None));
     }
 
     #[test]
@@ -371,7 +409,6 @@ mod tests {
         let psi = "some avg10=5.65 avg60=1.87 avg300=0.89 total=1\nfull avg10=0 avg60=0 avg300=0 total=0";
         assert_eq!(parse_psi(psi), Some(0.89));
         assert_eq!(parse_psi(""), None);
-        assert_eq!(parse_os_name("NAME=x\nPRETTY_NAME=\"Some Linux 1\"").as_deref(), Some("Some Linux 1"));
         assert_eq!(parse_load("0.30 0.40 0.20 1/900 123"), Some([0.3, 0.4, 0.2]));
         assert_eq!(parse_load("0.30"), None);
         assert_eq!(parse_cpu_name("processor\t: 0\nmodel name\t: Some CPU\n").as_deref(), Some("Some CPU"));

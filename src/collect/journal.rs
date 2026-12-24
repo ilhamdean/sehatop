@@ -88,8 +88,8 @@ pub(super) fn logs() -> Option<Logs> {
         let readable = access == Access::Yes;
         let counts = parse_kernel(&kernel, &own_devices());
         let (journal_since, unclean) = boots.join().unwrap_or_default();
-        let mut failed = system_units.join().unwrap_or_default();
-        failed.extend(user_units.join().unwrap_or_default());
+        let system_units = system_units.join().unwrap_or_default();
+        let user_units = user_units.join().unwrap_or_default();
         let wifi_crashes = wifi_crashes(&text(watchdog), &counts.wifi_times);
         let efi_device = efi_device.join().unwrap_or_default();
         Some(Logs {
@@ -106,7 +106,9 @@ pub(super) fn logs() -> Option<Logs> {
             wifi_crashes,
             // A user's own journal never says "Journal stopped", so every boot would look unclean.
             unclean_shutdowns: if readable { unclean } else { Vec::new() },
-            failed_units: failed,
+            system_units_unread: system_units.is_none(),
+            user_units_unread: user_units.is_none(),
+            failed_units: system_units.into_iter().chain(user_units).flatten().collect(),
             efi_dirty: is_dirty(&text(dirty), efi_device.as_deref()),
             efi_device,
         })
@@ -336,16 +338,17 @@ fn has_wifi(sys: &Path) -> bool {
         .any(|d| is_known(d).unwrap_or(false))
 }
 
-fn failed_units(scope: &[&str]) -> Vec<String> {
+fn failed_units(scope: &[&str]) -> Option<Vec<String>> {
     let mut cmd = vec!["systemctl"];
     cmd.extend(scope);
     cmd.extend(["--failed", "--plain", "--no-legend", "--no-pager"]);
-    let out = run(&cmd, Duration::from_secs(10));
-    if out.ok() { parse_units(&out.stdout) } else { Vec::new() }
+    parse_units(&run(&cmd, Duration::from_secs(10)))
 }
 
-fn parse_units(list: &str) -> Vec<String> {
-    list.lines().filter_map(|l| l.split_whitespace().next()).map(str::to_string).collect()
+/// `None` when there was no answer, which is not the same as no failed service.
+fn parse_units(list: &Output) -> Option<Vec<String>> {
+    let names = list.stdout.lines().filter_map(|l| l.split_whitespace().next());
+    list.ok().then(|| names.map(str::to_string).collect())
 }
 
 /// Did the kernel find the boot partition dirty? It says the same about a USB stick that was
@@ -644,7 +647,11 @@ Stopping plymouth-start.service - Show Plymouth Boot Screen...";
 
     #[test]
     fn units_and_partitions() {
-        assert_eq!(parse_units("a.service loaded failed failed A\n\n"), ["a.service"]);
+        let units = |code, text: &str| parse_units(&Output { code, stdout: text.into() });
+        assert_eq!(units(0, "a.service loaded failed failed A\n\n"), Some(vec!["a.service".to_string()]));
+        assert_eq!(units(0, ""), Some(vec![]));
+        // Without a session of the user, and when it took too long.
+        assert_eq!((units(1, ""), units(124, "")), (None, None));
         let auto = "systemd-1 autofs\n/dev/sda1 vfat\n";
         assert_eq!(parse_findmnt(auto).as_deref(), Some("/dev/sda1"));
         assert_eq!(parse_findmnt("/dev/sda2 ext4\n"), None);

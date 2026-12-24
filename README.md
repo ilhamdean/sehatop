@@ -12,11 +12,11 @@ English · [Bahasa Indonesia](README.id.md)
 <p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/demo-dark.gif">
-    <img src="docs/demo-light.gif" width="100%" alt="sehatop lists two problems, opens the cooling problem, frees 28.6 GB on the Clean up page, then shows disk use over two weeks on the History page">
+    <img src="docs/demo-light.gif" width="100%" alt="sehatop lists two problems with the details next to them, frees 28.6 GB on the Clean up page, then shows disk use over two weeks on the History page">
   </picture>
 </p>
 
-Problems are at the top of the first page. Press Enter on one to see the measurements and what you can do about it. The Clean up page deletes build output and caches, and the History page compares today with earlier days.
+Problems are at the top of the first page. Select one to see the measurements and what you can do about it. The Clean up page deletes build output and caches, and the History page compares today with earlier days. Press `?` to see all keys.
 
 ## Install
 
@@ -49,20 +49,25 @@ Each time you open the app, it asks GitHub once for the newest version number. T
 
 | Check | Needs attention when |
 |---|---|
-| Cooling | the CPU reaches 90°C and slows down in a 30-second load test, which you start yourself, or it is at 70°C or more while idle |
+| Cooling | the CPU reaches 90°C and slows down in a 30-second load test, which you start yourself, runs far below its normal speed in that test although it is cool, or is at 70°C or more while idle. On Intel CPUs also when heat slowed it down for more than 1% of the time since the last start |
 | Battery | it holds less than 60% of what it held when new |
 | Memory | less than 10% is free, more than 90% of the swap is in use, programs have to wait for memory, or Linux had to kill one |
 | Disk | it is 80% full |
 | SSD | it is 70% worn, or reports errors |
 | WiFi | the adapter crashed 10 times or more in 7 days. Only shown for adapters that report crashes in a way sehatop knows |
 | System | a service failed, or the laptop was not shut down properly |
+| Linux version | it gets no more security updates. Only shown when the end is less than 60 days away or has passed |
 
 If your laptop doesn't have the hardware or the sensor for a check, that check is not shown.
+
+A problem you can't or don't want to fix now can be put aside with "I know about this". It moves to the end of the list and comes back when it gets worse.
 
 ## Cleaning and repairs
 
 - sehatop shows the command and asks before it cleans or repairs anything.
-- Only things that can be rebuilt are ticked at the start. Old system logs can't be, so they start unticked.
+- Only things that come back by themselves are ticked at the start. Old system logs don't. When you tick something like that, the question starts on Cancel.
+- `node_modules`, `.next` and `.nuxt` are only offered in projects that nobody has touched for 30 days. `node_modules` also needs a lock file, so that an install brings back the same versions, and it stays when there is a git repository in it or when you changed the code of a package since the last install. `.next` and `.nuxt` stay when the source of the pages is not next to them, as on many servers.
+- When sehatop changes a setting, such as the power profile, `u` changes it back.
 - Docker volumes, Flatpak apps and Steam games are listed with their size. sehatop never deletes them.
 - Commands that need `sudo` ask for your password in the terminal as usual. sehatop doesn't read it.
 
@@ -79,7 +84,7 @@ sehatop update      # install the newest version of sehatop
 sehatop --lang id   # Bahasa Indonesia
 ```
 
-Set `SEHATOP_LANG=id` to always use Indonesian. Rust projects are searched in the usual folders such as `~/dev`, `~/code` and `~/projects`; with `SEHATOP_DEV_ROOTS=~/one:~/two` only those are searched. The history is one text file, `~/.local/share/sehatop/history.jsonl`.
+Set `SEHATOP_LANG=id` to always use Indonesian. Rust and web projects are searched in the usual folders such as `~/dev`, `~/code` and `~/projects`; with `SEHATOP_DEV_ROOTS=~/one:~/two` only those are searched. The history is one text file, `~/.local/share/sehatop/history.jsonl`, and what you put aside is next to it in `known.json`.
 
 ## Supported laptops
 

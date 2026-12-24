@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process_group, waitid};
 
+use crate::checks;
+
 pub struct Output {
     /// Exit code. 127 = command missing, 124 = timed out, 126 = could not run.
     pub code: i32,
@@ -29,7 +31,64 @@ pub fn run(cmd: &[&str], timeout: Duration) -> Output {
     Output { code, stdout: String::from_utf8_lossy(&bytes).into_owned() }
 }
 
-/// The same for output that isn't text, and it also ends soon after `cancel` is set, with 130.
+/// Why a command that should change something did not do it.
+#[derive(Debug, PartialEq)]
+pub enum Failure {
+    Missing,
+    TimedOut,
+    /// It ended with an error. This is what it said about it, if anything.
+    Error(Option<String>),
+}
+
+/// Run a command that changes something, and find out why when it fails.
+pub fn attempt(cmd: &[&str], timeout: Duration) -> Result<(), Failure> {
+    // Nobody reads what it prints when it works, so the errors take the place of the output.
+    let errors_only = ["sh", "-c", "exec \"$0\" \"$@\" 2>&1 >/dev/null"];
+    let out = run(&[&errors_only, cmd].concat(), timeout);
+    match out.code {
+        0 => Ok(()),
+        127 => Err(Failure::Missing),
+        124 => Err(Failure::TimedOut),
+        _ => Err(Failure::Error(last_words(&out.stdout))),
+    }
+}
+
+/// These lines come last but only point to something else: the help, a log, a new version.
+const POINTERS: [&str; 3] = ["--help", "complete log of this run", "[notice]"];
+/// As much of a message as still reads like a part of a sentence.
+const LONGEST_WORDS: usize = 100;
+
+/// The last line that says something. Those before it are often only the way to the error.
+fn last_words(text: &str) -> Option<String> {
+    let says_something = |line: &String| {
+        line.contains(char::is_alphabetic) && !POINTERS.iter().any(|pointer| line.contains(pointer))
+    };
+    let line = text.split(['\n', '\r']).rev().map(plain).find(says_something)?;
+    Some(checks::fit(line.trim_end_matches('.'), LONGEST_WORDS))
+}
+
+/// The text without colours, control characters, and invisible ones that could turn it around.
+/// Nobody knows what a command prints.
+fn plain(line: &str) -> String {
+    let mut text = String::new();
+    let mut letters = line.chars();
+    while let Some(letter) = letters.next() {
+        match letter {
+            // Colours and movements end with a letter, the name of the window with a control character.
+            '\x1b' => match letters.next() {
+                Some('[') => drop(letters.find(|c| ('@'..='~').contains(c))),
+                Some(']') => drop(letters.find(|c| c.is_control())),
+                _ => {}
+            },
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' => {}
+            letter if letter.is_control() => text.push(' '),
+            letter => text.push(letter),
+        }
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The same as `run` for output that isn't text, and it also ends soon after `cancel` is set, with 130.
 pub fn run_until(command: &mut Command, timeout: Duration, cancel: &AtomicBool) -> (i32, Vec<u8>) {
     // Short enough that stopping feels immediate.
     const STEP: Duration = Duration::from_millis(50);
@@ -190,6 +249,37 @@ mod tests {
         // The child of the shell keeps the pipe open, so only a group kill ends this in time.
         assert_eq!(run(&["sh", "-c", "sleep 20 & sleep 20"], Duration::from_millis(200)).code, 124);
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_failed_attempt_tells_why() {
+        const LONG: Duration = Duration::from_secs(10);
+        let shell = |script: &str| attempt(&["sh", "-c", script], LONG);
+        let error = |text: &str| Err(Failure::Error(Some(text.to_string())));
+        assert_eq!(shell("echo fine; echo careful >&2"), Ok(()));
+        let full = "echo 'half of it'; echo Reading >&2; echo 'No room left.' >&2; exit 3";
+        assert_eq!(shell(full), error("No room left"));
+        assert_eq!(shell("echo 'not about the error'; exit 1"), Err(Failure::Error(None)));
+        assert_eq!(attempt(&["definitely-not-a-command"], LONG), Err(Failure::Missing));
+        assert_eq!(attempt(&["sleep", "20"], Duration::from_millis(100)), Err(Failure::TimedOut));
+        // A command gets its words as they are, whatever a shell would make of them.
+        assert_eq!(attempt(&["test", "a  $HOME *", "=", "a  $HOME *"], LONG), Ok(()));
+    }
+
+    #[test]
+    fn the_last_words_of_a_command_are_safe_to_show() {
+        let last = |text: &str| last_words(text).unwrap_or_default();
+        assert_eq!(last("Reading\nERROR: no such profile.\n\n  \n"), "ERROR: no such profile");
+        let npm = "npm error code EACCES\nnpm error A complete log of this run can be found in: /x";
+        assert_eq!(last(npm), "npm error code EACCES");
+        assert_eq!(last("unknown flag: --all\nSee 'docker builder prune --help'.\n"), "unknown flag: --all");
+        assert_eq!(last("10%\r20%\rDisk is full\r\n----\n"), "Disk is full");
+        // Colours, the name of the window, a bell, and text that runs from right to left.
+        let wild = "\x1b[1;31mError:\x1b[0m\x1b]0;evil\x07 it\x07 \u{202e}failed\u{202c}\tnow\x1b[2K";
+        assert_eq!(last(wild), "Error: it failed now");
+        assert_eq!(last_words("\x1b[2J\n \n"), None);
+        let long = last(&"very ".repeat(5000));
+        assert!(long.chars().count() <= LONGEST_WORDS && long.ends_with("very…"), "{long}");
     }
 
     /// Not there any more, or dead and waiting to be collected by its parent.

@@ -1,6 +1,6 @@
 [package]
 name = "sehatop"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Checks the health of a Linux laptop from the terminal"
@@ -15,7 +15,7 @@ chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 clap = { version = "4.6", features = ["derive"] }
 ratatui = "0.30.2"
 regex-lite = "0.1.9"
-rustix = { version = "1.1", features = ["fs", "process", "termios"] }
+rustix = { version = "1.1", features = ["fs", "process", "termios", "time"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 signal-hook = "0.3"

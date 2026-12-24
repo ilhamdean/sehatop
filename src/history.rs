@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::bench;
+use crate::checks;
 use crate::lang::Lang;
 use crate::model::{Data, Logs, Space};
 use crate::util;
@@ -72,6 +73,11 @@ fn place(custom: Option<&OsStr>, home: &Path) -> Place {
 
 fn my_place() -> Place {
     place(std::env::var_os("SEHATOP_HOME").as_deref(), &util::home())
+}
+
+/// Everything sehatop remembers is in this folder. It may not exist yet.
+pub(crate) fn folder() -> PathBuf {
+    my_place().file.parent().map(Path::to_path_buf).unwrap_or_default()
 }
 
 /// Start with a copy of the older tool's history when there is none yet.
@@ -305,39 +311,67 @@ fn disk_share(entry: &Entry, now: Option<&Space>) -> Option<f64> {
 
 // ---------------------------------------------------------------- the History page
 
-/// One line of the History page with its chart.
+/// One line of the History page, and everything about it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trend {
+    pub topic: Topic,
     /// "Disk used"
-    pub name: String,
-    /// Value and day it is compared with: ("60%", "12 Dec").
-    pub before: Option<(String, String)>,
+    pub name: &'static str,
+    /// The earlier value and the one now. With only one of them there is nothing to compare.
+    pub before: Option<String>,
     pub now: Option<String>,
-    /// "up 16 points", "no change", "not checked since"
+    /// The day of the earlier value: "12 Dec".
+    pub day: Option<String>,
+    /// "+18", "same", or why there is nothing to compare: "tested once".
     pub change: String,
-    /// The change is for the worse.
-    pub hot: bool,
-    /// "Disk used, 10 to 23 Dec"
-    pub chart_title: String,
-    /// One bar per day or per test, oldest first: label under the bar, and value (`None` = nothing
-    /// was measured that day).
-    pub bars: Vec<(String, Option<f64>)>,
-    /// Bottom and top of the chart, with their labels: (0.0, "0%"), (100.0, "100%").
-    pub low: (f64, String),
-    pub high: (f64, String),
+    pub verdict: Verdict,
+    /// The latest value is one that the Health page warns about.
+    pub alarming: bool,
+    /// The change in a sentence, and what a good value is.
+    pub about: [String; 2],
+    pub chart: Chart,
+}
+
+/// What a change means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Worse,
+    Better,
+    /// No more than it moves by itself.
+    Normal,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chart {
+    /// Oldest first. `None`: nothing was measured that day.
+    pub bars: Vec<(NaiveDate, Option<f64>)>,
+    /// How many of the newest days belong to the change. `None` when every bar is a test, however
+    /// many days lie between two of them.
+    pub days: Option<usize>,
+    /// Bottom and top.
+    pub low: f64,
+    pub high: f64,
+    /// Where the Health page starts to warn, and on which side of it.
+    pub limit: f64,
+    pub worse_above: bool,
+    pub unit: &'static str,
+    /// What to do while there are too few bars for a chart.
+    pub wait: &'static str,
 }
 
 /// A measured value and its day.
 type Point = (NaiveDate, f64);
 
-/// Days or tests in one chart: what fits beside its labels in 80 columns.
-const BARS: usize = 14;
+/// Days or tests in one chart, which is more than the widest window has room for.
+const BARS: usize = 45;
 /// Compare with about a month ago. Longer hides what changed lately, shorter hides slow changes.
 const COMPARE_DAYS: i64 = 30;
+/// From here on "12 Dec" would be taken for the one of this year.
+const OTHER_YEAR_DAYS: i64 = 330;
 
 /// What a trend is about, in the order of the page, which is also the order of importance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Topic {
+pub enum Topic {
     Disk,
     Battery,
     Wear,
@@ -345,24 +379,35 @@ enum Topic {
 }
 
 impl Topic {
-    const ALL: [Topic; 4] = [Topic::Disk, Topic::Battery, Topic::Wear, Topic::Heat];
-
-    fn name(self, lang: Lang) -> &'static str {
+    /// Keeps the selection on its line while others arrive.
+    pub fn id(self) -> &'static str {
         match self {
-            Topic::Disk => lang.t("Disk used", "Disk terpakai"),
-            Topic::Battery => lang.t("Battery capacity", "Kapasitas baterai"),
-            Topic::Wear => lang.t("SSD wear", "Keausan SSD"),
-            Topic::Heat => lang.t("Temperature under load", "Suhu saat kerja berat"),
+            Topic::Disk => "disk",
+            Topic::Battery => "battery",
+            Topic::Wear => "wear",
+            Topic::Heat => "heat",
         }
     }
 
-    /// A battery changes so slowly that a tenth counts; for the others it is noise.
-    fn number(self, value: f64, lang: Lang) -> String {
-        let tenths = (value * 10.0).round();
+    /// At most 16 characters, so a line fits beside the smallest pane.
+    fn name(self, lang: Lang) -> &'static str {
         match self {
-            Topic::Battery if tenths % 10.0 != 0.0 => lang.num(tenths / 10.0, 1),
-            _ => lang.num(value.round(), 0),
+            Topic::Disk => lang.t("Disk used", "Disk terpakai"),
+            Topic::Battery => lang.t("Battery capacity", "Kondisi baterai"),
+            Topic::Wear => lang.t("SSD wear", "Keausan SSD"),
+            Topic::Heat => lang.t("Heat under load", "Suhu tes beban"),
         }
+    }
+
+    /// The value as it is shown. A battery changes so slowly that a tenth counts; for the others it
+    /// is noise.
+    fn rounded(self, value: f64) -> f64 {
+        if self == Topic::Battery { (value * 10.0).round() / 10.0 } else { value.round() }
+    }
+
+    fn number(self, value: f64, lang: Lang) -> String {
+        let value = self.rounded(value);
+        lang.num(value, usize::from(value.fract() != 0.0))
     }
 
     fn show(self, value: f64, lang: Lang) -> String {
@@ -370,105 +415,214 @@ impl Topic {
         format!("{}{unit}", self.number(value, lang))
     }
 
+    /// "+18", or "same".
     fn change(self, delta: f64, lang: Lang) -> String {
-        // Less than half a point would be shown as 0.
-        if delta.abs() < 0.5 {
-            return lang.t("no change", "tetap").to_string();
+        if delta == 0.0 {
+            return lang.t("same", "sama").to_string();
         }
-        let size = self.number(delta.abs(), lang);
-        let unit = match self {
-            Topic::Heat => "°C",
-            _ if size == "1" => lang.t(" point", " poin"),
-            _ => lang.t(" points", " poin"),
-        };
-        format!("{} {size}{unit}", self.direction(delta > 0.0, lang))
+        let sign = if delta > 0.0 { "+" } else { "−" };
+        // Next to ten points or more a tenth is noise for a battery, too.
+        let size = if delta.abs() >= 10.0 { delta.abs().round() } else { delta.abs() };
+        format!("{sign}{}", self.number(size, lang))
     }
 
-    fn direction(self, up: bool, lang: Lang) -> &'static str {
-        if up { lang.t("up", "naik") } else { lang.t("down", "turun") }
+    /// The same as a sentence.
+    fn change_since(self, delta: f64, day: &str, lang: Lang) -> String {
+        let (up, size) = (delta > 0.0, self.number(delta.abs(), lang));
+        if self == Topic::Heat {
+            let than = lang.t("than in the test before, on", "dari tes sebelumnya,");
+            return match (delta == 0.0, up) {
+                (true, _) => lang.t(
+                    format!("The same as in the test before, on {day}."),
+                    format!("Sama seperti tes sebelumnya, {day}."),
+                ),
+                (_, true) => format!("{size}°C {} {than} {day}.", lang.t("hotter", "lebih panas")),
+                (_, false) => format!("{size}°C {} {than} {day}.", lang.t("cooler", "lebih dingin")),
+            };
+        }
+        if delta == 0.0 {
+            return lang.t(format!("The same as on {day}."), format!("Masih sama seperti {day}."));
+        }
+        let direction = if up { lang.t("Up", "Naik") } else { lang.t("Down", "Turun") };
+        let points = if size == "1" { "point" } else { "points" };
+        lang.t(
+            format!("{direction} {size} {points} since {day}."),
+            format!("{direction} {size} poin sejak {day}."),
+        )
+    }
+
+    /// Why there is nothing to compare, for the line and as a sentence. `earlier` is the day of the
+    /// only value when that isn't today's.
+    fn alone(self, earlier: Option<&str>, lang: Lang) -> (&'static str, String) {
+        let Some(day) = earlier else {
+            let sentence = lang.t("Read for the first time today.", "Baru dicatat pertama kali hari ini.");
+            return (lang.t("first day", "hari pertama"), sentence.to_string());
+        };
+        match self {
+            Topic::Heat => (
+                lang.t("tested once", "sekali dites"),
+                lang.t(format!("Tested once, on {day}."), format!("Baru sekali dites, {day}.")),
+            ),
+            Topic::Wear => (
+                lang.t("checked once", "sekali dicek"),
+                lang.t(format!("Checked once, on {day}."), format!("Baru sekali dicek, {day}.")),
+            ),
+            Topic::Disk | Topic::Battery => (
+                lang.t("not read yet", "belum dibaca"),
+                lang.t(format!("Last read on {day}."), format!("Terakhir dibaca {day}.")),
+            ),
+        }
+    }
+
+    /// The Health page warns from here on.
+    fn limit(self) -> f64 {
+        match self {
+            Topic::Disk => checks::DISK_LIMIT,
+            Topic::Battery => checks::BATTERY_LIMIT,
+            Topic::Wear => checks::WEAR_LIMIT,
+            Topic::Heat => checks::HEAT_LIMIT,
+        }
     }
 
     /// Whether more of it is bad news.
-    fn up_is_worse(self) -> bool {
+    fn worse_above(self) -> bool {
         self != Topic::Battery
     }
 
-    fn is_worse(self, delta: f64) -> bool {
+    fn is_alarming(self, value: f64) -> bool {
+        if self.worse_above() { value >= self.limit() } else { value < self.limit() }
+    }
+
+    fn good_value(self, lang: Lang) -> String {
+        let limit = self.show(self.limit(), lang);
         match self {
+            Topic::Disk => {
+                lang.t(format!("Above {limit} it gets tight."), format!("Di atas {limit} mulai sempit."))
+            }
+            Topic::Battery => lang.t(
+                format!("It was 100% when new. Below {limit} it runs out fast."),
+                format!("Saat baru 100%. Di bawah {limit} jadi cepat habis."),
+            ),
+            Topic::Wear => lang.t(
+                format!("From {limit} on, plan for a new SSD."),
+                format!("Mulai {limit}, siapkan SSD pengganti."),
+            ),
+            Topic::Heat => {
+                lang.t(format!("It should stay below {limit}."), format!("Sebaiknya di bawah {limit}."))
+            }
+        }
+    }
+
+    fn verdict(self, delta: f64) -> Verdict {
+        let noise = match self {
             // Downloads and builds move the disk a few points within a normal day.
-            Topic::Disk => delta >= 5.0,
+            Topic::Disk => 5.0,
             // The battery's own estimate wobbles by about a point.
-            Topic::Battery => delta <= -2.0,
+            Topic::Battery => 2.0,
             // Wear counts in whole points and only ever goes up; one or two is normal use.
-            Topic::Wear => delta >= 5.0,
+            Topic::Wear => 5.0,
             // A warmer room alone moves the result by a few degrees.
-            Topic::Heat => delta >= 5.0,
-        }
-    }
-
-    fn nothing_new(self, lang: Lang) -> &'static str {
-        match self {
-            Topic::Heat => lang.t("not tested since", "belum dites lagi"),
-            _ => lang.t("not checked since", "belum dicek lagi"),
-        }
-    }
-
-    fn range(self) -> ((f64, String), (f64, String)) {
-        match self {
-            // Hardly any laptop stays below 40°C under load, and CPUs stop themselves around 100°C.
-            Topic::Heat => ((40.0, "40°".into()), (100.0, "100°".into())),
-            _ => ((0.0, "0%".into()), (100.0, "100%".into())),
-        }
-    }
-
-    fn trend(self, before: Option<Point>, now: Option<f64>, chart: Chart, lang: Lang) -> Trend {
-        let delta = before.zip(now).map(|((_, old), new)| new - old);
-        let change = match (delta, now) {
-            (Some(delta), _) => self.change(delta, lang),
-            (None, None) => self.nothing_new(lang).to_string(),
-            (None, Some(_)) => lang.t("first reading", "baru dicatat").to_string(),
+            Topic::Heat => 5.0,
         };
-        let (low, high) = self.range();
+        let worse = if self.worse_above() { delta } else { -delta };
+        if worse >= noise {
+            Verdict::Worse
+        } else if worse <= -noise {
+            Verdict::Better
+        } else {
+            Verdict::Normal
+        }
+    }
+
+    /// The headline when this is the most important change. At most 35 characters, which is what
+    /// fits beside the smallest pane.
+    fn news(self, worse: bool, day: &str, lang: Lang) -> String {
+        let (en, id) = match (self, worse) {
+            (Topic::Disk, true) => ("Disk use is up since", "Disk makin penuh sejak"),
+            (Topic::Disk, false) => ("Disk use is down since", "Disk makin lega sejak"),
+            (Topic::Battery, true) => ("The battery holds less since", "Kondisi baterai turun sejak"),
+            (Topic::Battery, false) => ("The battery holds more since", "Kondisi baterai naik sejak"),
+            (Topic::Wear, true) => ("The SSD is more worn than on", "SSD makin aus sejak"),
+            (Topic::Wear, false) => ("The SSD is less worn than on", "Keausan SSD turun sejak"),
+            (Topic::Heat, true) => ("Hotter under load than on", "Tes beban makin panas sejak"),
+            (Topic::Heat, false) => ("Cooler under load than on", "Tes beban makin adem sejak"),
+        };
+        format!("{} {day}", lang.t(en, id))
+    }
+
+    fn wait(self, lang: Lang) -> &'static str {
+        match self {
+            Topic::Disk | Topic::Battery => lang.t(
+                "A chart appears here once you have opened sehatop on three days.",
+                "Grafiknya muncul di sini setelah kamu buka sehatop di tiga hari.",
+            ),
+            Topic::Wear => lang.t(
+                "A chart appears here after three checks of the SSD.",
+                "Grafiknya muncul di sini setelah SSD tiga kali dicek.",
+            ),
+            Topic::Heat => lang.t(
+                "A chart appears here after three load tests. You find the test on the Health page, under \
+                 Cooling.",
+                "Grafiknya muncul di sini setelah tiga tes beban. Tesnya ada di halaman Kondisi, di baris \
+                 Pendinginan.",
+            ),
+        }
+    }
+
+    fn chart(self, bars: Vec<(NaiveDate, Option<f64>)>, days: Option<usize>, lang: Lang) -> Chart {
+        // Hardly any laptop stays below 40°C under load, and CPUs stop themselves around 100°C.
+        let (low, unit) = if self == Topic::Heat { (40.0, "°") } else { (0.0, "%") };
+        let (limit, worse_above, wait) = (self.limit(), self.worse_above(), self.wait(lang));
+        Chart { bars, days, low, high: 100.0, limit, worse_above, unit, wait }
+    }
+
+    fn trend(
+        self,
+        before: Option<Point>,
+        now: Option<f64>,
+        chart: Chart,
+        today: NaiveDate,
+        lang: Lang,
+    ) -> Trend {
+        let day = before.map(|(day, _)| day_text(day, today, lang));
+        // The difference between the numbers that are shown, or "56% → 57%" could be "same".
+        let delta = before.zip(now).map(|((_, old), new)| {
+            let delta = self.rounded(new) - self.rounded(old);
+            (delta * 10.0).round() / 10.0
+        });
+        let (change, sentence) = match (delta, &day) {
+            (Some(delta), Some(day)) => (self.change(delta, lang), self.change_since(delta, day, lang)),
+            _ => {
+                let (words, sentence) = self.alone(day.as_deref(), lang);
+                (words.to_string(), sentence)
+            }
+        };
         Trend {
-            name: self.name(lang).to_string(),
-            before: before.map(|(day, value)| (self.show(value, lang), short_day(day, lang))),
+            topic: self,
+            name: self.name(lang),
+            before: before.map(|(_, value)| self.show(value, lang)),
             now: now.map(|value| self.show(value, lang)),
+            day,
             change,
-            hot: delta.is_some_and(|d| self.is_worse(d)),
-            chart_title: format!("{}, {}", self.name(lang), span(chart.from, chart.to, lang)),
-            bars: chart.bars,
-            low,
-            high,
+            verdict: delta.map_or(Verdict::Normal, |delta| self.verdict(delta)),
+            alarming: now.or(before.map(|(_, value)| value)).is_some_and(|value| self.is_alarming(value)),
+            about: [sentence, self.good_value(lang)],
+            chart,
         }
     }
 }
 
-struct Chart {
-    from: NaiveDate,
-    to: NaiveDate,
-    bars: Vec<(String, Option<f64>)>,
-}
-
-fn short_day(day: NaiveDate, lang: Lang) -> String {
-    lang.day(&day.to_string())
-}
-
-/// "10 to 23 Dec", "28 Nov to 11 Dec", "9 Dec".
-fn span(from: NaiveDate, to: NaiveDate, lang: Lang) -> String {
-    let end = short_day(to, lang);
-    if from == to {
-        return end;
-    }
-    let same_month = (from.year(), from.month()) == (to.year(), to.month());
-    let start = if same_month { from.day().to_string() } else { short_day(from, lang) };
-    format!("{start} {} {end}", lang.t("to", "sampai"))
+/// "12 Dec", with its year when it isn't the last 12 December.
+pub(crate) fn day_text(day: NaiveDate, today: NaiveDate, lang: Lang) -> String {
+    let short = lang.day(&day.to_string());
+    if (today - day).num_days() > OTHER_YEAR_DAYS { format!("{short} {}", day.year()) } else { short }
 }
 
 pub fn trends(entries: &[Entry], data: &Data, lang: Lang) -> Vec<Trend> {
     trends_on(entries, data, lang, Local::now().date_naive())
 }
 
-fn trends_on(entries: &[Entry], data: &Data, lang: Lang, today: NaiveDate) -> Vec<Trend> {
+pub(crate) fn trends_on(entries: &[Entry], data: &Data, lang: Lang, today: NaiveDate) -> Vec<Trend> {
     let root = data.disk.as_ref().and_then(|d| d.root);
     let health = data.battery.as_ref().filter(|b| b.present).and_then(|b| b.health_pct);
     let snapshots = |value: &dyn Fn(&Entry) -> Option<f64>| -> Vec<Point> {
@@ -487,13 +641,17 @@ fn trends_on(entries: &[Entry], data: &Data, lang: Lang, today: NaiveDate) -> Ve
         wear.retain(|(day, _)| *day != today);
         wear.push((today, now));
     }
-    let heat: Vec<Point> =
-        load_tests(entries).iter().filter_map(|(e, max)| Some((e.date()?, *max))).collect();
+    // A CPU that was far too slow makes little heat, which would look like better cooling.
+    let heat: Vec<Point> = load_tests(entries)
+        .iter()
+        .filter(|(e, _)| checks::slow_test(e).is_none())
+        .filter_map(|(e, max)| Some((e.date()?, *max)))
+        .collect();
     [
         per_day(Topic::Disk, &disk, root.map(|r| r.pct), today, lang),
         per_day(Topic::Battery, &battery, health, today, lang),
-        ssd_wear(&wear, live_wear.is_some(), lang),
-        per_test(Topic::Heat, &heat, lang),
+        ssd_wear(&wear, live_wear.is_some(), today, lang),
+        per_test(Topic::Heat, &heat, today, lang),
     ]
     .into_iter()
     .flatten()
@@ -516,98 +674,84 @@ fn per_day(topic: Topic, points: &[Point], now: Option<f64>, today: NaiveDate, l
     if before.is_none() && now.is_none() {
         return None;
     }
-    let days: Vec<NaiveDate> =
-        (0..BARS as u64).rev().filter_map(|back| today.checked_sub_days(Days::new(back))).collect();
-    let bars = days.iter().map(|&day| {
-        let value = if day == today { now } else { last_of(day) };
-        (day.day().to_string(), value)
-    });
-    let chart = Chart { from: *days.first()?, to: today, bars: bars.collect() };
-    Some(topic.trend(before, now, chart, lang))
+    let days = (0..BARS as u64).rev().filter_map(|back| today.checked_sub_days(Days::new(back)));
+    let bars = days.map(|day| (day, if day == today { now } else { last_of(day) })).collect();
+    let since = before.map_or(0, |(day, _)| (today - day).num_days());
+    // What is older than a month doesn't have to be in view.
+    let since = if since <= COMPARE_DAYS { since as usize + 1 } else { 0 };
+    Some(topic.trend(before, now, topic.chart(bars, Some(since), lang), today, lang))
 }
 
 /// A single test is the thing to compare the next one with, so it stands under "before".
-fn per_test(topic: Topic, points: &[Point], lang: Lang) -> Option<Trend> {
+fn per_test(topic: Topic, points: &[Point], today: NaiveDate, lang: Lang) -> Option<Trend> {
     let (before, now) = match points {
         [] => return None,
         [only] => (*only, None),
         [.., before, now] => (*before, Some(now.1)),
     };
-    Some(topic.trend(Some(before), now, bar_per_point(points)?, lang))
+    Some(topic.trend(Some(before), now, bar_per_point(topic, points, lang), today, lang))
 }
 
 /// Readings of one week hardly differ, so unlike a test the last one is compared with a month
 /// before. `live`: it is what the SSD says right now, and not the thing to compare the next one with.
-fn ssd_wear(points: &[Point], live: bool, lang: Lang) -> Option<Trend> {
+fn ssd_wear(points: &[Point], live: bool, today: NaiveDate, lang: Lang) -> Option<Trend> {
     let last = *points.last()?;
     let (before, now) = match a_month_before(last.0, points) {
         None if !live => (Some(last), None),
         before => (before, Some(last.1)),
     };
-    Some(Topic::Wear.trend(before, now, bar_per_point(points)?, lang))
+    Some(Topic::Wear.trend(before, now, bar_per_point(Topic::Wear, points, lang), today, lang))
 }
 
-fn bar_per_point(points: &[Point]) -> Option<Chart> {
+fn bar_per_point(topic: Topic, points: &[Point], lang: Lang) -> Chart {
     let shown = &points[points.len().saturating_sub(BARS)..];
-    Some(Chart {
-        from: shown.first()?.0,
-        to: shown.last()?.0,
-        bars: shown.iter().map(|(day, value)| (day.day().to_string(), Some(*value))).collect(),
-    })
+    topic.chart(shown.iter().map(|(day, value)| (*day, Some(*value))).collect(), None, lang)
 }
 
 /// The most important change in one sentence: "Disk use is up since 12 Dec".
 pub fn headline(trends: &[Trend], lang: Lang) -> String {
-    let topic = |t: &Trend| Topic::ALL.into_iter().find(|topic| topic.name(lang) == t.name);
-    let compared: Vec<(&Trend, &str)> = trends
-        .iter()
-        .filter(|t| t.now.is_some())
-        .filter_map(|t| Some((t, t.before.as_ref()?.1.as_str())))
-        .collect();
-    let worst = compared.iter().filter(|(t, _)| t.hot).find_map(|(t, day)| Some((topic(t)?, *day)));
-    if let Some((topic, day)) = worst {
-        return match topic {
-            Topic::Disk => {
-                lang.t(format!("Disk use is up since {day}"), format!("Disk makin penuh sejak {day}"))
-            }
-            Topic::Battery => lang.t(
-                format!("Battery capacity is down since {day}"),
-                format!("Kapasitas baterai turun sejak {day}"),
-            ),
-            Topic::Wear => {
-                lang.t(format!("The SSD is more worn than on {day}"), format!("SSD makin aus sejak {day}"))
-            }
-            Topic::Heat => lang.t(
-                format!("It gets hotter under load than on {day}"),
-                format!("Lebih panas saat kerja berat daripada {day}"),
-            ),
-        };
+    let compared = || trends.iter().filter(|t| t.now.is_some()).filter_map(|t| Some((t, t.day.as_deref()?)));
+    for (verdict, worse) in [(Verdict::Worse, true), (Verdict::Better, false)] {
+        if let Some((trend, day)) = compared().find(|(t, _)| t.verdict == verdict) {
+            return trend.topic.news(worse, day, lang);
+        }
     }
-    let Some((_, day)) = compared.first() else {
-        return lang.t("Nothing to compare yet", "Belum ada yang bisa dibandingkan").to_string();
-    };
-    // After a big clean-up "nothing has changed" would be wrong, though nothing got worse.
-    let better = |(t, _): &(&Trend, &str)| {
-        topic(t).is_some_and(|topic| t.change.starts_with(topic.direction(!topic.up_is_worse(), lang)))
-    };
-    if compared.iter().any(better) {
-        return lang.t(
-            format!("Nothing has become much worse since {day}"),
-            format!("Tidak ada yang jauh memburuk sejak {day}"),
-        );
+    match compared().next() {
+        Some((_, day)) => {
+            lang.t(format!("Not much has changed since {day}"), format!("Belum banyak berubah sejak {day}"))
+        }
+        None => lang.t("Nothing to compare yet", "Belum ada yang bisa dibandingkan").to_string(),
     }
-    lang.t(format!("Nothing has changed much since {day}"), format!("Belum banyak yang berubah sejak {day}"))
 }
 
-/// What happened when, newest first: ("9 Dec", "Load test reached 95°C").
+/// The user is here for the first time: what was read is all from today.
+pub fn is_first_day(trends: &[Trend]) -> bool {
+    let daily = |t: &&Trend| matches!(t.topic, Topic::Disk | Topic::Battery);
+    trends.iter().all(|t| t.before.is_none() || t.now.is_none())
+        && trends.iter().filter(daily).all(|t| t.before.is_none())
+}
+
+/// What happened when, newest first: ("9 Dec", "Load test reached 95°C"). A note says the main
+/// thing before its first comma, for places without room for more.
 pub fn notes(entries: &[Entry], lang: Lang) -> Vec<(String, String)> {
-    entries.iter().rev().filter_map(|e| Some((lang.day(&e.ts), note(e, lang)?))).collect()
+    notes_on(entries, lang, Local::now().date_naive())
 }
 
-/// `None` for a kind that a newer version may have written.
+fn notes_on(entries: &[Entry], lang: Lang, today: NaiveDate) -> Vec<(String, String)> {
+    entries.iter().rev().filter_map(|entry| Some((day(entry, lang, today), note(entry, lang)?))).collect()
+}
+
+/// "9 Dec", and the year when it isn't this one.
+pub(crate) fn day(entry: &Entry, lang: Lang, today: NaiveDate) -> String {
+    let short = lang.day(&entry.ts);
+    let year = entry.date().map(|day| day.year()).filter(|year| *year != today.year());
+    year.map_or(short.clone(), |year| format!("{short} {year}"))
+}
+
+/// `None` for the numbers of a day, which nobody did anything for, and for a kind that a newer
+/// version may have written.
 fn note(entry: &Entry, lang: Lang) -> Option<String> {
     Some(match entry.kind.as_str() {
-        "snapshot" => lang.t("Health saved", "Kondisi disimpan").to_string(),
         "stress" => stress_note(entry, lang),
         "disk" => disk_note(entry, lang),
         "smart" => match entry.num("percentage_used").map(|v| lang.num(v, 0)) {
@@ -621,6 +765,19 @@ fn note(entry: &Entry, lang: Lang) -> Option<String> {
 fn stress_note(entry: &Entry, lang: Lang) -> String {
     let max = entry.num("max_temp_c").map(|v| lang.num(v, 0));
     let stopped = entry.data.get("cancelled").and_then(Value::as_bool) == Some(true);
+    if let Some(slow) = checks::slow_test(entry).filter(|_| !stopped) {
+        let speed = format!("{} MHz", lang.num(slow.mhz, 0));
+        return match slow.on_purpose {
+            true => lang.t(
+                format!("Load test: slow on purpose, only {speed} to save power"),
+                format!("Tes beban: sengaja pelan, cuma {speed} karena hemat daya"),
+            ),
+            false => lang.t(
+                format!("Load test: held back, only {speed}"),
+                format!("Tes beban: tertahan, cuma {speed}"),
+            ),
+        };
+    }
     match (max, stopped) {
         (_, true) => lang.t("Load test stopped early", "Tes beban dihentikan").to_string(),
         (Some(max), _) => lang.t(format!("Load test reached {max}°C"), format!("Tes beban mencapai {max}°C")),
@@ -642,7 +799,7 @@ fn disk_note(entry: &Entry, lang: Lang) -> String {
     .into_iter()
     .flatten()
     .collect();
-    let name = lang.t("Disk speed test", "Tes kecepatan disk");
+    let name = lang.t("Disk test", "Tes disk");
     if parts.is_empty() { name.to_string() } else { format!("{name}: {}", parts.join(", ")) }
 }
 
@@ -819,9 +976,12 @@ mod tests {
         let entries = load_from(&place);
         assert_eq!(latest(&entries, "smart").unwrap().num("percentage_used"), Some(23.0));
         assert_eq!(load_tests(&entries).last().unwrap().1, 95.0);
-        assert_eq!(notes(&entries, En)[0], ("10 Dec".to_string(), "SSD check: 23% worn".to_string()));
+        assert_eq!(
+            notes_on(&entries, En, today())[0],
+            ("10 Dec".to_string(), "SSD check: 23% worn".to_string())
+        );
         let heat = trend(&entries, Topic::Heat);
-        assert_eq!((heat.before, heat.now), (pair("95°C", "9 Dec"), None));
+        assert_eq!((then(&heat), heat.now), (pair("95°C", "9 Dec"), None));
         assert_eq!(fs::read_to_string(&place.file).unwrap().lines().count(), 5, "the file keeps them");
     }
 
@@ -939,6 +1099,11 @@ mod tests {
         Some((value.to_string(), day.to_string()))
     }
 
+    /// What the value is compared with.
+    fn then(trend: &Trend) -> Option<(String, String)> {
+        trend.before.clone().zip(trend.day.clone())
+    }
+
     #[test]
     fn compares_with_the_oldest_snapshot_of_the_last_30_days() {
         let entries = [
@@ -948,50 +1113,118 @@ mod tests {
             snapshot_entry("2026-12-24", 76.0, 55.7),
         ];
         let disk = trend(&entries, Topic::Disk);
-        assert_eq!((disk.before, disk.now.as_deref()), (pair("60%", "24 Nov"), Some("76%")));
-        assert_eq!((disk.change.as_str(), disk.hot), ("up 16 points", true));
+        assert_eq!((then(&disk), disk.now.as_deref()), (pair("60%", "24 Nov"), Some("76%")));
+        assert_eq!((disk.change.as_str(), disk.verdict), ("+16", Verdict::Worse));
+        assert_eq!(disk.chart.days, Some(31), "from that day to today");
         let battery = trend(&entries, Topic::Battery);
-        assert_eq!((battery.before, battery.now.as_deref()), (pair("55.8%", "24 Nov"), Some("55.7%")));
-        assert_eq!((battery.change.as_str(), battery.hot), ("no change", false));
-        // Without one in that time, the newest older one.
+        assert_eq!((then(&battery), battery.now.as_deref()), (pair("55.8%", "24 Nov"), Some("55.7%")));
+        assert_eq!((battery.change.as_str(), battery.verdict), ("−0.1", Verdict::Normal));
+        // Without one in that time, the newest older one. The chart doesn't have to go back so far.
         let disk = trend(&entries[..1], Topic::Disk);
-        assert_eq!(disk.before, pair("20%", "23 Nov"));
+        assert_eq!((then(&disk), disk.chart.days), (pair("20%", "23 Nov"), Some(0)));
     }
 
     #[test]
     fn todays_snapshot_is_not_a_comparison() {
         let disk = trend(&[snapshot_entry("2026-12-24", 10.0, 50.0)], Topic::Disk);
-        assert_eq!((disk.before, disk.change.as_str(), disk.hot), (None, "first reading", false));
+        assert_eq!((then(&disk), disk.change.as_str(), disk.verdict), (None, "first day", Verdict::Normal));
+        assert_eq!(disk.about[0], "Read for the first time today.");
     }
 
     #[test]
     fn old_disk_numbers_are_converted_to_the_way_df_counts() {
         // 493.4 GB in all, but only 351 + 109 = 460 GB for the user.
         let old = [entry("2026-12-12", "snapshot", json!({"disk_used_pct": 60}))];
-        assert_eq!(trend(&old, Topic::Disk).before, pair("64%", "12 Dec"));
+        assert_eq!(then(&trend(&old, Topic::Disk)), pair("64%", "12 Dec"));
         let full = [entry("2026-12-12", "snapshot", json!({"disk_used_pct": 95}))];
-        assert_eq!(trend(&full, Topic::Disk).before, pair("100%", "12 Dec"));
+        assert_eq!(then(&trend(&full, Topic::Disk)), pair("100%", "12 Dec"));
         let new = [entry("2026-12-12", "snapshot", json!({"disk_used_pct": 60, "disk_total": 5}))];
-        assert_eq!(trend(&new, Topic::Disk).before, pair("60%", "12 Dec"));
+        assert_eq!(then(&trend(&new, Topic::Disk)), pair("60%", "12 Dec"));
     }
 
     #[test]
-    fn a_change_for_the_worse_is_hot() {
-        let hot = |topic: Topic, delta| topic.is_worse(delta);
-        assert!(hot(Topic::Disk, 5.0) && !hot(Topic::Disk, 4.9) && !hot(Topic::Disk, -20.0));
-        assert!(hot(Topic::Battery, -2.0) && !hot(Topic::Battery, -1.9) && !hot(Topic::Battery, 20.0));
-        assert!(hot(Topic::Wear, 5.0) && !hot(Topic::Wear, 4.0));
-        assert!(hot(Topic::Heat, 5.0) && !hot(Topic::Heat, 4.9));
+    fn only_a_change_that_matters_is_worse_or_better() {
+        use Verdict::{Better, Normal, Worse};
+        for (topic, deltas) in [
+            (Topic::Disk, [(5.0, Worse), (4.0, Normal), (-4.0, Normal), (-5.0, Better)]),
+            (Topic::Battery, [(-2.0, Worse), (-1.9, Normal), (1.9, Normal), (2.0, Better)]),
+            (Topic::Wear, [(5.0, Worse), (4.0, Normal), (0.0, Normal), (-5.0, Better)]),
+            (Topic::Heat, [(5.0, Worse), (4.0, Normal), (-4.0, Normal), (-5.0, Better)]),
+        ] {
+            for (delta, verdict) in deltas {
+                assert_eq!(topic.verdict(delta), verdict, "{topic:?} {delta}");
+            }
+        }
     }
 
     #[test]
     fn changes_in_words() {
-        assert_eq!(Topic::Disk.change(0.49, En), "no change");
-        assert_eq!(Topic::Disk.change(0.5, En), "up 1 point");
-        assert_eq!(Topic::Battery.change(-2.0, En), "down 2 points");
-        assert_eq!(Topic::Battery.change(-6.3, Id), "turun 6,3 poin");
-        assert_eq!(Topic::Heat.change(7.0, En), "up 7°C");
-        assert_eq!(Topic::Heat.change(0.0, Id), "tetap");
+        assert_eq!(Topic::Disk.change(0.0, En), "same");
+        assert_eq!(Topic::Disk.change(-22.0, En), "−22");
+        assert_eq!(Topic::Battery.change(-6.3, Id), "−6,3");
+        assert_eq!(Topic::Battery.change(-12.3, En), "−12", "a tenth is noise next to that");
+        let said = |topic: Topic, delta, lang| topic.change_since(delta, "9 Dec", lang);
+        assert_eq!(said(Topic::Disk, 1.0, En), "Up 1 point since 9 Dec.");
+        assert_eq!(said(Topic::Battery, -6.3, Id), "Turun 6,3 poin sejak 9 Dec.");
+        assert_eq!(said(Topic::Wear, 0.0, En), "The same as on 9 Dec.");
+        assert_eq!(said(Topic::Heat, 7.0, En), "7°C hotter than in the test before, on 9 Dec.");
+        assert_eq!(said(Topic::Heat, -7.0, Id), "7°C lebih dingin dari tes sebelumnya, 9 Dec.");
+        assert_eq!(said(Topic::Heat, 0.0, En), "The same as in the test before, on 9 Dec.");
+    }
+
+    #[test]
+    fn a_change_is_the_difference_between_the_numbers_on_the_screen() {
+        // 76.3% now, so it is less than a point more than 75.6%, and both are shown as 76%.
+        let change = |was: f64| {
+            let disk = trend(&[snapshot_entry("2026-12-20", was, 55.7)], Topic::Disk);
+            (disk.before.unwrap(), disk.change)
+        };
+        assert_eq!(change(75.6), ("76%".into(), "same".into()));
+        assert_eq!(change(75.4), ("75%".into(), "+1".into()));
+    }
+
+    #[test]
+    fn a_day_of_another_year_says_so() {
+        let disk = |day: &str| trend(&[snapshot_entry(day, 50.0, 55.7)], Topic::Disk);
+        assert_eq!(disk("2026-02-02").day.unwrap(), "2 Feb");
+        assert_eq!(disk("2025-12-20").about[0], "Up 26 points since 20 Dec 2025.");
+    }
+
+    /// The Health page and this one must never disagree about what is too much.
+    #[test]
+    fn the_limits_are_those_of_the_health_page() {
+        let warns = |data: &Data, history: &[Entry], id: &str| {
+            let checks = checks::evaluate(data, history, &crate::known::Known::default(), En);
+            checks.iter().find(|c| c.id == id).unwrap().level == checks::Level::Attention
+        };
+        let alarming = |data: &Data, history: &[Entry], topic: Topic| {
+            let all = trends_on(history, data, En, today());
+            all.iter().find(|t| t.topic == topic).unwrap().alarming
+        };
+        for (used, warn) in [(79.9, false), (80.0, true)] {
+            let mut data = sample();
+            data.disk.as_mut().unwrap().root.as_mut().unwrap().pct = used;
+            assert_eq!((warns(&data, &[], "disk"), alarming(&data, &[], Topic::Disk)), (warn, warn));
+        }
+        for (health, warn) in [(59.9, true), (60.0, false)] {
+            let mut data = sample();
+            data.battery.as_mut().unwrap().health_pct = Some(health);
+            assert_eq!((warns(&data, &[], "battery"), alarming(&data, &[], Topic::Battery)), (warn, warn));
+        }
+        for (used, warn) in [(69.0, false), (70.0, true)] {
+            let mut data = live();
+            data.disk.as_mut().unwrap().smart.as_mut().unwrap().percentage_used = Some(used);
+            assert_eq!((warns(&data, &[], "ssd"), alarming(&data, &[], Topic::Wear)), (warn, warn));
+        }
+        for (max, warn) in [(89.0, false), (90.0, true)] {
+            // Whether the CPU slowed down decides about the warning, too.
+            let test = json!({"max_temp_c": max, "start_mhz": 4000, "avg_mhz_late": 4000});
+            let history = [entry("2026-12-20", "stress", test)];
+            assert_eq!(alarming(&sample(), &history, Topic::Heat), warn);
+            let checks = checks::evaluate(&sample(), &history, &crate::known::Known::default(), En);
+            let limit = checks.iter().find(|c| c.id == "cooling").unwrap().detail.temperature_limit;
+            assert_eq!(limit, Some(Topic::Heat.limit()));
+        }
     }
 
     #[test]
@@ -1002,12 +1235,11 @@ mod tests {
             snapshot_entry("2026-12-24", 1.0, 1.0),
         ];
         let disk = trend(&entries, Topic::Disk);
-        assert_eq!(disk.chart_title, "Disk used, 11 to 24 Dec");
-        assert_eq!(disk.bars.len(), 14);
-        assert_eq!(disk.bars[0], ("11".to_string(), None));
-        assert_eq!(disk.bars[1], ("12".to_string(), Some(52.0)));
-        assert_eq!(disk.bars[13], ("24".to_string(), Some(76.3)), "today is the current reading");
-        assert_eq!((disk.low, disk.high), ((0.0, "0%".to_string()), (100.0, "100%".to_string())));
+        let bars = &disk.chart.bars[BARS - 14..];
+        assert_eq!((bars[0].0, bars[13].0), (today() - Days::new(13), today()));
+        assert_eq!((bars[0].1, bars[1].1), (None, Some(52.0)));
+        assert_eq!(bars[13].1, Some(76.3), "today is the current reading");
+        assert_eq!((disk.chart.low, disk.chart.high, disk.chart.days), (0.0, 100.0, Some(13)));
     }
 
     #[test]
@@ -1017,14 +1249,20 @@ mod tests {
             entry("2026-12-09", "stress", json!({"max_temp_c": 95})),
         ];
         let wear = trend(&one, Topic::Wear);
-        assert_eq!((wear.before, wear.now), (pair("23%", "8 Dec"), None));
+        assert_eq!((then(&wear), wear.now), (pair("23%", "8 Dec"), None));
         assert_eq!(
-            (wear.change.as_str(), wear.chart_title.as_str()),
-            ("not checked since", "SSD wear, 8 Dec")
+            (wear.change.as_str(), wear.about[0].as_str()),
+            ("checked once", "Checked once, on 8 Dec.")
         );
         let heat = trend(&one, Topic::Heat);
-        assert_eq!((heat.before, heat.change.as_str()), (pair("95°C", "9 Dec"), "not tested since"));
-        assert_eq!((heat.low.0, heat.high.0), (40.0, 100.0));
+        assert_eq!((then(&heat), heat.change.as_str()), (pair("95°C", "9 Dec"), "tested once"));
+        assert_eq!((heat.chart.low, heat.chart.high, heat.chart.days), (40.0, 100.0, None));
+        // The laptop has not been read yet, or the battery is gone.
+        let all = trends_on(&[snapshot_entry("2026-12-20", 60.0, 55.7)], &Data::default(), En, today());
+        assert_eq!(
+            (all[1].change.as_str(), all[1].about[0].as_str()),
+            ("not read yet", "Last read on 20 Dec.")
+        );
     }
 
     fn wear(entries: &[Entry], data: &Data) -> Trend {
@@ -1040,7 +1278,7 @@ mod tests {
     fn wear_is_compared_with_about_a_month_ago() {
         let summary = |entries: &[Entry], data: &Data| {
             let trend = wear(entries, data);
-            (trend.before, trend.now, trend.change)
+            (then(&trend), trend.now, trend.change)
         };
         let up = |before, day, now: &str, change: &str| (pair(before, day), Some(now.into()), change.into());
         let weekly = [
@@ -1050,18 +1288,18 @@ mod tests {
             wear_on("2026-12-11", 24),
             wear_on("2026-12-18", 25),
         ];
-        assert_eq!(summary(&weekly, &live()), up("23%", "27 Nov", "25%", "up 2 points"));
-        assert_eq!(wear(&weekly, &live()).bars.len(), 6);
-        assert_eq!(summary(&weekly[..1], &live()), up("15%", "1 Oct", "25%", "up 10 points"));
+        assert_eq!(summary(&weekly, &live()), up("23%", "27 Nov", "25%", "+2"));
+        assert_eq!(wear(&weekly, &live()).chart.bars.len(), 6);
+        assert_eq!(summary(&weekly[..1], &live()), up("15%", "1 Oct", "25%", "+10"));
         let mut saved = weekly.to_vec();
         saved.push(wear_on("2026-12-24", 25));
         assert_eq!(wear(&saved, &live()), wear(&weekly, &live()));
         // Without a live value it looks back from the last reading, and not from today.
         let by_hand = [wear_on("2026-11-08", 21), wear_on("2026-11-15", 22), wear_on("2026-12-10", 24)];
-        assert_eq!(summary(&by_hand, &sample()), up("22%", "15 Nov", "24%", "up 2 points"));
+        assert_eq!(summary(&by_hand, &sample()), up("22%", "15 Nov", "24%", "+2"));
         // Read twice on the first day: still nothing to compare with.
         let twice = [wear_on("2026-12-10", 24), wear_on("2026-12-10", 24)];
-        let only = (pair("24%", "10 Dec"), None, "not checked since".into());
+        let only = (pair("24%", "10 Dec"), None, "checked once".into());
         assert_eq!(summary(&twice, &sample()), only);
     }
 
@@ -1069,12 +1307,12 @@ mod tests {
     fn the_wear_that_is_known_now_is_the_last_bar() {
         let wear = |entries: &[Entry]| wear(entries, &live());
         let first = wear(&[]);
-        assert_eq!((first.before, first.now.as_deref()), (None, Some("25%")));
-        assert_eq!(first.change, "first reading");
+        assert_eq!((then(&first), first.now.as_deref()), (None, Some("25%")));
+        assert_eq!(first.change, "first day");
         let (old, today) = (wear_on("2026-12-08", 23), wear_on("2026-12-24", 25));
         let since = wear(std::slice::from_ref(&old));
-        assert_eq!((&since.before, since.now.as_deref()), (&pair("23%", "8 Dec"), Some("25%")));
-        assert_eq!(since.bars.len(), 2);
+        assert_eq!((then(&since), since.now.as_deref()), (pair("23%", "8 Dec"), Some("25%")));
+        assert_eq!(since.chart.bars.len(), 2);
         assert_eq!(wear(&[old, today]), since, "saving it adds no second bar");
     }
 
@@ -1087,9 +1325,62 @@ mod tests {
         // Too short to get hot, so it would look like a big improvement.
         entries.push(entry("2026-12-22", "stress", json!({"max_temp_c": 60, "seconds": 5})));
         let heat = trend(&entries, Topic::Heat);
-        assert_eq!((heat.before, heat.now.as_deref()), (pair("89°C", "19 Dec"), Some("90°C")));
-        assert_eq!((heat.bars.len(), heat.bars[0].0.as_str()), (14, "7"));
-        assert_eq!(heat.chart_title, "Temperature under load, 7 to 20 Dec");
+        assert_eq!((then(&heat), heat.now.as_deref()), (pair("89°C", "19 Dec"), Some("90°C")));
+        assert_eq!(heat.chart.bars.len(), 20);
+    }
+
+    /// A test that ran at 400 of the guaranteed 2,700 MHz, and got no hotter than 62°C.
+    fn slow_test(day: &str, on_ac: bool) -> Entry {
+        let data = json!({"max_temp_c": 62, "start_mhz": 400, "avg_mhz_late": 400, "base_mhz": 2700,
+            "throttle_events": 0, "on_ac": on_ac});
+        entry(day, "stress", data)
+    }
+
+    #[test]
+    fn a_cpu_that_was_far_too_slow_is_no_better_cooling() {
+        let test = |day, max| entry(day, "stress", json!({"max_temp_c": max}));
+        let summary = |entries: &[Entry]| {
+            let heat = trend(entries, Topic::Heat);
+            (then(&heat), heat.now, heat.chart.bars.len())
+        };
+        for on_ac in [true, false] {
+            let slow = |day| slow_test(day, on_ac);
+            // As the last one, between two others, and as the one to compare with.
+            let last = [test("2026-12-01", 90), test("2026-12-09", 95), slow("2026-12-20")];
+            assert_eq!(summary(&last), (pair("90°C", "1 Dec"), Some("95°C".into()), 2));
+            let between = [test("2026-12-01", 90), slow("2026-12-05"), test("2026-12-09", 95)];
+            assert_eq!(summary(&between), summary(&last));
+            let first = [slow("2026-12-05"), test("2026-12-09", 95)];
+            assert_eq!(summary(&first), (pair("95°C", "9 Dec"), None, 1));
+            let said = |entries: &[Entry]| headline(&trends_on(entries, &sample(), En, today()), En);
+            assert_eq!(said(&last), "Hotter under load than on 1 Dec");
+            assert_eq!(said(&first), "Nothing to compare yet");
+            let only = trends_on(&[slow("2026-12-05")], &sample(), En, today());
+            assert!(only.iter().all(|t| t.name != Topic::Heat.name(En)), "{only:?}");
+        }
+        // Without what the CPU can do, as in older tests, nobody can tell that it was slow.
+        let old = entry("2026-12-20", "stress", json!({"max_temp_c": 62, "avg_mhz_late": 400}));
+        assert_eq!(summary(&[test("2026-12-09", 95), old]).1, Some("62°C".into()));
+    }
+
+    #[test]
+    fn notes_say_why_a_load_test_was_slow() {
+        let mut stopped = slow_test("2026-12-22", true);
+        stopped.data["cancelled"] = json!(true);
+        let entries = [slow_test("2026-12-20", true), slow_test("2026-12-21", false), stopped];
+        let text = |lang| -> Vec<String> {
+            notes_on(&entries, lang, today()).into_iter().map(|(_, note)| note).collect()
+        };
+        assert_eq!(
+            text(En),
+            [
+                "Load test stopped early",
+                "Load test: slow on purpose, only 400 MHz to save power",
+                "Load test: held back, only 400 MHz"
+            ]
+        );
+        assert_eq!(text(Id)[1], "Tes beban: sengaja pelan, cuma 400 MHz karena hemat daya");
+        assert_eq!(text(Id)[2], "Tes beban: tertahan, cuma 400 MHz");
     }
 
     #[test]
@@ -1097,17 +1388,8 @@ mod tests {
         assert_eq!(trends_on(&[], &Data::default(), En, today()), []);
         // The checks belong to an SSD that is not in the laptop any more.
         let other = [entry("2026-12-08", "smart", json!({"model": "OTHER", "percentage_used": 90}))];
-        let names: Vec<String> =
-            trends_on(&other, &sample(), Id, today()).into_iter().map(|t| t.name).collect();
-        assert_eq!(names, ["Disk terpakai", "Kapasitas baterai"]);
-    }
-
-    #[test]
-    fn chart_titles_over_a_month() {
-        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-        assert_eq!(span(day(2026, 11, 28), day(2026, 12, 11), En), "28 Nov to 11 Dec");
-        assert_eq!(span(day(2026, 12, 10), day(2026, 12, 23), Id), "10 sampai 23 Des");
-        assert_eq!(span(day(2025, 12, 10), day(2026, 12, 23), En), "10 Dec to 23 Dec");
+        let names: Vec<_> = trends_on(&other, &sample(), Id, today()).iter().map(|t| t.name).collect();
+        assert_eq!(names, ["Disk terpakai", "Kondisi baterai"]);
     }
 
     // ------------------------------------------------------------ sentences
@@ -1120,16 +1402,82 @@ mod tests {
         assert_eq!(of(&fuller, En), "Disk use is up since 12 Dec");
         assert_eq!(of(&fuller, Id), "Disk makin penuh sejak 12 Des");
         let weaker = [snapshot_entry("2026-12-08", 76.0, 62.0)];
-        assert_eq!(of(&weaker, En), "Battery capacity is down since 8 Dec");
+        assert_eq!(of(&weaker, En), "The battery holds less since 8 Dec");
         let same = [snapshot_entry("2026-12-08", 74.0, 55.7)];
-        assert_eq!(of(&same, En), "Nothing has changed much since 8 Dec");
-        // Half the disk was cleaned: a lot has changed, only not for the worse.
+        assert_eq!(of(&same, En), "Not much has changed since 8 Dec");
+        // Good news, as long as there is no bad news.
         let cleaned = [snapshot_entry("2026-12-08", 99.0, 55.7)];
-        assert_eq!(of(&cleaned, En), "Nothing has become much worse since 8 Dec");
+        assert_eq!(of(&cleaned, En), "Disk use is down since 8 Dec");
+        let cleaned_but_weaker = [snapshot_entry("2026-12-08", 99.0, 62.0)];
+        assert_eq!(of(&cleaned_but_weaker, En), "The battery holds less since 8 Dec");
         assert_eq!(of(&[], En), "Nothing to compare yet");
         assert_eq!(headline(&[], Id), "Belum ada yang bisa dibandingkan");
         let one_test = [entry("2026-12-08", "stress", json!({"max_temp_c": 95}))];
         assert_eq!(of(&one_test, En), "Nothing to compare yet");
+    }
+
+    /// What stands beside the smallest pane has 35 columns for a headline and 27 for a note.
+    #[test]
+    fn the_short_texts_fit_beside_the_smallest_pane() {
+        let fits = |text: &str, max| assert!(text.chars().count() <= max, "{text}");
+        for (lang, day) in [(En, "28 Dec"), (Id, "28 Des")] {
+            for topic in [Topic::Disk, Topic::Battery, Topic::Wear, Topic::Heat] {
+                fits(topic.name(lang), 16);
+                fits(&topic.news(true, day, lang), 35);
+                fits(&topic.news(false, day, lang), 35);
+                fits(topic.alone(Some(day), lang).0, 12);
+                // Two sentences of one row each, so the chart stands still from line to line.
+                fits(&topic.change_since(-12.0, day, lang), 49);
+                fits(&topic.good_value(lang), 49);
+            }
+            let mut stopped = slow_test("2026-12-28", true);
+            stopped.data["cancelled"] = json!(true);
+            let entries = [
+                entry("2026-12-28", "stress", json!({"max_temp_c": 100})),
+                entry("2026-12-28", "stress", json!({})),
+                entry("2026-12-28", "smart", json!({"percentage_used": 100})),
+                entry("2026-12-28", "disk", json!({"tests": {bench::DISK_TESTS[0].0: {"mb_s": 9999}}})),
+                slow_test("2026-12-28", true),
+                slow_test("2026-12-28", false),
+                stopped,
+            ];
+            for (_, note) in notes_on(&entries, lang, today()) {
+                fits(note.split(", ").next().unwrap(), 27);
+            }
+        }
+    }
+
+    #[test]
+    fn only_what_the_user_did_is_a_note() {
+        let day = |day: &str| entry(day, "snapshot", json!({}));
+        let test = entry("2026-12-02", "stress", json!({"max_temp_c": 95}));
+        let entries = [day("2026-12-01"), test, day("2026-12-03"), day("2026-12-04")];
+        let note = ("2 Dec".to_string(), "Load test reached 95°C".to_string());
+        assert_eq!(notes_on(&entries, En, today()), [note]);
+        assert_eq!(notes_on(&entries[2..], En, today()), []);
+    }
+
+    #[test]
+    fn a_note_of_another_year_says_so() {
+        let test = |day| entry(day, "stress", json!({}));
+        let entries = [test("2025-12-31"), test("2026-01-01"), test("2026-12-24")];
+        let days = |lang| -> Vec<String> {
+            notes_on(&entries, lang, today()).into_iter().map(|(day, _)| day).collect()
+        };
+        assert_eq!(days(En), ["24 Dec", "1 Jan", "31 Dec 2025"]);
+        assert_eq!(days(Id)[2], "31 Des 2025");
+    }
+
+    #[test]
+    fn the_first_day_is_over_when_there_is_something_to_compare() {
+        let first = |entries: &[Entry]| is_first_day(&trends_on(entries, &live(), En, today()));
+        assert!(is_first_day(&[]) && first(&[]));
+        assert!(first(&[snapshot_entry("2026-12-24", 76.0, 55.7), slow_test("2026-12-24", true)]));
+        assert!(first(&[entry("2026-12-24", "stress", json!({"max_temp_c": 95}))]));
+        assert!(!first(&[snapshot_entry("2026-12-23", 76.0, 55.7)]));
+        // Not read yet after the start, but there is a history.
+        let old = [snapshot_entry("2026-12-23", 76.0, 55.7)];
+        assert!(!is_first_day(&trends_on(&old, &Data::default(), En, today())));
     }
 
     #[test]
@@ -1147,18 +1495,20 @@ mod tests {
             entry("2026-12-13", "snapshot", json!({})),
         ];
         let text = |lang| -> Vec<String> {
-            notes(&entries, lang).into_iter().map(|(day, note)| format!("{day}: {note}")).collect()
+            notes_on(&entries, lang, today())
+                .into_iter()
+                .map(|(day, note)| format!("{day}: {note}"))
+                .collect()
         };
         assert_eq!(
             text(En),
             [
-                "13 Dec: Health saved",
                 "11 Dec: Load test reached 95°C",
                 "10 Dec: SSD check: 23% worn",
-                "9 Dec: Disk speed test",
-                "8 Dec: Disk speed test: reads 2,136 MB/s, writes 1,200 MB/s",
+                "9 Dec: Disk test",
+                "8 Dec: Disk test: reads 2,136 MB/s, writes 1,200 MB/s",
             ]
         );
-        assert_eq!(text(Id)[4], "8 Des: Tes kecepatan disk: baca 2.136 MB/s, tulis 1.200 MB/s");
+        assert_eq!(text(Id)[3], "8 Des: Tes disk: baca 2.136 MB/s, tulis 1.200 MB/s");
     }
 }

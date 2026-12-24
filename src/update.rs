@@ -60,6 +60,11 @@ impl Version {
         // Not the same text again: a fourth part, a sign or a leading zero.
         (version.to_string() == text).then_some(version)
     }
+
+    /// Larger for every newer version: 0.3.1 is 3001.
+    pub(crate) fn number(self) -> f64 {
+        self.0.iter().fold(0.0, |sum, part| sum * 1000.0 + f64::from(*part))
+    }
 }
 
 impl std::fmt::Display for Version {

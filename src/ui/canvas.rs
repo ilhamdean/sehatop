@@ -1,43 +1,33 @@
-//! Drawing on the shared column grid. One `put` is one piece of text; everything is cut at the
-//! edge of the window, so no caller has to check.
+//! Drawing into a part of the window: the pane, a page, or a line at the edge. Columns and rows
+//! count from the corner of that part and everything is cut at its edge, so the same code draws
+//! the pane of a wide window and the page of a narrow one.
 
-use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 
-use super::app::Page;
+use super::drawn::{Click, Drawn, View};
+use super::layout::{INDENT, Split};
 use super::text::{fit, width};
-use super::theme::Theme;
+use super::theme::{Theme, console_sign};
 use crate::lang::Lang;
 
-/// Left edge of titles and marks.
-pub const LEFT: u16 = 3;
-/// Names, and all text under a title.
-pub const NAME: u16 = 5;
-
-/// Below this size nothing useful fits.
-pub const MIN_SIZE: (u16, u16) = (60, 16);
-
-/// The key and what it does.
-pub type Hint = (&'static str, &'static str);
+/// Long texts are easier to read in lines of about this many columns.
+pub const TEXT_WIDTH: u16 = 80;
 
 pub struct Canvas<'a> {
     buf: &'a mut Buffer,
+    drawn: &'a mut Drawn,
+    /// Where text may go.
     area: Rect,
-    height: u16,
+    /// The same with the space around it that belongs to it.
+    outer: Rect,
+    /// This is the pane beside a list.
+    on_pane: bool,
+    /// Colour behind the text, if it isn't the terminal's own.
+    back: Option<Color>,
     pub theme: Theme,
     pub lang: Lang,
-}
-
-/// Right edge: text ends in the column before it.
-pub fn right_edge(width: u16) -> u16 {
-    width.saturating_sub(3)
-}
-
-/// The row above the footer. Content ends above it.
-pub fn message_row(height: u16) -> u16 {
-    height.saturating_sub(2)
 }
 
 /// Filled half cells of a meter: at least one, and never all of them unless it is really full.
@@ -48,10 +38,60 @@ fn halves(cells: u16, share: f64) -> u16 {
     if share < 1.0 { filled.min(all.saturating_sub(1)) } else { filled }
 }
 
+/// "↓ 4 more lines", or nothing when there are none.
+fn hidden(arrow: &str, count: usize, lang: Lang) -> String {
+    let lines = if count == 1 { "line" } else { "lines" };
+    match count {
+        0 => String::new(),
+        _ => lang.t(format!("{arrow} {count} more {lines}"), format!("{arrow} {count} baris lagi")),
+    }
+}
+
 impl<'a> Canvas<'a> {
-    pub fn new(frame: &'a mut Frame, theme: Theme, lang: Lang) -> Self {
-        let area = frame.area();
-        Canvas { buf: frame.buffer_mut(), area, height: area.height, theme, lang }
+    /// The whole window.
+    pub fn new(buf: &'a mut Buffer, drawn: &'a mut Drawn, theme: Theme, lang: Lang) -> Self {
+        let area = buf.area;
+        Canvas { buf, drawn, area, outer: area, on_pane: false, back: None, theme, lang }
+    }
+
+    /// A part of the window, given by the area for its text.
+    pub fn part(&mut self, area: Rect) -> Canvas<'_> {
+        let outer = Rect::new(area.x.saturating_sub(INDENT), area.y, area.width + INDENT + 1, area.height);
+        self.sub(area, outer.intersection(self.area), None)
+    }
+
+    /// The same with a colour behind it.
+    pub fn strip(&mut self, area: Rect, back: Option<Color>) -> Canvas<'_> {
+        let mut c = self.part(area);
+        c.paint(back);
+        c
+    }
+
+    /// The pane beside a list. Without greys to mix, a thin line separates the two.
+    pub fn pane(&mut self, split: &Split) -> Canvas<'_> {
+        let back = self.theme.surface();
+        if back.is_none() {
+            let (x, muted) = (split.surface.x - 2, self.theme.muted());
+            for y in split.surface.y..split.surface.bottom() {
+                self.put(x, y, "│", muted);
+            }
+        }
+        let mut c = self.sub(split.pane, split.surface, back);
+        c.on_pane = true;
+        c.paint(back);
+        c
+    }
+
+    fn sub(&mut self, area: Rect, outer: Rect, back: Option<Color>) -> Canvas<'_> {
+        let (theme, lang) = (self.theme, self.lang);
+        Canvas { buf: self.buf, drawn: self.drawn, area, outer, on_pane: false, back, theme, lang }
+    }
+
+    fn paint(&mut self, back: Option<Color>) {
+        self.back = back;
+        if let Some(colour) = back {
+            self.buf.set_style(self.outer, Style::new().bg(colour));
+        }
     }
 
     pub fn width(&self) -> u16 {
@@ -59,20 +99,7 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn height(&self) -> u16 {
-        self.height
-    }
-
-    /// Draw as if the window had this height. The footer stays where it is.
-    pub fn set_height(&mut self, height: u16) {
-        self.height = height;
-    }
-
-    pub fn right_edge(&self) -> u16 {
-        right_edge(self.area.width)
-    }
-
-    pub fn message_row(&self) -> u16 {
-        message_row(self.height)
+        self.area.height
     }
 
     /// Write `text` and return the column after it.
@@ -81,8 +108,10 @@ impl<'a> Canvas<'a> {
             return x;
         }
         // Start from a clean style, or a dimmed cell below would dim this text too.
-        let style = Style::reset().patch(style);
-        let (end, _) = self.buf.set_stringn(self.area.x + x, self.area.y + y, text, usize::MAX, style);
+        let mut clean = Style::reset();
+        clean.bg = self.back.or(clean.bg);
+        let room = usize::from(self.area.width - x);
+        let (end, _) = self.buf.set_stringn(self.area.x + x, self.area.y + y, text, room, clean.patch(style));
         end - self.area.x
     }
 
@@ -102,32 +131,95 @@ impl<'a> Canvas<'a> {
         self.put(x, y, &cell.repeat(times.into()), style);
     }
 
-    /// Show this line as the selected one. Call it after the line was drawn.
-    pub fn select(&mut self, y: u16) {
-        let tint = self.theme.selection();
-        for x in LEFT - 1..=self.right_edge() {
-            let Some(cell) = self.buf.cell_mut((self.area.x + x, self.area.y + y)) else { continue };
-            match tint {
-                Some(colour) => cell.set_bg(colour),
-                None => {
-                    // The two parts of a meter lose their colours here, so give them two shapes.
-                    if cell.symbol() == "━" && cell.modifier.contains(Modifier::DIM) {
-                        cell.set_symbol("─");
-                    }
-                    // One plain bar; accents and dim text would break it into patches.
-                    cell.set_style(
-                        Style::reset().add_modifier((cell.modifier & Modifier::BOLD) | Modifier::REVERSED),
-                    )
+    /// A click on these cells does this.
+    pub fn click(&mut self, x: u16, y: u16, width: u16, click: Click) {
+        let cells = Rect::new(self.area.x + x, self.area.y + y, width, 1);
+        self.drawn.click(cells.intersection(self.area), click);
+    }
+
+    /// The same for whole lines, as wide as the bar of the selected one.
+    pub fn click_lines(&mut self, y: u16, rows: u16, click: Click) {
+        let lines = self.bar(y, rows);
+        self.drawn.click(lines, click);
+    }
+
+    /// The wheel scrolls this while the pointer is over this part of the window.
+    pub fn wheel(&mut self, view: View) {
+        self.drawn.view(self.outer, view);
+    }
+
+    /// A new temperature needs a new frame while this one is on the screen.
+    pub fn live(&mut self) {
+        self.drawn.live = true;
+    }
+
+    /// The cells of a selection bar: a little wider than the text.
+    fn bar(&self, y: u16, rows: u16) -> Rect {
+        let left = self.area.x.saturating_sub(INDENT);
+        let right = self.area.right() + 1 + u16::from(self.on_pane);
+        let bar = Rect::new(left, self.area.y + y, right - left, rows);
+        bar.intersection(self.outer)
+    }
+
+    /// Show these rows as the selected line. The blue mark is where the keys act; the other side
+    /// of the window keeps a quieter bar. Call it after the line was drawn.
+    pub fn select(&mut self, y: u16, rows: u16, focused: bool) {
+        let bar = self.bar(y, rows);
+        let tint = self.theme.selection(focused, self.on_pane);
+        for at in bar.positions() {
+            let Some(cell) = self.buf.cell_mut(at) else { continue };
+            if let Some(colour) = tint {
+                cell.set_bg(colour);
+            } else if focused {
+                // The two parts of a meter lose their colours here, so give them two shapes.
+                if cell.symbol() == "━" && cell.modifier.contains(Modifier::DIM) {
+                    cell.set_symbol("─");
                 }
-            };
+                // One plain bar; accents and dim text would break it into patches.
+                let weight = (cell.modifier & Modifier::BOLD) | Modifier::REVERSED;
+                cell.set_style(Style::reset().add_modifier(weight));
+            }
+        }
+        // A reversed line needs no mark, and a quiet bar has one only when it can't have a colour.
+        let mark = match (focused, tint) {
+            (true, Some(_)) => self.theme.blue(),
+            (false, None) => self.theme.muted(),
+            _ => return,
+        };
+        for y in bar.rows().map(|row| row.y) {
+            if let Some(cell) = self.buf.cell_mut((bar.x, y)) {
+                cell.set_symbol("▌").set_style(mark);
+            }
         }
     }
 
-    /// Fade everything drawn so far, so a dialog stands out.
+    /// The name of the page the user is on.
+    pub fn pill(&mut self, x: u16, cells: u16) {
+        let pill = Rect::new(self.area.x + x - INDENT, self.area.y, cells + 2 * INDENT, 1);
+        let style = match self.theme.selection(true, false) {
+            Some(colour) => self.theme.blue().bg(colour),
+            None => Style::new().add_modifier(Modifier::REVERSED),
+        };
+        self.buf.set_style(pill, style.add_modifier(Modifier::BOLD));
+    }
+
+    /// Fade everything drawn so far, so a dialog stands out. Only the dialog can be clicked then.
     pub fn fade(&mut self) {
         for cell in &mut self.buf.content {
-            let style = Style::reset().patch(self.theme.behind(cell.fg));
-            cell.set_style(style);
+            // The bars of a chart are solid, so they need less than a text to be seen.
+            let solid = cell.symbol().starts_with(|c| matches!(c, '▁'..='█' | '▒'));
+            let front = if solid { self.theme.rest() } else { self.theme.behind(cell.fg) };
+            cell.set_style(Style::reset().patch(front).bg(self.theme.faded(cell.bg)));
+        }
+        self.drawn.cover();
+    }
+
+    /// Replace what the fonts of the Linux console can't show, in everything drawn so far.
+    pub fn use_console_signs(&mut self) {
+        for cell in &mut self.buf.content {
+            if let Some(sign) = console_sign(cell.symbol()) {
+                cell.set_symbol(sign);
+            }
         }
     }
 
@@ -147,17 +239,28 @@ impl<'a> Canvas<'a> {
         self.put(x, y + h - 1, &format!("╰{line}╯"), style);
     }
 
+    /// The name of a group of lines.
     pub fn title(&mut self, y: u16, text: &str) {
-        self.put_fit(LEFT, y, text, self.right_edge(), self.theme.muted());
+        self.put_fit(0, y, text, self.width(), self.theme.muted());
     }
 
-    /// The sentence at the top of a page, with an aside at the right when there is room.
-    pub fn headline(&mut self, y: u16, text: &str, aside: &str, style: Style) {
-        let right = self.right_edge();
-        let end = self.put_fit(LEFT, y, text, right, style.add_modifier(Modifier::BOLD));
+    /// The first line of a page or pane, with a value or an aside at the right when there is room.
+    pub fn headline(&mut self, text: &str, style: Style, aside: &str, aside_style: Style) {
+        let right = self.width();
+        let end = self.put_fit(0, 0, text, right, style.add_modifier(Modifier::BOLD));
         if usize::from(end) + 2 + width(aside) <= right.into() {
-            self.put_right(right, y, aside, self.theme.muted());
+            self.put_right(right, 0, aside, aside_style);
         }
+    }
+
+    /// At the lower edge of something that scrolls: how much there is below.
+    pub fn more(&mut self, x: u16, y: u16, below: usize) {
+        self.put(x, y, &hidden("↓", below, self.lang), self.theme.muted());
+    }
+
+    /// At the right end of its title: how much there is above. Returns where that starts.
+    pub fn above(&mut self, end: u16, y: u16, above: usize) -> u16 {
+        self.put_right(end, y, &hidden("↑", above, self.lang), self.theme.muted())
     }
 
     pub fn meter(&mut self, x: u16, y: u16, cells: u16, share: f64, style: Style) {
@@ -166,50 +269,6 @@ impl<'a> Canvas<'a> {
         self.put_times(x, y, "━", filled / 2, style);
         if filled % 2 == 1 {
             self.put(x + filled / 2, y, "╸", style);
-        }
-    }
-
-    /// Page names at the left, the laptop at the right.
-    pub fn header(&mut self, page: Page, model: &str) {
-        let mut x = LEFT;
-        for p in Page::ALL {
-            let name = p.name(self.lang);
-            if p == page {
-                self.put(x, 0, name, self.theme.blue().add_modifier(Modifier::BOLD));
-                self.put_times(x, 1, "─", width(name) as u16, self.theme.blue());
-            } else {
-                self.put(x, 0, name, self.theme.muted());
-            }
-            x += width(name) as u16 + 4;
-        }
-        let right = self.right_edge();
-        // A model name cut down to a few letters says nothing, so leave it out then.
-        if x + 8 <= right || usize::from(x) + width(model) <= right.into() {
-            let model = fit(model, right.saturating_sub(x).into());
-            self.put_right(right, 0, &model, self.theme.muted());
-        }
-    }
-
-    /// The keys that work now. Narrow windows get smaller gaps, then fewer keys: the last one
-    /// (quit or back) always stays.
-    pub fn footer(&mut self, hints: &[Hint]) {
-        let mut hints = hints.to_vec();
-        let room = usize::from(right_edge(self.area.width).saturating_sub(LEFT));
-        let text: fn(&[Hint]) -> usize =
-            |hints| hints.iter().map(|(key, label)| width(key) + 1 + width(label)).sum();
-        let gap = loop {
-            let gaps = hints.len().saturating_sub(1);
-            match (2..=4).rev().find(|gap| text(&hints) + gaps * gap <= room) {
-                Some(gap) => break gap as u16,
-                None if hints.len() > 1 => drop(hints.remove(hints.len() - 2)),
-                None => break 2,
-            }
-        };
-        let y = self.area.height.saturating_sub(1);
-        let mut x = LEFT;
-        for (key, label) in hints {
-            x = self.put(x, y, key, self.theme.blue().add_modifier(Modifier::BOLD));
-            x = self.put(x + 1, y, label, self.theme.muted()) + gap;
         }
     }
 }

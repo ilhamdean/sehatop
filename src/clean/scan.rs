@@ -4,18 +4,19 @@
 //! beside them. The big folders that are only listed wait until everything that can be cleaned is
 //! on the list, because Steam alone can take a minute.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use super::cargo::{dev_roots, find_targets};
-use super::remove::{known_home, refusal};
+use super::cargo::{Found, dev_roots, find};
+use super::node::{idle_projects, is_modules_folder, is_web_build, project_of};
+use super::remove::{known_home, needs_idle, refusal, wrong_folder, wrong_inside};
 use super::size::{Count, folder_size, used};
 use super::usage::{Running, in_use};
-use super::{Item, Job, ScanEvent, Work, item, tools};
+use super::{Folder, Item, Job, ScanEvent, Work, item, tools};
 use crate::lang::Lang;
 use crate::util;
 
@@ -27,6 +28,10 @@ const TICK: Duration = Duration::from_millis(100);
 const WORTH_SHOWING: u64 = 1_000_000;
 /// Small build folders are quick to keep and slow to miss.
 const BIG_BUILD: u64 = 200_000_000;
+/// An install takes its minute and the network however little it brings, so small folders stay. Not
+/// higher, because they add up: every old worktree of a pnpm project has one that frees only 20 to
+/// 50 MB, as the store keeps the rest.
+const BIG_WEB: u64 = 20_000_000;
 const BIG_DOWNLOAD: u64 = 500_000_000;
 /// What `journalctl --vacuum-size=200M` keeps.
 const JOURNAL_KEPT: u64 = 200 << 20;
@@ -35,7 +40,7 @@ const JOURNAL_KEPT: u64 = 200 << 20;
 pub(super) struct Places {
     /// Without symlinks.
     pub home: PathBuf,
-    /// Searched for Rust projects.
+    /// Searched for Rust and web projects.
     pub roots: Vec<PathBuf>,
     /// Flatpak apps installed for all users.
     pub flatpak: PathBuf,
@@ -61,14 +66,14 @@ enum Turn {
 
 enum Task {
     FindBuilds,
-    Measure { key: &'static str, path: PathBuf, count: Count },
+    Measure { key: &'static str, folder: Folder, count: Count },
 }
 
 /// A line that waits for the sizes of its folders.
 struct Line {
     item: Item,
     folders: usize,
-    sizes: Vec<(PathBuf, u64)>,
+    measured: Vec<Folder>,
 }
 
 #[derive(Default)]
@@ -127,9 +132,12 @@ impl Scan {
         while let Some(task) = self.next_task() {
             match task {
                 Task::FindBuilds => self.find_builds(places),
-                Task::Measure { key, path, count } => {
-                    if let Some(size) = folder_size(&path, count, &self.cancel) {
-                        self.measured(key, path, size);
+                Task::Measure { key, folder, count } => {
+                    // What has to stay frees nothing, and such folders are not offered.
+                    let stays = needs_idle(key) && wrong_inside(key, &folder.path, &self.cancel).is_some();
+                    let size = if stays { Some(0) } else { folder_size(&folder.path, count, &self.cancel) };
+                    if let Some(size) = size {
+                        self.measured(key, Folder { size, ..folder }, places);
                     }
                 }
             }
@@ -164,18 +172,21 @@ impl Scan {
                 folders.push(path);
             }
         }
+        let folders = folders.into_iter().map(|path| Folder { path, size: 0, days: None }).collect();
+        self.add_folders(item, folders, count, turn);
+    }
+
+    /// The same for folders that are known to be there. Their sizes are filled in later.
+    fn add_folders(&self, item: Item, folders: Vec<Folder>, count: Count, turn: Turn) {
         if folders.is_empty() {
             return;
         }
         self.send(item.clone());
         let key = item.key;
         let mut board = self.board();
-        board.lines.push(Line { item, folders: folders.len(), sizes: Vec::new() });
-        board.queues[turn as usize].extend(folders.into_iter().map(|path| Task::Measure {
-            key,
-            path,
-            count,
-        }));
+        board.lines.push(Line { item, folders: folders.len(), measured: Vec::new() });
+        let tasks = folders.into_iter().map(|folder| Task::Measure { key, folder, count });
+        board.queues[turn as usize].extend(tasks);
         self.changed.notify_all();
     }
 
@@ -185,31 +196,58 @@ impl Scan {
     }
 
     /// One folder of a line is known. After the last one the line gets its size.
-    fn measured(&self, key: &'static str, path: PathBuf, size: u64) {
+    fn measured(&self, key: &'static str, folder: Folder, places: &Places) {
         let line = {
             let mut board = self.board();
             let Some(at) = board.lines.iter().position(|l| l.item.key == key) else { return };
-            board.lines[at].sizes.push((path, size));
-            if board.lines[at].sizes.len() < board.lines[at].folders {
+            board.lines[at].measured.push(folder);
+            if board.lines[at].measured.len() < board.lines[at].folders {
                 return;
             }
             board.lines.swap_remove(at)
         };
-        if key == "rust" {
-            let running = Running::now();
-            return self.send(rust_item(line.sizes, |path| in_use(path, running.as_ref()), self.lang));
-        }
-        let size = line.sizes.iter().map(|(_, size)| size).sum();
-        self.send(Item { size: Some(size), ..line.item });
+        self.send(match key {
+            "rust" => {
+                let running = Running::now(&places.home);
+                rust_item(line.measured, |path| in_use(path, running.as_ref()), self.lang)
+            }
+            "node" | "web" => web_item(line.item, line.measured, self.lang),
+            _ => other_item(line.item, line.measured),
+        });
     }
 
     fn find_builds(&self, places: &Places) {
-        let mut found = find_targets(&places.roots, &self.cancel);
+        let mut found = find(&places.roots, &self.cancel);
         // Offer only what cleaning would accept.
-        found.retain(|target| refusal("rust", target, &places.home).is_none());
-        let job = delete_builds(found.clone(), self.lang);
-        self.add(item("rust", self.lang, Some(job)), &found, Count::All, Turn::First);
+        found.targets.retain(|target| refusal("rust", target, places).is_none());
+        let job = delete_folders("rust", found.targets.clone(), self.lang);
+        self.add(item("rust", self.lang, Some(job)), &found.targets, Count::All, Turn::First);
+        self.find_web(&found, places);
         self.search_finished();
+    }
+
+    /// The lines for `node_modules` and web builds. Only folders that may go are measured.
+    fn find_web(&self, found: &Found, places: &Places) {
+        let idle = idle_projects(found, Running::now(&places.home).as_ref(), &self.cancel);
+        // Web builds first: they are ticked, and quick to measure.
+        let web: (_, _, fn(&Path) -> bool) = ("web", &found.web, is_web_build);
+        for (key, paths, is_kind) in [web, ("node", &found.modules, is_modules_folder)] {
+            let mut folders = Vec::new();
+            let mut active = HashSet::new();
+            for path in paths {
+                match idle.get(project_of(path)) {
+                    Some(days) if wrong_folder(key, path, places).is_none() => {
+                        folders.push(Folder { path: path.clone(), size: 0, days: Some(*days) });
+                    }
+                    None if is_kind(path) => _ = active.insert(project_of(path)),
+                    _ => {}
+                }
+            }
+            let job = delete_folders(key, folders.iter().map(|f| f.path.clone()).collect(), self.lang);
+            let mut line = item(key, self.lang, Some(job));
+            line.about += &left_alone(active.len(), self.lang);
+            self.add_folders(line, folders, Count::Freed, Turn::Next);
+        }
     }
 
     /// Lines whose place is known in advance.
@@ -238,12 +276,17 @@ impl Scan {
         let listed = |key, paths: &[PathBuf], turn| {
             self.add(item(key, self.lang, None), paths, Count::All, turn);
         };
-        listed("playwright", &[home(".cache/ms-playwright")], Turn::Next);
+        // Measured one by one, so that the biggest are known.
+        listed("playwright", &subfolders(&home(".cache/ms-playwright")), Turn::Next);
         listed("flatpak", &[home(".local/share/flatpak"), places.flatpak.clone()], Turn::Last);
         // Usually the first one is a symlink to the second.
         let steam = [home(".steam/steam/steamapps"), home(".local/share/Steam/steamapps")];
         listed("steam", &steam, Turn::Last);
-        listed("models", &[home(".cache/huggingface"), home(".ollama/models")], Turn::Last);
+        let mut models = subfolders(&home(".cache/huggingface"));
+        models.retain(|folder| !folder.ends_with("hub"));
+        models.extend(subfolders(&home(".cache/huggingface/hub")));
+        models.push(home(".ollama/models"));
+        listed("models", &models, Turn::Last);
         self.downloads(&home("Downloads"));
     }
 
@@ -252,16 +295,14 @@ impl Scan {
         let Ok(cache) = places.home.join(".cache").canonicalize() else { return };
         let path = cache.join("thumbnails");
         let shown = self.lang.t("delete the thumbnails folder", "hapus folder thumbnails").to_string();
-        let job = refusal("thumbnails", &path, &places.home)
+        let job = refusal("thumbnails", &path, places)
             .is_none()
             .then(|| Job { shown, work: Work::Delete(vec![path.clone()]) });
         self.add(item("thumbnails", self.lang, job), &[path], Count::All, Turn::Next);
     }
 
     fn downloads(&self, folder: &Path) {
-        let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-        let files = entries.filter_map(|e| e.metadata().ok()).filter(|m| m.is_file());
-        let big: Vec<u64> = files.map(|m| used(&m)).filter(|size| *size > BIG_DOWNLOAD).collect();
+        let big = big_files(folder, BIG_DOWNLOAD);
         if big.is_empty() {
             return;
         }
@@ -270,7 +311,7 @@ impl Scan {
         let note =
             self.lang.t(format!("{n} {files} larger than {limit}"), format!("{n} file di atas {limit}"));
         let line = item("downloads", self.lang, None);
-        self.send(Item { note, size: Some(big.iter().sum()), ..line });
+        self.send(Item { note, size: Some(total(&big)), folders: big, ..line });
     }
 
     fn go(&self, home: &Path) {
@@ -360,7 +401,7 @@ impl Scan {
         }
         if item.size.is_some_and(|size| size < WORTH_SHOWING) {
             // The UI hides this line, so it must not be ticked or cleaned either.
-            item = Item { size: Some(0), job: None, ticked: false, ..item };
+            item = Item { size: Some(0), job: None, ticked: false, folders: Vec::new(), ..item };
         }
         let _ = self.tx.send(ScanEvent::Item(item));
     }
@@ -380,31 +421,97 @@ fn installed(words: &str) -> Option<Job> {
     util::has(command.first()?).then(|| Job { shown: words.to_string(), work: Work::Command(command) })
 }
 
-fn delete_builds(targets: Vec<PathBuf>, lang: Lang) -> Job {
-    let shown = match targets.len() {
-        1 => lang.t("delete the target folder", "hapus folder target").to_string(),
-        n => lang.t(format!("delete {n} target folders"), format!("hapus {n} folder target")),
+/// The real folders in this one. Nothing when it isn't there.
+fn subfolders(folder: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect()
+}
+
+/// The files directly in this folder that take more room than `limit`, the biggest first.
+fn big_files(folder: &Path, limit: u64) -> Vec<Folder> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let files = entries.filter_map(|e| Some((e.path(), e.metadata().ok()?))).filter(|(_, m)| m.is_file());
+    let files = files.map(|(path, meta)| Folder { path, size: used(&meta), days: None });
+    biggest_first(files.filter(|file| file.size > limit).collect())
+}
+
+pub(super) fn delete_folders(key: &str, paths: Vec<PathBuf>, lang: Lang) -> Job {
+    let kind = match key {
+        "rust" => "target",
+        "node" => "node_modules",
+        _ => lang.t("web build", "build web"),
     };
-    Job { shown, work: Work::Delete(targets) }
+    let shown = match paths.len() {
+        1 => lang.t(format!("delete the {kind} folder"), format!("hapus folder {kind}")),
+        n => lang.t(format!("delete {n} {kind} folders"), format!("hapus {n} folder {kind}")),
+    };
+    Job { shown, work: Work::Delete(paths) }
+}
+
+pub(super) fn total(folders: &[Folder]) -> u64 {
+    folders.iter().map(|folder| folder.size).sum()
+}
+
+fn biggest_first(mut folders: Vec<Folder>) -> Vec<Folder> {
+    folders.sort_by_key(|folder| std::cmp::Reverse(folder.size));
+    folders
 }
 
 /// All build folders together. Those in use are left out of the size and the job. If all of them
 /// are, the line is only listed, with the room they take.
-fn rust_item(sizes: Vec<(PathBuf, u64)>, busy: impl Fn(&Path) -> bool, lang: Lang) -> Item {
-    let mut big: Vec<_> = sizes.into_iter().filter(|(_, size)| *size >= BIG_BUILD).collect();
-    big.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
-    let (taken, free): (Vec<_>, Vec<_>) = big.into_iter().partition(|(path, _)| busy(path));
-    let total = |list: &[(PathBuf, u64)]| list.iter().map(|(_, size)| size).sum::<u64>();
-    let size = Some(if free.is_empty() { total(&taken) } else { total(&free) });
-    let targets: Vec<PathBuf> = free.into_iter().map(|(path, _)| path).collect();
-    let job = (!targets.is_empty()).then(|| delete_builds(targets, lang));
-    let mut line = Item { size, ..item("rust", lang, job) };
+fn rust_item(folders: Vec<Folder>, busy: impl Fn(&Path) -> bool, lang: Lang) -> Item {
+    let big = biggest_first(folders.into_iter().filter(|folder| folder.size >= BIG_BUILD).collect());
+    let (taken, free): (Vec<_>, Vec<_>) = big.into_iter().partition(|folder| busy(&folder.path));
+    let size = Some(total(if free.is_empty() { &taken } else { &free }));
+    let targets: Vec<PathBuf> = free.iter().map(|folder| folder.path.clone()).collect();
+    let job = (!targets.is_empty()).then(|| delete_folders("rust", targets, lang));
+    let mut line = Item { size, folders: free, ..item("rust", lang, job) };
     if !taken.is_empty() {
         let (n, verb) = (taken.len(), if taken.len() == 1 { "is" } else { "are" });
         line.note =
             lang.t(format!("{n} in use {verb} left alone"), format!("{n} sedang dipakai, tidak disentuh"));
+        // Without a job the text already says that everything is in use.
+        if line.job.is_some() {
+            line.about += &format!(" {}.", line.note);
+        }
     }
     line
+}
+
+/// `node_modules` or web builds together. All of them are in projects nobody works on.
+fn web_item(line: Item, folders: Vec<Folder>, lang: Lang) -> Item {
+    let folders = biggest_first(folders.into_iter().filter(|folder| folder.size >= BIG_WEB).collect());
+    let job = delete_folders(line.key, folders.iter().map(|folder| folder.path.clone()).collect(), lang);
+    Item { size: Some(total(&folders)), job: Some(job), folders, ..line }
+}
+
+/// Every other line. A command finds its folders itself, and parts of Steam or Flatpak are nothing
+/// to delete by hand, so those name none.
+fn other_item(line: Item, folders: Vec<Folder>) -> Item {
+    let size = Some(total(&folders));
+    let deletes = line.job.as_ref().is_some_and(|job| matches!(job.work, Work::Delete(_)));
+    let named = deletes || matches!(line.key, "models" | "playwright");
+    let mut folders = if named { biggest_first(folders) } else { Vec::new() };
+    folders.retain(|folder| folder.size >= WORTH_SHOWING);
+    Item { size, folders, ..line }
+}
+
+/// A sentence about the projects that are worked on, or nothing. Their folders are not measured, so
+/// there is no size.
+fn left_alone(projects: usize, lang: Lang) -> String {
+    match projects {
+        0 => String::new(),
+        1 => lang
+            .t(
+                " 1 project you used in the last 30 days is left alone.",
+                " 1 proyek yang kamu pakai dalam 30 hari terakhir dibiarkan.",
+            )
+            .to_string(),
+        n => lang.t(
+            format!(" {n} projects you used in the last 30 days are left alone."),
+            format!(" {n} proyek yang kamu pakai dalam 30 hari terakhir dibiarkan."),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -414,12 +521,17 @@ mod tests {
     use std::sync::mpsc::{Receiver, channel};
 
     use super::super::cargo::fake_project;
+    use super::super::node::{age, fake_web_project, idle_days};
     use super::*;
 
     const GB: u64 = 1_000_000_000;
 
-    fn builds(sizes: &[(&str, u64)]) -> Vec<(PathBuf, u64)> {
-        sizes.iter().map(|(path, size)| (PathBuf::from(path), *size)).collect()
+    fn builds(sizes: &[(&str, u64)]) -> Vec<Folder> {
+        sizes.iter().map(|(path, size)| Folder { path: path.into(), size: *size, days: None }).collect()
+    }
+
+    fn named(item: &Item) -> Vec<&str> {
+        item.folders.iter().filter_map(|folder| folder.path.to_str()).collect()
     }
 
     fn deleted(item: &Item) -> Vec<&str> {
@@ -436,6 +548,8 @@ mod tests {
         let line = rust_item(sizes, |_| false, Lang::En);
         assert_eq!(line.size, Some(4_200_000_000));
         assert_eq!(deleted(&line), ["/p/b", "/p/a", "/p/c"]);
+        assert_eq!(named(&line), deleted(&line));
+        assert_eq!(line.folders[0].size, 3 * GB);
         assert_eq!(line.job.unwrap().shown, "delete 3 target folders");
         assert_eq!(line.note, "Rebuilt on the next build");
         assert!(line.ticked);
@@ -446,7 +560,9 @@ mod tests {
         let sizes = builds(&[("/p/a", GB), ("/p/busy", 5 * GB), ("/p/small-busy", 10)]);
         let line = rust_item(sizes, |p| p.ends_with("busy") || p.ends_with("small-busy"), Lang::En);
         assert_eq!((line.size, deleted(&line)), (Some(GB), vec!["/p/a"]));
+        assert_eq!(named(&line), ["/p/a"]);
         assert_eq!(line.note, "1 in use is left alone");
+        assert!(line.about.ends_with("takes longer. 1 in use is left alone."), "{}", line.about);
         assert_eq!(line.job.unwrap().shown, "delete the target folder");
     }
 
@@ -454,9 +570,30 @@ mod tests {
     fn nothing_can_be_cleaned_when_every_build_folder_is_in_use() {
         let line = rust_item(builds(&[("/p/a", GB), ("/p/b", GB)]), |_| true, Lang::Id);
         assert_eq!((line.job, line.ticked, line.size), (None, false, Some(2 * GB)));
+        assert_eq!(line.folders, []);
         assert_eq!(line.note, "2 sedang dipakai, tidak disentuh");
         let nothing = rust_item(builds(&[("/p/a", 10)]), |_| true, Lang::En);
         assert_eq!((nothing.job, nothing.size), (None, Some(0)));
+    }
+
+    #[test]
+    fn small_folders_of_web_projects_are_left_out() {
+        let line = |key, lang| item(key, lang, None);
+        let sizes = builds(&[("/p/a", 20_000_000), ("/p/small", 19_999_999), ("/p/b", GB)]);
+        let node = web_item(line("node", Lang::En), sizes.clone(), Lang::En);
+        assert_eq!((node.size, deleted(&node)), (Some(1_020_000_000), vec!["/p/b", "/p/a"]));
+        assert_eq!(named(&node), deleted(&node));
+        assert_eq!(node.job.unwrap().shown, "delete 2 node_modules folders");
+        let web = web_item(line("web", Lang::Id), sizes[..1].to_vec(), Lang::Id);
+        assert_eq!(web.job.unwrap().shown, "hapus folder build web");
+        assert_eq!(web_item(line("web", Lang::En), sizes[1..2].to_vec(), Lang::En).size, Some(0));
+    }
+
+    #[test]
+    fn projects_that_stay_are_counted() {
+        assert_eq!(left_alone(0, Lang::En), "");
+        assert_eq!(left_alone(1, Lang::En), " 1 project you used in the last 30 days is left alone.");
+        assert!(left_alone(7, Lang::Id).starts_with(" 7 proyek yang kamu pakai"));
     }
 
     /// Lists and measures these places only: no commands, nothing outside the temporary folder.
@@ -515,6 +652,109 @@ mod tests {
             let line = last(key);
             assert_eq!((line.size, &line.job, line.ticked), (Some(0), &None, false), "{key}");
         }
+    }
+
+    /// The last state of every line.
+    fn finished(places: &Places) -> Vec<Item> {
+        let items = scan_folders(places, false).into_iter().filter_map(|event| match event {
+            ScanEvent::Item(item) if item.size.is_some() => Some(item),
+            _ => None,
+        });
+        items.collect()
+    }
+
+    /// A file that takes room without writing all of it to the disk.
+    fn big_file(path: &Path, bytes: u64) {
+        write(path.to_path_buf(), 1);
+        let file = fs::File::options().write(true).open(path).unwrap();
+        rustix::fs::fallocate(&file, rustix::fs::FallocateFlags::empty(), 0, bytes).unwrap();
+    }
+
+    #[test]
+    fn web_projects_nobody_works_on_are_offered_with_their_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path());
+        let dev = places.home.join("Dev");
+        for name in ["old", "older", "used", "no-lock", "cloned"] {
+            let modules = fake_web_project(&dev.join(name));
+            big_file(
+                &modules.join("left-pad/big.node"),
+                if name == "older" { 30_000_000 } else { 21_000_000 },
+            );
+        }
+        big_file(&dev.join("old/.next/cache/pack"), 22_000_000);
+        fs::remove_file(dev.join("no-lock/package-lock.json")).unwrap();
+        // Somebody works on a package right in there.
+        write(dev.join("cloned/node_modules/library/.git/HEAD"), 1);
+        for (name, days) in [("old", 40), ("older", 400), ("used", 40), ("no-lock", 40), ("cloned", 40)] {
+            age(&dev.join(name), days);
+        }
+        write(dev.join("used/src/new.js"), 1);
+
+        let lines = finished(&places);
+        let line = |key: &str| lines.iter().find(|item| item.key == key).unwrap();
+        let path = |name: &str| dev.join(name).display().to_string();
+        let node = line("node");
+        assert_eq!(named(node), [path("older/node_modules"), path("old/node_modules")]);
+        assert_eq!(deleted(node), named(node));
+        assert_eq!(node.folders.iter().map(|f| f.days).collect::<Vec<_>>(), [Some(400), Some(40)]);
+        assert_eq!(node.size, Some(node.folders.iter().map(|f| f.size).sum()));
+        assert!(!node.ticked);
+        assert!(node.about.ends_with(" 1 project you used in the last 30 days is left alone."));
+        let web = line("web");
+        assert_eq!((named(web), web.ticked), (vec![&*path("old/.next")], true));
+        assert_eq!(deleted(web), named(web));
+    }
+
+    #[test]
+    fn only_used_web_projects_make_no_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path());
+        // Somebody ran an install in the folder that holds all projects, and works in one of them.
+        let modules = fake_web_project(&places.home.join("Dev"));
+        fs::remove_dir_all(places.home.join("Dev/.git")).unwrap();
+        assert_eq!(idle_days(modules.parent().unwrap(), &AtomicBool::new(false)), Some(40));
+        write(places.home.join("Dev/client/app/main.py"), 1);
+        assert_eq!(finished(&places), []);
+    }
+
+    #[test]
+    fn lines_that_are_only_listed_name_what_takes_the_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path());
+        let home = &places.home;
+        write(home.join(".cache/ms-playwright/chromium-1/chrome"), 2_000_000);
+        write(home.join(".cache/ms-playwright/firefox-2/firefox"), 3_000_000);
+        write(home.join(".cache/ms-playwright/.links/a"), 10);
+        write(home.join(".cache/huggingface/hub/models--a--b/blobs/1"), 2_000_000);
+        write(home.join(".cache/huggingface/xet/chunk"), 10);
+        write(home.join(".ollama/models/blobs/2"), 4_000_000);
+        write(home.join(".local/share/Steam/steamapps/common/game"), 2_000_000);
+        let lines = finished(&places);
+        let names = |key: &str| {
+            let folders = &lines.iter().find(|item| item.key == key).unwrap().folders;
+            let names = folders.iter().map(|f| f.path.strip_prefix(home).unwrap().display().to_string());
+            names.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("playwright"),
+            [".cache/ms-playwright/firefox-2", ".cache/ms-playwright/chromium-1"]
+        );
+        assert_eq!(names("models"), [".ollama/models", ".cache/huggingface/hub/models--a--b"]);
+        assert_eq!(names("steam"), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn big_downloads_are_named_one_by_one() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes) in [("letter.pdf", 10), ("film.iso", 200_000), ("system.iso", 300_000)] {
+            write(dir.path().join(name), bytes);
+        }
+        write(dir.path().join("folder/big.zip"), 400_000);
+        symlink(dir.path().join("film.iso"), dir.path().join("link")).unwrap();
+        let big = big_files(dir.path(), 100_000);
+        let paths: Vec<PathBuf> = big.into_iter().map(|file| file.path).collect();
+        assert_eq!(paths, [dir.path().join("system.iso"), dir.path().join("film.iso")]);
     }
 
     #[test]

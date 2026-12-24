@@ -14,13 +14,15 @@ const RPM_ARCHES: [&str; 7] = ["x86_64", "noarch", "i686", "i386", "aarch64", "a
 /// `busy` is dropped as soon as there is only the network to wait for, which costs no CPU time.
 pub(super) fn updates(busy: Sender<()>, network_limit: Duration) -> Updates {
     std::thread::scope(|scope| {
-        let flatpak = scope.spawn(move || flatpak(network_limit));
+        let has_flatpak = util::has("flatpak");
+        let flatpak = scope.spawn(move || if has_flatpak { flatpak(network_limit) } else { None });
         let (packages, held_back, command) = packages(busy, network_limit);
         Updates {
             held_back,
             packages,
             packages_command: command.map(str::to_string),
             flatpak: flatpak.join().unwrap_or_default(),
+            has_flatpak,
         }
     })
 }
@@ -115,11 +117,8 @@ fn count_lines(output: &str) -> u32 {
     output.lines().filter(|l| !l.trim().is_empty()).count() as u32
 }
 
-/// `None` without Flatpak or when the remotes cannot be reached.
+/// `None` when the remotes cannot be reached.
 fn flatpak(limit: Duration) -> Option<u32> {
-    if !util::has("flatpak") {
-        return None;
-    }
     let out = run(&["flatpak", "remote-ls", "--updates", "--columns=application"], limit);
     out.ok().then(|| count_lines(&out.stdout))
 }

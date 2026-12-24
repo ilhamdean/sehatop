@@ -1,15 +1,23 @@
 //! Made-up checks, trends and items for the tests of the app, with the numbers of the design.
 
+use std::time::Duration;
+
+use chrono::NaiveDate;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use serde_json::json;
 
-use super::app::{App, Effect, draw};
+use super::app::{App, Effect};
+use super::drawn::Click;
+use super::frame::draw;
+use super::layout::{Focus, Layout};
 use super::theme::Theme;
-use crate::checks::{Action, ActionKind, Check, Detail, Level, Measurement};
+use crate::checks::{Action, ActionKind, Check, Detail, Level, Measurement, Setting};
 use crate::clean::{Item, Job, Work};
-use crate::history::Trend;
+use crate::history::{self, Entry, Trend};
 use crate::lang::Lang;
 use crate::model::{self, Release};
 use crate::update::Version;
@@ -27,7 +35,12 @@ pub fn with_checks(mut app: App, checks: Vec<Check>) -> App {
     app
 }
 
+/// Someone looks at the window, and presses this key a second later.
 pub fn key(app: &mut App, code: KeyCode) -> Vec<Effect> {
+    if let Some(dialog) = &mut app.dialog {
+        dialog.shown(app.clock);
+    }
+    app.clock += Duration::from_secs(1);
     app.on_key(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
@@ -37,19 +50,36 @@ pub fn keys(app: &mut App, code: KeyCode, times: usize) {
     }
 }
 
-/// Open the page behind this check.
+/// Select this check and give the keys to its details.
 pub fn open(app: &mut App, id: &str) {
     let ids = app.check_ids();
     let index = ids.iter().position(|i| *i == id).expect("a check of the fixtures");
-    app.selected.set(&ids, index);
-    key(app, KeyCode::Enter);
+    app.focus = Focus::List;
+    app.select_check(app.selected.at(&ids).with_line(index));
+    key(app, KeyCode::Right);
 }
 
+/// Draw one frame, the way the runtime does.
 pub fn render(app: &mut App, width: u16, height: u16) -> Buffer {
     app.resize(width, height);
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-    terminal.draw(|frame| draw(app, frame)).unwrap();
+    let mut drawn = None;
+    terminal.draw(|frame| drawn = Some(draw(app, frame))).unwrap();
+    app.on_screen(drawn.unwrap());
     terminal.backend().buffer().clone()
+}
+
+/// Something with the mouse at this place of the last frame, a second later.
+pub fn mouse(app: &mut App, kind: MouseEventKind, (column, row): (u16, u16)) -> Vec<Effect> {
+    app.clock += Duration::from_secs(1);
+    app.on_mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE })
+}
+
+/// Look at the window as it is now and click on this.
+pub fn click(app: &mut App, what: Click) -> Vec<Effect> {
+    render(app, app.width, app.height);
+    let place = app.drawn.place(what).unwrap_or_else(|| panic!("{what:?} is not on the screen"));
+    mouse(app, MouseEventKind::Down(MouseButton::Left), place.into())
 }
 
 /// The text of every row, without blanks at the end.
@@ -57,6 +87,42 @@ pub fn lines(buffer: &Buffer) -> Vec<String> {
     let width = usize::from(buffer.area.width);
     let row = |cells: &[ratatui::buffer::Cell]| cells.iter().map(|c| c.symbol()).collect::<String>();
     buffer.content.chunks(width).map(|cells| row(cells).trim_end().to_string()).collect()
+}
+
+/// The rows in this part of the next frame.
+fn part(app: &mut App, width: u16, height: u16, area: fn(&Layout) -> Rect) -> Vec<String> {
+    let buffer = render(app, width, height);
+    let area = area(&app.layout());
+    let row = |y| (area.left()..area.right()).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+    (area.top()..area.bottom()).map(|y| row(y).trim_end().to_string()).collect()
+}
+
+/// Everything between header and footer, or the list when a pane stands beside it.
+pub fn page(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    part(app, width, height, Layout::list)
+}
+
+/// The details of the selected line, in the pane or as a page.
+pub fn pane(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    part(app, width, height, Layout::pane)
+}
+
+pub fn footer(app: &mut App, width: u16, height: u16) -> String {
+    part(app, width, height, |layout| layout.footer).concat()
+}
+
+/// "↓ 4 more lines": how many are below, if something says so.
+pub fn more(shown: &[String]) -> Option<usize> {
+    let note = shown.iter().find_map(|row| row.split_once("↓ ")).map(|(_, note)| note)?;
+    let (count, words) = note.split_once(' ')?;
+    let words = words.trim_end_matches([' ', '│']);
+    ["more line", "more lines", "baris lagi"].contains(&words).then(|| count.parse().unwrap())
+}
+
+/// The line above the footer, however many rows it takes.
+pub fn bar(app: &mut App, width: u16, height: u16) -> String {
+    let rows = part(app, width, height, |layout| layout.bar);
+    rows.iter().map(|row| row.trim()).collect::<Vec<_>>().join(" ")
 }
 
 /// The whole screen as one text that starts and ends with a line break.
@@ -67,7 +133,19 @@ pub fn screen(mut app: App, width: u16, height: u16) -> String {
 fn check(id: &'static str, level: Level, texts: [&str; 3], meter: Option<f64>) -> Check {
     let [name, sentence, value] = texts.map(String::from);
     let detail = Detail { title: format!("{name}: {sentence}"), ..Detail::default() };
-    Check { id, level, urgent: false, name, sentence, value, meter, detail }
+    Check {
+        id,
+        level,
+        urgent: false,
+        name,
+        sentence,
+        value,
+        meter,
+        findings: vec![],
+        not_ruled_out: vec![],
+        silent: false,
+        detail,
+    }
 }
 
 fn action(label: &str, hint: &str, kind: ActionKind) -> Action {
@@ -89,7 +167,7 @@ pub fn checks() -> Vec<Check> {
             note: "Repairs the boot partition.".into(),
         },
     )];
-    let mut ssd = check("ssd", Good, ["SSD", "Wear is still low", "23%"], Some(0.23));
+    let mut ssd = check("ssd", Good, ["SSD", "Wear is still low", "23% worn"], Some(0.23));
     ssd.detail.actions = vec![
         action("Test the disk speed", "about a minute", ActionKind::DiskTest),
         action(
@@ -104,7 +182,7 @@ pub fn checks() -> Vec<Check> {
         vec![action("Update sehatop to 0.3.1", "from GitHub", ActionKind::UpdateSehatop(release()))];
     vec![
         cooling,
-        check("battery", Attention, ["Battery", "Holds much less than when new", "56%"], Some(0.56)),
+        check("battery", Attention, ["Battery", "Holds much less than when new", "56% of new"], Some(0.56)),
         check("power", Suggestion, ["Power profile", "Makes the laptop hot and loud", "Performance"], None),
         boot,
         updates,
@@ -135,14 +213,17 @@ fn cooling_detail() -> Detail {
             "Start the laptop and test again.".into(),
         ],
     };
-    let command = ["system76-power", "profile", "balanced"].map(String::from).to_vec();
     Detail {
         title: "Cooling: gets hot under heavy work".into(),
         text: "The CPU reaches 95°C, then slows itself down so it won't get hotter. \
                Heavy work such as builds takes longer."
             .into(),
         actions: vec![
-            action("Use the Balanced power profile", "applies right away", ActionKind::Apply(vec![command])),
+            action(
+                "Use the Balanced power profile",
+                "applies right away",
+                ActionKind::Apply(Setting::BalancedProfile),
+            ),
             action("Clean the dust from the fans", "open guide", guide("Clean the dust from the fans")),
             action("Replace the thermal paste", "open guide", guide("Replace the thermal paste")),
             action("Test again", "30 seconds", ActionKind::StressTest),
@@ -160,7 +241,16 @@ fn cooling_detail() -> Detail {
 /// A line that `true` would clean, named after its key.
 pub fn item(key: &'static str, size: Option<u64>, ticked: bool) -> Item {
     let job = Job { shown: "true".into(), work: Work::Command(vec!["true".into()]) };
-    Item { key, name: key.into(), note: "Rebuilt automatically".into(), size, job: Some(job), ticked }
+    Item {
+        key,
+        name: key.into(),
+        note: "Rebuilt automatically".into(),
+        about: "Made again when it is needed.".into(),
+        size,
+        job: Some(job),
+        ticked,
+        folders: Vec::new(),
+    }
 }
 
 pub fn items() -> Vec<Item> {
@@ -171,15 +261,13 @@ pub fn items() -> Vec<Item> {
             false => Work::Command(vec!["true".into()]),
         };
         let job = Some(Job { shown: shown.into(), work });
-        Item { key, name: name.into(), note: note.into(), size, job, ticked }
+        Item { name: name.into(), note: note.into(), job, ..item(key, size, ticked) }
     };
     let look = |key, name: &str, note: &str, size| Item {
-        key,
         name: name.into(),
         note: note.into(),
-        size,
         job: None,
-        ticked: false,
+        ..item(key, size, false)
     };
     let rebuilt = "Rebuilt on the next build";
     vec![
@@ -193,14 +281,7 @@ pub fn items() -> Vec<Item> {
             "docker image prune -a -f",
             false,
         ),
-        clean(
-            "journal",
-            "System logs",
-            "Old logs are gone for good",
-            gb(54),
-            "sudo journalctl --vacuum-size=200M",
-            false,
-        ),
+        clean("journal", "System logs", "Gone for good", gb(54), "sudo journalctl --vacuum-size=200M", false),
         clean("go", "Go build cache", "Rebuilt automatically", gb(38), "go clean -cache", true),
         look("flatpak", "Flatpak apps", "Remove unused ones in your app store", gb(156)),
         look("steam", "Steam", "Remove games in Steam", None),
@@ -208,39 +289,38 @@ pub fn items() -> Vec<Item> {
     ]
 }
 
-pub fn trends() -> Vec<Trend> {
-    let day = |i: usize| (10 + i).to_string();
-    let used = [62., 61., 60., 61., 63., 62., 64., 66., 65., 68., 70., 72., 74., 76.];
-    let trend = |name: &str, before: (&str, &str), now: Option<&str>, change: &str| Trend {
-        name: name.into(),
-        before: Some((before.0.into(), before.1.into())),
-        now: now.map(String::from),
-        change: change.into(),
-        hot: false,
-        chart_title: format!("{name}, 10 to 23 Dec"),
-        bars: Vec::new(),
-        low: (0.0, "0%".into()),
-        high: (100.0, "100%".into()),
+/// Two weeks of snapshots, one check of the SSD and one load test, seen on 23 December.
+pub fn trends_in(lang: Lang) -> Vec<Trend> {
+    let used = [62., 61., 60., 61., 63., 62., 64., 66., 65., 68., 70., 72., 74.];
+    let entry = |day: usize, kind: &str, data| Entry {
+        ts: format!("2026-12-{day:02}T09:30:00+08:00"),
+        kind: kind.into(),
+        data,
+        source: None,
     };
-    let mut disk = trend("Disk used", ("60%", "12 Dec"), Some("76%"), "up 16 points");
-    disk.hot = true;
-    disk.bars = used.iter().enumerate().map(|(i, v)| (day(i), Some(*v))).collect();
-    let mut battery = trend("Battery capacity", ("55.7%", "12 Dec"), Some("55.7%"), "no change");
-    battery.bars = (0..14).map(|i| (day(i), (i != 2).then_some(55.7))).collect();
-    vec![
-        disk,
-        battery,
-        trend("SSD wear", ("23%", "8 Dec"), None, "not checked since"),
-        trend("Temperature under load", ("95°C", "9 Dec"), None, "not tested since"),
-    ]
+    let mut entries = vec![
+        entry(8, "smart", json!({"percentage_used": 23})),
+        entry(9, "stress", json!({"max_temp_c": 95})),
+    ];
+    entries.extend(used.iter().zip(10..).map(|(used, day)| {
+        // Nobody read the battery on the 12th.
+        let battery = (day != 12).then_some(55.7);
+        entry(day, "snapshot", json!({"disk_used_pct": used, "disk_total": 1, "battery_health_pct": battery}))
+    }));
+    let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+    history::trends_on(&entries, &model::sample(), lang, today)
+}
+
+pub fn trends() -> Vec<Trend> {
+    trends_in(Lang::En)
 }
 
 pub fn notes() -> Vec<(String, String)> {
     [
-        ("12 Dec", "Health saved"),
+        ("12 Dec", "Load test stopped early"),
         ("9 Dec", "Load test reached 95°C, sehatop installed"),
-        ("8 Dec", "Disk speed test and SSD check"),
-        ("7 Dec", "Health saved"),
+        ("8 Dec", "SSD check: 23% worn"),
+        ("7 Dec", "Disk test"),
     ]
     .map(|(day, text)| (day.into(), text.into()))
     .to_vec()

@@ -11,14 +11,21 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event as input;
 use serde_json::Value;
 
-use super::app::{App, Effect, Event, draw};
+use super::app::{App, Effect, Event};
+use super::drawn::Drawn;
+use super::frame::draw;
 use super::terminal::{Screen, read_visibly, restore, run_visibly, say, wait_for_enter};
 use super::test_run::STRESS_SECONDS;
+use super::text::sentence;
 use super::theme::Theme;
+use crate::brightness::Lights;
+use crate::checks::{Change, Check, Setting, TakeBack};
 use crate::clean::{CleanEvent, Item, ScanEvent};
+use crate::known::{self, Edit, Known};
 use crate::lang::Lang;
-use crate::model::Release;
-use crate::{bench, checks, clean, collect, history, update, util};
+use crate::model::{Battery, Power, Release};
+use crate::util::{self, Failure};
+use crate::{bench, checks, clean, collect, history, update};
 
 /// How long to wait for a key before looking for news from the threads. Keys wake the app at
 /// once in either case.
@@ -28,14 +35,19 @@ const WAIT_IDLE: Duration = Duration::from_millis(250);
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Settings go to a service that answers within a second; more than this means it hangs.
 const APPLY_TIMEOUT: Duration = Duration::from_secs(15);
-/// Same as `sehatop stress`, so both save comparable results.
-const COOLDOWN_SECONDS: u64 = 10;
 
 pub fn run(lang: Lang) -> io::Result<()> {
     if !io::stdout().is_terminal() {
         return Err(io::Error::other(lang.t(
             "the app needs a terminal, use `sehatop report` for plain text",
             "aplikasi ini butuh terminal, pakai `sehatop report` untuk teks biasa",
+        )));
+    }
+    // It can't move the cursor, so every frame would come out as a heap of codes.
+    if std::env::var_os("TERM").is_some_and(|term| term == "dumb") {
+        return Err(io::Error::other(lang.t(
+            "this terminal can't show the app, use `sehatop report` for plain text",
+            "terminal ini tidak bisa menampilkan aplikasinya, pakai `sehatop report` untuk teks biasa",
         )));
     }
     let theme = Theme::detect();
@@ -46,7 +58,9 @@ pub fn run(lang: Lang) -> io::Result<()> {
     watch_signals(jobs.clone(), screen.lent.clone())?;
     let (tx, rx) = channel();
     let app = App::new(lang, theme, Vec::new());
-    let mut runtime = Runtime { app, screen, jobs: jobs.clone(), lang, tx, rx, test: Arc::default() };
+    let (known, test) = (Known::default(), Arc::default());
+    let start = Instant::now();
+    let mut runtime = Runtime { app, start, screen, jobs: jobs.clone(), lang, tx, rx, test, known };
     let result = runtime.run();
     let Runtime { app, screen, rx, .. } = runtime;
     drop(screen);
@@ -157,6 +171,7 @@ fn watch_signals(jobs: Jobs, lent: Arc<AtomicBool>) -> io::Result<()> {
 
 struct Runtime {
     app: App,
+    start: Instant,
     screen: Screen,
     jobs: Jobs,
     lang: Lang,
@@ -164,6 +179,8 @@ struct Runtime {
     rx: Receiver<Event>,
     /// Stops the running test.
     test: Arc<AtomicBool>,
+    /// What the user has put aside.
+    known: Known,
 }
 
 impl Runtime {
@@ -172,6 +189,7 @@ impl Runtime {
         self.watch_sensors();
         self.look_for_release();
         self.app.entries = history::load();
+        self.known = known::load();
         let mut effects = self.app.start();
         while !self.perform(effects)? {
             if self.app.dirty {
@@ -187,22 +205,27 @@ impl Runtime {
 
     fn draw(&mut self) -> io::Result<()> {
         let app = &mut self.app;
+        let mut drawn = Drawn::default();
         self.screen.terminal.draw(|frame| {
             // Asking the terminal again could give another size than the one this frame has.
             let size = frame.area();
             app.resize(size.width, size.height);
-            draw(app, frame);
+            drawn = draw(app, frame);
         })?;
-        app.dirty = false;
+        app.clock = self.start.elapsed();
+        app.on_screen(drawn);
         Ok(())
     }
 
-    /// Wait for a key, then take everything that is already there.
+    /// Wait for a key or a click, then take everything that is already there.
     fn keys(&mut self, mut wait: Duration) -> io::Result<Vec<Effect>> {
         let mut effects = Vec::new();
         while input::poll(wait)? {
-            match input::read()? {
+            let event = input::read()?;
+            self.app.clock = self.start.elapsed();
+            match event {
                 input::Event::Key(key) => effects.extend(self.app.on_key(key)),
+                input::Event::Mouse(mouse) => effects.extend(self.app.on_mouse(mouse)),
                 input::Event::Resize(..) => self.app.dirty = true,
                 _ => {}
             }
@@ -233,6 +256,15 @@ impl Runtime {
                     history::snapshot_due(entries).then(|| saved("snapshot", history::snapshot(data)))
                 }
                 Effect::Save { kind, data } => Some(saved(kind, data)),
+                Effect::PutAside(id, before) => {
+                    let edit = |_: &Known, check: &Check| before.unwrap_or_else(|| known::put_aside(check));
+                    self.keep_known(id, edit).map(|result| Event::PutAside(id, result))
+                }
+                Effect::BringBack(id, before) => {
+                    let edit =
+                        |known: &Known, check: &Check| before.unwrap_or_else(|| known.bring_back(check));
+                    self.keep_known(id, edit).map(|result| Event::BroughtBack(id, result))
+                }
                 effect => {
                     self.start(effect);
                     None
@@ -249,9 +281,32 @@ impl Runtime {
         Ok(false)
     }
 
+    /// Change the notes about this check. `None` when its line is gone in the meantime.
+    fn keep_known(
+        &mut self,
+        id: &str,
+        edit: impl FnOnce(&Known, &Check) -> Edit,
+    ) -> Option<Result<(String, Edit), String>> {
+        let check = self.app.checks.iter().find(|check| check.id == id)?;
+        Some(match known::save(edit(&self.known, check)) {
+            Ok((known, before)) => {
+                self.known = known;
+                Ok((check.name.clone(), before))
+            }
+            Err(why) => Err(why.to_string()),
+        })
+    }
+
     fn refresh(&mut self) {
         let (data, entries, lang) = (&self.app.data, &self.app.entries, self.lang);
-        let checks = checks::evaluate(data, entries, lang);
+        let checks = checks::evaluate(data, entries, &self.known, lang);
+        let solved = checks::solved(data, entries, &self.known);
+        // Nobody asked for this, so nobody waits for an answer. It is tried again the next time.
+        if !solved.is_empty()
+            && let Ok((known, _)) = known::save(solved)
+        {
+            self.known = known;
+        }
         let headline = checks::headline(&checks, lang);
         let trends = history::trends(entries, data, lang);
         let change = history::headline(&trends, lang);
@@ -266,11 +321,20 @@ impl Runtime {
             Effect::Read => self.read(),
             Effect::Scan => self.scan(),
             Effect::Clean(items) => self.clean(items),
-            Effect::Apply(commands) => {
-                let lang = self.lang;
-                let failed = lang.t("This did not work, please try again", "Ini tidak berhasil, coba lagi");
-                let reply = Reply::new(&self.tx, Event::Applied(Err(failed.into())));
-                thread::spawn(move || reply.send(Event::Applied(apply(&commands, lang))));
+            Effect::Apply(setting) => self.change_setting(move |lang| {
+                // Read now, because it may have been changed elsewhere since the last time.
+                let before = (collect::power(), collect::battery());
+                let change = checks::change(setting, &before.0, &before.1, lang)?;
+                let (result, back) = apply(&change, &Lights::of_this_laptop(), lang);
+                let result = result.map_err(|why| {
+                    // An error alone doesn't tell what applies now.
+                    let now = (collect::power(), collect::battery());
+                    after_an_error(setting, &before, &now, &why, lang)
+                });
+                Some((result, back))
+            }),
+            Effect::TakeBack(back) => {
+                self.change_setting(move |lang| Some(take_back(back, &Lights::of_this_laptop(), lang)))
             }
             Effect::StressTest => self.stress_test(),
             Effect::DiskTest => self.disk_test(),
@@ -278,6 +342,17 @@ impl Runtime {
             Effect::UpdateSehatop(release) => self.update_sehatop(release),
             _ => {}
         }
+    }
+
+    fn change_setting(&self, change: impl FnOnce(Lang) -> Option<Applied> + Send + 'static) {
+        let lang = self.lang;
+        let failed = lang.t("This did not work, please try again", "Ini tidak berhasil, coba lagi");
+        let reply = Reply::new(&self.tx, Event::Applied(Err(failed.into()), None));
+        thread::spawn(move || {
+            if let Some((result, back)) = change(lang) {
+                reply.send(Event::Applied(result, back));
+            }
+        });
     }
 
     /// One reading per second from the start, because the chart shows the last two minutes.
@@ -369,7 +444,7 @@ impl Runtime {
         let (cancel, reply) = self.new_test();
         let (tx, lang, stop) = (self.tx.clone(), self.lang, cancel.clone());
         self.jobs.start(cancel, move || {
-            let result = bench::cpu_stress(STRESS_SECONDS, COOLDOWN_SECONDS, &stop, |sample| {
+            let result = bench::cpu_stress(STRESS_SECONDS, bench::COOLDOWN_SECONDS, &stop, |sample| {
                 let _ = tx.send(Event::StressSample(*sample));
             });
             let stopped = result.cancelled || stop.load(Relaxed);
@@ -379,6 +454,7 @@ impl Runtime {
     }
 
     fn disk_test(&mut self) {
+        let entries = self.app.entries.clone();
         let (cancel, reply) = self.new_test();
         let (tx, lang, stop) = (self.tx.clone(), self.lang, cancel.clone());
         self.jobs.start(cancel, move || {
@@ -387,7 +463,10 @@ impl Runtime {
             });
             reply.send(match result {
                 _ if stop.load(Relaxed) => Event::DiskDone(None),
-                Ok(data) => Event::DiskDone(Some(data)),
+                Ok(data) => {
+                    let verdict = bench::disk_verdict(&data, &entries, lang);
+                    Event::DiskDone(Some((data, verdict)))
+                }
                 Err(why) => Event::TestFailed(why),
             });
         });
@@ -407,7 +486,7 @@ impl Runtime {
             wait_for_enter(lang);
             result
         })?;
-        Ok(Event::TerminalDone(result))
+        Ok(Event::TerminalDone(command.to_string(), result))
     }
 
     fn clean_in_terminal(&mut self, commands: Vec<(&'static str, String)>) -> io::Result<Event> {
@@ -425,7 +504,7 @@ impl Runtime {
         let smart = self.screen.lend(|| {
             // The exit code of smartctl is a set of flags and not zero on many healthy disks, so
             // only the output counts.
-            let output = read_visibly(&["sudo", "smartctl", "-j", "-a", device]);
+            let output = read_visibly(&["sudo", "smartctl", "-j", "-a", device], lang);
             let smart = output.and_then(|json| collect::parse_smart(&json));
             if smart.is_none() {
                 say(no_smart(lang));
@@ -445,52 +524,317 @@ fn saved(kind: &str, data: Value) -> Event {
     Event::Saved(history::append(kind, data).map_err(|e| e.to_string()))
 }
 
-/// Run these one after another. The first that fails ends it, with a sentence for the user.
-fn apply(commands: &[Vec<String>], lang: Lang) -> Result<(), String> {
-    for command in commands {
-        let words: Vec<&str> = command.iter().map(String::as_str).collect();
-        let program = words.first().copied().unwrap_or_default();
-        match util::run(&words, APPLY_TIMEOUT).code {
-            0 => {}
-            127 => {
-                return Err(
-                    lang.t(format!("{program} is not installed"), format!("{program} belum terpasang"))
-                );
-            }
-            124 => {
-                return Err(lang.t(format!("{program} did not answer"), format!("{program} tidak merespons")));
-            }
-            _ => {
-                let command = words.join(" ");
-                return Err(
-                    lang.t(format!("This did not work: {command}"), format!("Ini tidak berhasil: {command}"))
-                );
-            }
+/// A sentence about what a change did or why it failed, and the way back.
+type Applied = (Result<String, String>, Option<TakeBack>);
+
+fn apply(change: &Change, lights: &Lights, lang: Lang) -> Applied {
+    let commands = change.steps.iter().map(|step| &step.command);
+    with_note(lights.keep(commands, lang, || run_steps(change, lang)))
+}
+
+fn take_back(back: TakeBack, lights: &Lights, lang: Lang) -> Applied {
+    let commands = back.commands.clone();
+    with_note(lights.keep(commands.iter(), lang, || run_all(back, lang)))
+}
+
+/// It worked or not all the same, and the user should know this too.
+fn with_note(((result, back), note): (Applied, Option<&str>)) -> Applied {
+    let add = |text: String| match note {
+        Some(note) => format!("{} {note}", sentence(&text)),
+        None => text,
+    };
+    (result.map(add).map_err(add), back)
+}
+
+/// Run the steps one after another until one fails. Those before it did change something, so they
+/// can be taken back.
+fn run_steps(change: &Change, lang: Lang) -> Applied {
+    for (worked, step) in change.steps.iter().enumerate() {
+        if let Err(failed) = apply_one(&step.command, lang) {
+            let changed = worked + usize::from(failed.may_have_worked);
+            return (Err(failed.why), change.take_back(changed));
         }
     }
-    Ok(())
+    (Ok(change.done.clone()), change.take_back(change.steps.len()))
+}
+
+/// What this setting is after a change that didn't work, and why it didn't.
+fn after_an_error(
+    setting: Setting,
+    before: &(Power, Battery),
+    now: &(Power, Battery),
+    why: &str,
+    lang: Lang,
+) -> String {
+    let capital = |name: &str| name.split_at_checked(1).map(|(first, rest)| first.to_uppercase() + rest);
+    let value = |(power, battery): &(Power, Battery)| match setting {
+        Setting::BalancedProfile => power.profile.as_deref().and_then(capital),
+        Setting::BalancedOnCharger => power.asusd.as_ref()?.on_ac.clone(),
+        _ => battery.charge_limit.map(|limit| format!("{}%", lang.num(limit, 0))),
+    };
+    let Some(now) = value(now) else { return sentence(why) };
+    let why = sentence(why);
+    let name = match setting {
+        Setting::BalancedProfile => lang.t("The power profile", "Profil daya"),
+        Setting::BalancedOnCharger => lang.t("The profile on the charger", "Profil saat dicas"),
+        _ => lang.t("The charge limit", "Batas isi daya"),
+    };
+    if value(before).as_ref() == Some(&now) {
+        lang.t(format!("{name} is still {now}. {why}"), format!("{name} masih {now}. {why}"))
+    } else {
+        lang.t(format!("{name} is {now} now. {why}"), format!("{name} sekarang {now}. {why}"))
+    }
+}
+
+/// Run all of them, also after one that fails: a program that doesn't answer must not keep the
+/// others from putting back their part. Then the whole way back can be tried again.
+fn run_all(back: TakeBack, lang: Lang) -> Applied {
+    let results: Vec<_> = back.commands.iter().map(|command| apply_one(command, lang)).collect();
+    match results.into_iter().find_map(Result::err) {
+        Some(failed) => {
+            let state = lang.t("This is not back to how it was yet.", "Ini belum kembali seperti semula.");
+            (Err(format!("{state} {}", sentence(&failed.why))), Some(back))
+        }
+        None => (Ok(back.done), None),
+    }
+}
+
+struct Failed {
+    why: String,
+    /// It was stopped because it took too long, and nobody knows how far it got.
+    may_have_worked: bool,
+}
+
+fn apply_one(command: &[String], lang: Lang) -> Result<(), Failed> {
+    let words: Vec<&str> = command.iter().map(String::as_str).collect();
+    let program = words.first().copied().unwrap_or_default();
+    let Err(failure) = util::attempt(&words, APPLY_TIMEOUT) else { return Ok(()) };
+    let may_have_worked = failure == Failure::TimedOut;
+    let why = match failure {
+        Failure::Missing => {
+            lang.t(format!("{program} is not installed"), format!("{program} belum terpasang"))
+        }
+        Failure::TimedOut => {
+            lang.t(format!("{program} did not answer"), format!("{program} tidak merespons"))
+        }
+        Failure::Error(Some(why)) => lang.t(
+            format!("{program} stopped with an error: {why}"),
+            format!("{program} berhenti karena ada kesalahan: {why}"),
+        ),
+        Failure::Error(None) => {
+            let command = words.join(" ");
+            lang.t(format!("This did not work: {command}"), format!("Ini tidak berhasil: {command}"))
+        }
+    };
+    Err(Failed { why, may_have_worked })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lang::Lang::En;
+    use crate::checks::Step;
+    use crate::lang::Lang::{En, Id};
 
-    fn commands(list: &[&[&str]]) -> Vec<Vec<String>> {
-        list.iter().map(|c| c.iter().map(|w| w.to_string()).collect()).collect()
+    fn command(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    /// Steps that are taken back with "undo 1", "undo 2" and so on.
+    fn change(commands: &[&[&str]]) -> Change {
+        let step = |(i, words): (usize, &&[&str])| Step {
+            command: command(words),
+            back: Some(vec![command(&["undo", &(i + 1).to_string()])]),
+        };
+        let steps = commands.iter().enumerate().map(step).collect();
+        Change { steps, done: "Changed.".into(), undone: "Changed back.".into() }
+    }
+
+    fn back(steps: &[&str]) -> Option<TakeBack> {
+        let commands = steps.iter().map(|step| command(&["undo", step])).collect();
+        Some(TakeBack { commands, done: "Changed back.".into() })
     }
 
     #[test]
-    fn applying_stops_at_the_first_command_that_fails() {
-        assert_eq!(apply(&commands(&[&["true"], &["true"]]), En), Ok(()));
-        assert_eq!(
-            apply(&commands(&[&["true"], &["false", "x"], &["definitely-not-a-command"]]), En),
-            Err("This did not work: false x".into())
-        );
-        assert_eq!(
-            apply(&commands(&[&["definitely-not-a-command"]]), En),
-            Err("definitely-not-a-command is not installed".into())
-        );
+    fn a_change_stops_at_the_first_step_that_fails_and_only_what_worked_is_taken_back() {
+        let failed = |why: &str| Err(why.to_string());
+        for (steps, result, way_back) in [
+            (&[&["true"][..], &["true"]][..], Ok("Changed.".to_string()), back(&["2", "1"])),
+            (
+                &[&["true"], &["false", "x"], &["not-a-command"]],
+                failed("This did not work: false x"),
+                back(&["1"]),
+            ),
+            (&[&["not-a-command"]], failed("not-a-command is not installed"), None),
+            (
+                &[&["sh", "-c", "echo 'No such profile.' >&2; exit 1"]],
+                failed("sh stopped with an error: No such profile"),
+                None,
+            ),
+            // What was stopped because it took too long may have done its work. 124 stands for that.
+            (&[&["true"], &["sh", "-c", "exit 124"]], failed("sh did not answer"), back(&["2", "1"])),
+        ] {
+            assert_eq!(apply(&change(steps), &no_lights(), En), (result, way_back), "{steps:?}");
+        }
+        // Nobody knows what one of them was before, so nothing could be promised.
+        let mut unknown = change(&[&["true"], &["true"], &["false"]]);
+        unknown.steps[0].back = None;
+        assert_eq!(apply(&unknown, &no_lights(), En).1, None);
+        assert_eq!(apply(&change(&[]), &no_lights(), En), (Ok("Changed.".into()), None));
+    }
+
+    #[test]
+    fn the_way_back_goes_on_after_a_failure_and_can_be_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("restored").to_str().unwrap().to_string();
+        let restore = |first: &[&str]| TakeBack {
+            commands: vec![command(first), command(&["touch", &file])],
+            done: "Changed back.".into(),
+        };
+        let (result, again) = take_back(restore(&["false"]), &no_lights(), En);
+        let why = "This is not back to how it was yet. This did not work: false.";
+        assert_eq!((result, again), (Err(why.into()), Some(restore(&["false"]))));
+        assert!(std::path::Path::new(&file).exists(), "the other command did its part");
+        assert_eq!(take_back(restore(&["true"]), &no_lights(), En), (Ok("Changed back.".into()), None));
+    }
+
+    fn no_lights() -> Lights {
+        Lights::new("/not-there", &["false"])
+    }
+
+    /// A laptop with a screen and a keyboard that can be dark, and with a system76-power that does
+    /// what it is told.
+    struct Lit(tempfile::TempDir);
+
+    impl Lit {
+        const SCREEN: &str = "class/backlight/panel/brightness";
+        const KEYS: &str = "class/leds/maker::kbd_backlight/brightness";
+        const CAPS_LOCK: &str = "class/leds/input3::capslock/brightness";
+
+        fn new() -> Lit {
+            let lit = Lit(tempfile::tempdir().unwrap());
+            for (file, value) in [(Lit::SCREEN, "57600"), (Lit::KEYS, "3"), (Lit::CAPS_LOCK, "1")] {
+                std::fs::create_dir_all(lit.path(file).parent().unwrap()).unwrap();
+                std::fs::write(lit.path(file), format!("{value}\n")).unwrap();
+            }
+            for program in ["system76-power", "another-tool"] {
+                std::os::unix::fs::symlink("/bin/sh", lit.path(program)).unwrap();
+            }
+            lit
+        }
+
+        fn path(&self, name: &str) -> std::path::PathBuf {
+            self.0.path().join(name)
+        }
+
+        /// This program sets these files, and ends with this code.
+        fn command(&self, program: &str, values: &[(&str, u32)], code: i32) -> Vec<String> {
+            let set = |(file, value): &(&str, u32)| format!("echo {value} > {}; ", self.path(file).display());
+            let script = values.iter().map(set).collect::<String>() + &format!("exit {code}");
+            command(&[self.path(program).to_str().unwrap(), "-c", &script])
+        }
+
+        /// The lights, set by something that only writes down what it was asked for.
+        fn lights(&self) -> Lights {
+            let script = format!("echo \"$@\" >> {}", self.path("asked").display());
+            Lights::new(self.0.path(), &["sh", "-c", &script, "sh"])
+        }
+
+        fn asked(&self) -> Vec<String> {
+            let asked = std::fs::read_to_string(self.path("asked")).unwrap_or_default();
+            asked.lines().map(str::to_string).collect()
+        }
+    }
+
+    fn one_step(command: Vec<String>) -> Change {
+        let step = Step { command, back: None };
+        Change { steps: vec![step], done: "Changed.".into(), undone: String::new() }
+    }
+
+    const DARKER: [(&str, u32); 3] = [(Lit::SCREEN, 38400), (Lit::KEYS, 1), (Lit::CAPS_LOCK, 0)];
+    const SET_BACK: [&str; 2] = ["backlight panel 57600", "leds maker::kbd_backlight 3"];
+
+    #[test]
+    fn what_a_change_of_the_profile_made_darker_is_set_back() {
+        // Also when it failed or took too long, because the screen is dark all the same.
+        for (code, worked) in [(0, true), (1, false), (124, false)] {
+            let lit = Lit::new();
+            let change = one_step(lit.command("system76-power", &DARKER, code));
+            let (result, _) = apply(&change, &lit.lights(), En);
+            assert_eq!(result.is_ok(), worked, "{result:?}");
+            assert_eq!(lit.asked(), SET_BACK, "{code}");
+        }
+    }
+
+    #[test]
+    fn what_the_way_back_made_darker_is_set_back() {
+        let lit = Lit::new();
+        let commands = vec![command(&["true"]), lit.command("system76-power", &DARKER, 0)];
+        let back = TakeBack { commands, done: "Changed back.".into() };
+        assert_eq!(take_back(back, &lit.lights(), En), (Ok("Changed back.".into()), None));
+        assert_eq!(lit.asked(), SET_BACK);
+    }
+
+    #[test]
+    fn the_light_is_left_alone_when_nothing_made_it_darker() {
+        // The user made the keyboard brighter in the meantime.
+        for (program, values) in [
+            ("system76-power", &[][..]),
+            ("system76-power", &[(Lit::SCREEN, 57600), (Lit::KEYS, 4)]),
+            ("another-tool", &DARKER),
+        ] {
+            let lit = Lit::new();
+            let change = one_step(lit.command(program, values, 0));
+            assert_eq!(apply(&change, &lit.lights(), En).0, Ok("Changed.".into()));
+            assert_eq!(lit.asked(), [""; 0], "{program} {values:?}");
+        }
+    }
+
+    #[test]
+    fn a_light_that_stays_dark_is_told_and_the_change_still_worked() {
+        let result = |values, code, set: &[&str], lang| {
+            let lit = Lit::new();
+            let change = one_step(lit.command("system76-power", values, code));
+            apply(&change, &Lights::new(lit.0.path(), set), lang).0
+        };
+        let screen = "Changed. The screen may be darker now.";
+        for set in ["false", "not-a-command"] {
+            assert_eq!(result(&DARKER, 0, &[set], En).as_deref(), Ok(screen), "{set}");
+        }
+        let id = result(&DARKER, 0, &["false"], Id);
+        assert_eq!(id.as_deref(), Ok("Changed. Layar mungkin jadi lebih redup."));
+        let keys = result(&[(Lit::KEYS, 0)], 0, &["false"], En);
+        assert_eq!(keys.as_deref(), Ok("Changed. The keyboard light may be darker now."));
+        // A failure tells both.
+        let failed = result(&DARKER, 124, &["false"], En).unwrap_err();
+        assert!(failed.ends_with("system76-power did not answer. The screen may be darker now."), "{failed}");
+    }
+
+    #[test]
+    fn a_laptop_without_such_lights_is_fine() {
+        let lit = Lit::new();
+        std::fs::remove_dir_all(lit.path("class")).unwrap();
+        let change = one_step(lit.command("system76-power", &[], 0));
+        assert_eq!(apply(&change, &lit.lights(), En).0, Ok("Changed.".into()));
+        assert_eq!(lit.asked(), [""; 0]);
+    }
+
+    #[test]
+    fn after_an_error_the_user_knows_what_applies_now() {
+        let laptop = |profile: &str, limit: f64| {
+            let power = Power { profile: Some(profile.into()), ..Power::default() };
+            (power, Battery { charge_limit: Some(limit), ..Battery::default() })
+        };
+        let (fast, calm) = (laptop("performance", 100.0), laptop("balanced", 80.0));
+        let unknown = Default::default();
+        let text = |setting, now, lang| after_an_error(setting, &fast, now, "x did not answer", lang);
+        let (profile, limit) = (Setting::BalancedProfile, Setting::ChargeLimit);
+        assert_eq!(text(profile, &fast, En), "The power profile is still Performance. x did not answer.");
+        // The first of two steps worked, or it took too long but got through.
+        assert_eq!(text(profile, &calm, En), "The power profile is Balanced now. x did not answer.");
+        assert_eq!(text(limit, &fast, Id), "Batas isi daya masih 100%. x did not answer.");
+        // It can't be read now, so nothing is claimed.
+        assert_eq!(text(limit, &unknown, En), "x did not answer.");
+        assert_eq!(text(Setting::BalancedOnCharger, &fast, En), "x did not answer.");
     }
 
     #[test]
@@ -520,7 +864,7 @@ mod tests {
     #[test]
     fn a_page_that_waits_gets_an_answer_even_after_a_panic() {
         let (tx, rx) = channel();
-        let failed = || Event::Applied(Err("failed".into()));
+        let failed = || Event::Applied(Err("failed".into()), None);
         let reply = Reply::new(&tx, failed());
         let thread = thread::spawn(move || {
             let _reply = reply;
@@ -529,7 +873,8 @@ mod tests {
         assert!(thread.join().is_err());
         assert_eq!(rx.try_recv(), Ok(failed()));
 
-        Reply::new(&tx, failed()).send(Event::Applied(Ok(())));
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Event::Applied(Ok(()))], "exactly one");
+        let done = || Event::Applied(Ok("Changed.".into()), None);
+        Reply::new(&tx, failed()).send(done());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [done()], "exactly one");
     }
 }

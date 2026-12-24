@@ -3,7 +3,8 @@
 use chrono::{Local, NaiveDateTime, SecondsFormat, TimeZone};
 
 use super::{
-    Action, ActionKind, Check, Input, Level, Measurement, asks_password, degrees, filled, guides, percent,
+    Action, ActionKind, Check, Finding, Input, Level, Measurement, asks_password, degrees, filled, guides,
+    percent, reasons,
 };
 use crate::history::{self, Entry};
 use crate::lang::Lang;
@@ -12,7 +13,9 @@ use crate::model::{Disk, Smart};
 /// Updates and builds fail when the last tenth fills up, and SSDs write slowly without free room.
 const ALMOST_FULL: f64 = 90.0;
 /// Time enough to clean up before it gets that far.
-const FILLING_UP: f64 = 80.0;
+pub(crate) const FILLING_UP: f64 = 80.0;
+/// Downloads and builds move it a few points within a normal day.
+const FULLER: f64 = 5.0;
 
 pub(super) fn disk(input: &Input) -> Option<Check> {
     let lang = input.lang;
@@ -34,6 +37,7 @@ pub(super) fn disk(input: &Input) -> Option<Check> {
     check.meter = filled(root.pct);
     check.detail.text = disk_text(full, check.urgent, disk.rotational == Some(false), lang);
     if full {
+        check.only("filling-up", vec![(root.pct, FULLER)]);
         check.detail.actions.push(Action {
             label: lang.t("See what can be cleaned", "Lihat yang bisa dibersihkan").to_string(),
             hint: lang.t("opens Clean up", "buka Bersihkan").to_string(),
@@ -91,13 +95,17 @@ pub(super) fn trim(input: &Input) -> Option<Check> {
     let lang = input.lang;
     let disk = input.data.disk.as_ref()?;
     let trim = disk.trim.as_ref()?;
-    if disk.rotational != Some(false) || trim.enabled {
+    if disk.rotational != Some(false) {
         return None;
+    }
+    if trim.enabled {
+        return Some(Check::fine("trim"));
     }
     // "may": it depends on the SSD how much this matters.
     let sentence = lang.t("Off, the SSD may get slower", "Mati, SSD bisa jadi lambat");
     let value = lang.t("off", "mati");
     let mut check = Check::new("trim", Level::Suggestion, "TRIM", sentence, value);
+    check.only("off", Vec::new());
     check.detail.text = lang
         .t(
             "TRIM tells the SSD which blocks are free again. Without it, writing gets slower over time.",
@@ -122,7 +130,7 @@ pub(super) fn trim(input: &Input) -> Option<Check> {
 /// Makers rate an SSD up to 100%. The last tenth is the time to replace it.
 const WORN_OUT: f64 = 90.0;
 /// Time enough to plan a new one.
-const WORN: f64 = 70.0;
+pub(crate) const WORN: f64 = 70.0;
 /// Up to here the wear is hardly worth thinking about.
 const LOW_WEAR: f64 = 30.0;
 /// The limit most SSDs report themselves, for those that don't.
@@ -133,11 +141,12 @@ const SPARE_MARGIN: f64 = 10.0;
 const PACE_DAYS: f64 = 7.0;
 /// Time enough to save for a new one, and too soon to leave unsaid.
 const SOON_MONTHS: f64 = 18.0;
+/// Wear counts in whole points, and one or two more are normal use.
+const MORE_WEAR: f64 = 5.0;
 const DAYS_PER_MONTH: f64 = 30.4;
 
 struct Problem {
-    urgent: bool,
-    sentence: String,
+    finding: Finding,
     text: String,
 }
 
@@ -262,17 +271,26 @@ fn ssd_result(checks: &[&Entry], last: &Entry, disk: &Disk, input: &Input) -> Ch
     let problems = ssd_problems(last, lang);
     let pace = pace(checks);
     let left = pace.map(|p| p.months_left);
-    let ends_soon = left.is_some_and(|m| m < SOON_MONTHS);
-
-    let (level, sentence) = match (problems.first(), left) {
-        (Some(problem), _) => (Level::Attention, problem.sentence.clone()),
-        (None, Some(months)) if ends_soon => (Level::Suggestion, ends_soon_sentence(months, lang)),
-        _ => (Level::Good, good_sentence(used, lang).to_string()),
-    };
-    let value = used.map(|v| percent(v, lang)).unwrap_or_default();
-    let mut check = Check::new("ssd", level, "SSD", sentence, value);
-    check.urgent = problems.iter().any(|p| p.urgent);
-    check.meter = used.and_then(filled);
+    let worn = |used: String| lang.t(format!("{used} worn"), format!("{used} aus"));
+    let value = used.map(|v| worn(percent(v, lang))).unwrap_or_default();
+    let meter = used.and_then(filled);
+    let mut findings: Vec<Finding> = problems.iter().map(|p| p.finding.clone()).collect();
+    if let Some(months) = left.filter(|months| *months < SOON_MONTHS) {
+        let weight = used.map(|used| (used, MORE_WEAR)).into_iter().collect();
+        let sentence = ends_soon_sentence(months, lang);
+        findings.push(Finding { weight, ..Finding::new("wears-fast", Level::Suggestion, sentence, "") });
+    }
+    // Whatever is wrong, the wear is the number that everybody understands.
+    let findings = findings.into_iter().map(|f| Finding { value: value.clone(), meter, ..f }).collect();
+    let mut check = Check::found("ssd", "SSD", findings).unwrap_or_else(|| {
+        let sentence = good_sentence(used, lang);
+        Check { meter, ..Check::new("ssd", Level::Good, "SSD", sentence, value.clone()) }
+    });
+    check.not_ruled_out = reasons([
+        ("worn", used.is_none()),
+        ("spare-low", last.num("available_spare").is_none()),
+        ("wears-fast", pace.is_none()),
+    ]);
     check.detail.text = ssd_text(&problems, used, pace.as_ref(), lang);
     if check.urgent {
         check.detail.actions.push(guides::save_data(lang));
@@ -284,11 +302,11 @@ fn ssd_result(checks: &[&Entry], last: &Entry, disk: &Disk, input: &Input) -> Ch
     }
     check.detail.actions.extend(check_again);
     // The test writes 3.5 GB, which an SSD that is worn, wears out fast or fails should be spared.
-    if level == Level::Good {
+    if check.findings.is_empty() {
         check.detail.actions.push(speed_test(lang));
     }
-    check.detail.measurements = ssd_measurements(checks, last, left, lang);
-    let checked = if disk.smart.is_some() { lang.t("today", "hari ini").into() } else { lang.day(&last.ts) };
+    check.detail.measurements = ssd_measurements(checks, last, left, input);
+    let checked = if disk.smart.is_some() { lang.t("today", "hari ini").into() } else { input.day(&last.ts) };
     let name = lang.t("Last checked", "Terakhir dicek");
     check.detail.measurements.push(Measurement::new(name, checked, ""));
     check
@@ -305,11 +323,11 @@ fn good_sentence(used: Option<f64>, lang: Lang) -> &'static str {
 fn ends_soon_sentence(months: f64, lang: Lang) -> String {
     let whole = months.round();
     if whole < 1.0 {
-        lang.t("At this pace, under a month", "Kurang dari sebulan lagi habis").to_string()
+        lang.t("Worn out in under a month", "Kurang dari sebulan lagi habis").to_string()
     } else if whole < 2.0 {
-        lang.t("At this pace, about a month", "Sekitar sebulan lagi habis").to_string()
+        lang.t("Worn out in about a month", "Sekitar sebulan lagi habis").to_string()
     } else {
-        lang.t(format!("At this pace, about {whole} months"), format!("Sekitar {whole} bulan lagi habis"))
+        lang.t(format!("Worn out in about {whole} months"), format!("Sekitar {whole} bulan lagi habis"))
     }
 }
 
@@ -322,14 +340,17 @@ fn spare(last: &Entry) -> Option<(f64, f64)> {
 /// Worst first.
 fn ssd_problems(last: &Entry, lang: Lang) -> Vec<Problem> {
     let mut found = Vec::new();
-    let mut add = |urgent, sentence: &str, text: String| {
-        found.push(Problem { urgent, sentence: sentence.to_string(), text });
+    let mut add = |reason, urgent, sentence: &str, weight, text: String| {
+        let finding = Finding { urgent, weight, ..Finding::new(reason, Level::Attention, sentence, "") };
+        found.push(Problem { finding, text });
     };
     if let Some(errors) = last.num("media_errors").filter(|n| *n > 0.0) {
         let n = lang.num(errors, 0);
         add(
+            "errors",
             true,
             lang.t("Has errors, back up your data", "Ada error, cadangkan datamu"),
+            Vec::new(),
             lang.t(
                 format!("The SSD counted {n} errors where it could not read or store data correctly."),
                 format!("SSD mencatat {n} error karena data gagal dibaca atau disimpan dengan benar."),
@@ -338,8 +359,10 @@ fn ssd_problems(last: &Entry, lang: Lang) -> Vec<Problem> {
     }
     if let Some(bits) = last.num("critical_warning").filter(|n| *n != 0.0) {
         add(
+            "alarm",
             true,
             lang.t("Reports a serious problem", "Melaporkan masalah serius"),
+            Vec::new(),
             warning_text(bits as u64, lang),
         );
     }
@@ -355,10 +378,13 @@ fn ssd_problems(last: &Entry, lang: Lang) -> Vec<Problem> {
                  {limit_text}."
             ),
         );
+        let gone = vec![(100.0 - spare, MORE_WEAR)];
         if spare <= limit {
-            add(true, lang.t("Spare blocks are running out", "Blok cadangan hampir habis"), text);
+            let sentence = lang.t("Spare blocks are running out", "Blok cadangan hampir habis");
+            add("no-spare", true, sentence, gone, text);
         } else if spare <= limit + SPARE_MARGIN {
-            add(false, lang.t("Spare blocks are getting low", "Blok cadangan mulai sedikit"), text);
+            let sentence = lang.t("Spare blocks are getting low", "Blok cadangan mulai sedikit");
+            add("spare-low", false, sentence, gone, text);
         }
     }
     if let Some(used) = last.num("percentage_used").filter(|used| *used >= WORN) {
@@ -377,10 +403,10 @@ fn ssd_problems(last: &Entry, lang: Lang) -> Vec<Problem> {
         } else {
             lang.t("Start planning for a new one.", "Mulai rencanakan penggantinya.")
         };
-        add(used >= WORN_OUT, sentence, text.to_string());
+        add("worn", used >= WORN_OUT, sentence, vec![(used, MORE_WEAR)], text.to_string());
     }
     // Stable, so the order above stays within urgent and not urgent.
-    found.sort_by_key(|p| !p.urgent);
+    found.sort_by_key(|p| !p.finding.urgent);
     found
 }
 
@@ -470,19 +496,20 @@ fn ssd_text(problems: &[Problem], used: Option<f64>, pace: Option<&Pace>, lang: 
         let (left, days) = (how_long(pace.months_left, lang), lang.num(pace.days.round(), 0));
         parts.push(lang.t(
             format!(
-                "At the pace of the {days} days between the first and the last check, the rest lasts \
-                 {left}. Many SSDs go on longer than that."
+                "If you write as much as in the {days} days between the first and the last check, the \
+                 rest lasts {left}. Many SSDs go on longer than that."
             ),
             format!(
-                "Dengan laju {days} hari antara cek pertama dan terakhir, sisanya cukup untuk {left}. \
-                 Banyak SSD bertahan lebih lama dari itu."
+                "Kalau pemakaiannya tetap seperti {days} hari antara cek pertama dan terakhir, sisanya \
+                 cukup untuk {left}. Banyak SSD bertahan lebih lama dari itu."
             ),
         ));
     }
     parts.join(" ")
 }
 
-fn ssd_measurements(checks: &[&Entry], last: &Entry, left: Option<f64>, lang: Lang) -> Vec<Measurement> {
+fn ssd_measurements(checks: &[&Entry], last: &Entry, left: Option<f64>, input: &Input) -> Vec<Measurement> {
+    let lang = input.lang;
     let count = |key: &str| last.num(key).map(|n| lang.num(n, 0));
     let mut all = Vec::new();
     if let Some(used) = last.num("percentage_used") {
@@ -491,7 +518,7 @@ fn ssd_measurements(checks: &[&Entry], last: &Entry, left: Option<f64>, lang: La
         all.push(Measurement::new(name, percent(used, lang), note).hot(used >= WORN));
     }
     if let Some(months) = left {
-        let name = lang.t("At this pace", "Dengan laju ini");
+        let name = lang.t("At this pace", "Kalau tetap begini");
         all.push(Measurement::new(name, how_long(months, lang), "").hot(months < SOON_MONTHS));
     }
     if let Some(tb) = last.num("tb_written") {
@@ -510,16 +537,17 @@ fn ssd_measurements(checks: &[&Entry], last: &Entry, left: Option<f64>, lang: La
     }
     if let Some(total) = count("unsafe_shutdowns") {
         let name = lang.t("Sudden power losses", "Mati mendadak");
-        all.push(Measurement::new(name, total, more_shutdowns(checks, lang).unwrap_or_default()));
+        all.push(Measurement::new(name, total, more_shutdowns(checks, input).unwrap_or_default()));
     }
     all
 }
 
 /// "3 more since 8 Dec", when the count went up since the check before.
-fn more_shutdowns(checks: &[&Entry], lang: Lang) -> Option<String> {
+fn more_shutdowns(checks: &[&Entry], input: &Input) -> Option<String> {
+    let lang = input.lang;
     let [.., before, last] = checks else { return None };
     let more = last.num("unsafe_shutdowns")? - before.num("unsafe_shutdowns")?;
-    let (n, day) = (lang.num(more, 0), lang.day(&before.ts));
+    let (n, day) = (lang.num(more, 0), input.day(&before.ts));
     (more > 0.0).then(|| lang.t(format!("{n} more since {day}"), format!("tambah {n} sejak {day}")))
 }
 
@@ -650,7 +678,7 @@ mod tests {
             Level::NotChecked
         );
         let same = json!({"model": "INTEL  SSDPEKNU512GZ ", "percentage_used": 23});
-        assert_eq!(after_check(same).value, "23%");
+        assert_eq!(after_check(same).value, "23% worn");
         assert_eq!(after_check(json!({"model": null})).level, Level::NotChecked);
         assert_eq!(find(&with(|d| d.smart_device = None), &[], En, "ssd"), None);
         assert_eq!(find(&with(|d| d.rotational = Some(true)), &[], En, "ssd"), None);
@@ -681,12 +709,13 @@ mod tests {
         let check = line(&live(|_| ()), &[], "ssd");
         assert_eq!(
             (check.level, check.sentence.as_str(), &*check.value),
-            (Level::Good, "Wear is still low", "25%")
+            (Level::Good, "Wear is still low", "25% worn")
         );
         assert_eq!(labels(&check), ["Test the disk speed"]);
         assert_eq!(measured(&check, "Last checked").unwrap().value, "today");
         let check = find(&live(|_| ()), &[], Id, "ssd").unwrap();
         assert_eq!(measured(&check, "Terakhir dicek").unwrap().value, "hari ini");
+        assert_eq!(check.value, "25% aus");
         let failing = line(&live(|s| s.critical_warning = Some(8.0)), &[], "ssd");
         assert!(failing.urgent && failing.detail.text.contains("only allows reading"));
         assert_eq!(labels(&failing).len(), 1, "only the guide");
@@ -700,15 +729,24 @@ mod tests {
             entry("2026-12-14", "smart", data)
         };
         let check = line(&live(|_| ()), &[old("INTEL SSDPEKNU512GZ")], "ssd");
-        assert_eq!(check.value, "25%");
+        assert_eq!(check.value, "25% worn");
         // 2.4 TB in 10 days, and 262.5 TB are left: 1,094 days.
         assert_eq!(measured(&check, "At this pace").unwrap().value, "about 3 years");
         assert_eq!(measured(&check, "Sudden power losses").unwrap().note, "5 more since 14 Dec");
         // Another SSD was in the laptop then.
         let check = line(&live(|_| ()), &[old("OTHER 1TB")], "ssd");
-        assert_eq!((check.level, &*check.value), (Level::Good, "25%"));
+        assert_eq!((check.level, &*check.value), (Level::Good, "25% worn"));
         assert_eq!(measured(&check, "At this pace"), None);
         assert_eq!(measured(&check, "Sudden power losses").unwrap().note, "");
+    }
+
+    #[test]
+    fn a_health_of_last_year_is_dated_with_its_year() {
+        let old =
+            |day, losses| entry(day, "smart", json!({"percentage_used": 4, "unsafe_shutdowns": losses}));
+        let check = line(&with(|_| ()), &[old("2025-10-08", 3), old("2025-11-14", 5)], "ssd");
+        assert_eq!(measured(&check, "Last checked").unwrap().value, "14 Nov 2025");
+        assert_eq!(measured(&check, "Sudden power losses").unwrap().note, "2 more since 8 Oct 2025");
     }
 
     /// The app saves the live health while the page may be open.
@@ -745,7 +783,7 @@ mod tests {
         // Checked once, and the program was removed later.
         let old = [entry("2026-12-08", "smart", json!({"percentage_used": 23}))];
         let check = line(&apt, &old, "ssd");
-        assert_eq!((check.level, &*check.value), (Level::Good, "23%"));
+        assert_eq!((check.level, &*check.value), (Level::Good, "23% worn"));
         assert_eq!(labels(&check), ["Install smartmontools", "Test the disk speed"]);
         assert!(note(&check).contains(&format!("{:?}", next(&old))), "{}", note(&check));
 
@@ -782,7 +820,7 @@ mod tests {
         let check = after_two_checks("2026-12-10", 98.0);
         assert_eq!(
             (check.level, check.sentence.as_str()),
-            (Level::Suggestion, "At this pace, about 16 months")
+            (Level::Suggestion, "Worn out in about 16 months")
         );
         assert!(!labels(&check).contains(&"Test the disk speed"), "it wears out fast enough already");
         // Six days are too short to tell, seven are enough.
@@ -800,7 +838,7 @@ mod tests {
             entry("2026-12-20", "smart", json!({"percentage_used": 0, "tb_written": 1.5})),
         ];
         let check = line(&sample(), &checks, "ssd");
-        assert_eq!((check.level, check.value.as_str()), (Level::Good, "0%"));
+        assert_eq!((check.level, check.value.as_str()), (Level::Good, "0% worn"));
         assert_eq!(measured(&check, "At this pace"), None);
     }
 

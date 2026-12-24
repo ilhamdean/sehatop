@@ -2,6 +2,35 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-24
+
+The list stays on the left and the details open next to it, and there are five new things it can tell or do.
+
+### Added
+- In a window of 100 columns or more, the details of the selected line are shown on the right. In a smaller one, Enter opens them as a page, as before.
+- `?` shows all keys. The mouse works too: click a line, a page or an action, and scroll.
+- After an action, a line at the bottom says what changed. Where it can be changed back, `u` does that.
+- The load test finds a CPU that is held back although it is cool, for example by a weak charger. Until now this was called "Stays cool under heavy work".
+- On Intel CPUs, the Cooling line needs no test any more to find heat problems: the CPU counts how long heat has slowed it down since the last start.
+- A line for a Linux version that gets no more security updates, or soon won't, with the steps to move to a newer one.
+- Clean up finds `node_modules` and the build folders of Next.js and Nuxt in projects that nobody has touched for 30 days. It leaves them alone when they hold a git repository, packages you changed yourself, or a build without its source.
+- Clean up shows every folder it would delete with its size, and how much space is free afterwards.
+- The History page opens all notes with Enter.
+- After a disk speed test, sehatop says whether the disk is slower than in the test before.
+- "Charge to 100% again" takes a charge limit away.
+- "I know about this" puts a problem aside until it gets worse.
+
+### Changed
+- The right and left arrow keys go into the details and back, Tab changes the page, and a number key does the action with that number.
+- Clean up leaves a project alone when a running program or container uses anything in it, and not only its build folder.
+- The question before a cleaning starts on Cancel when something in it doesn't come back by itself. An Enter that is still held down no longer answers a question.
+- When something fails, sehatop says why. Before a command that needs your password, it says that nothing appears while you type.
+- What could not be read is no longer shown as fine.
+- `sehatop json` also has the end of support, the base speed of the CPU and how long heat slowed it down.
+
+### Fixed
+- On laptops with system76-power, such as those with Pop!_OS, "Use the Balanced power profile" and its undo no longer leave the screen and the keyboard light darker than before.
+
 ## [0.3.0] - 2026-12-24
 
 sehatop no longer asks you to install other programs, and it can update itself.
@@ -50,6 +79,7 @@ Rilis pertama.
 - Riwayat JSONL untuk tren baterai, umur SSD, dan hasil tes.
 - Dukungan suhu CPU Intel (`coretemp`) dan AMD (`k10temp`, `zenpower`), serta kipas dari driver asus, thinkpad, dell_smm, hp, dan applesmc.
 
+[0.4.0]: https://github.com/ilhamdean/sehatop/releases/tag/v0.4.0
 [0.3.0]: https://github.com/ilhamdean/sehatop/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ilhamdean/sehatop/releases/tag/v0.2.0
 [0.1.0]: https://github.com/ilhamdean/sehatop/releases/tag/v0.1.0

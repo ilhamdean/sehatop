@@ -1,10 +1,13 @@
 //! The question before anything that takes long, needs a password or can't be undone.
 
+use std::time::Duration;
+
 use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Modifier, Style};
 
 use super::canvas::Canvas;
-use super::scroll::List;
+use super::drawn::{Click, View};
+use super::scroll::{At, List};
 use super::text::{sentences, width, wrap};
 use crate::model::Release;
 
@@ -12,6 +15,9 @@ use crate::model::Release;
 const PAD: u16 = 3;
 const DETAIL: u16 = 23;
 const MAX_WIDTH: u16 = 68;
+/// An Enter or a click that comes sooner was not meant for the question: the second one of a double
+/// click, or the first repeat of a key that is held down, which comes after about half a second.
+const SETTLE: Duration = Duration::from_millis(700);
 
 /// What the user agrees to.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,7 +46,9 @@ pub struct Dialog {
     /// Label of the first button; the second is always "Cancel".
     button: String,
     cancel_chosen: bool,
-    scroll: usize,
+    at: At,
+    /// When it was on the screen for the first time.
+    shown: Option<Duration>,
     pub confirm: Confirm,
 }
 
@@ -49,8 +57,8 @@ enum Body {
     Nothing,
     /// Shown in full, however long it is.
     Command(String),
-    /// What will be cleaned, and how.
-    List(Vec<(String, String)>),
+    /// What will be cleaned and how, then every folder that goes.
+    List(Vec<(String, String)>, Vec<String>),
 }
 
 impl Dialog {
@@ -61,17 +69,38 @@ impl Dialog {
             body: Body::Nothing,
             button: button.to_string(),
             cancel_chosen: false,
-            scroll: 0,
+            at: At::top(),
+            shown: None,
             confirm,
         }
+    }
+
+    /// Start on "Cancel".
+    pub fn careful(self) -> Dialog {
+        Dialog { cancel_chosen: true, ..self }
     }
 
     pub fn command(self, command: String) -> Dialog {
         Dialog { body: Body::Command(command), ..self }
     }
 
-    pub fn list(self, rows: Vec<(String, String)>) -> Dialog {
-        Dialog { body: Body::List(rows), ..self }
+    pub fn list(self, rows: Vec<(String, String)>, folders: Vec<String>) -> Dialog {
+        Dialog { body: Body::List(rows, folders), ..self }
+    }
+
+    /// It is on the screen now.
+    pub fn shown(&mut self, now: Duration) {
+        self.shown.get_or_insert(now);
+    }
+
+    /// Nobody can answer what was never on the screen.
+    pub fn was_shown(&self) -> bool {
+        self.shown.is_some()
+    }
+
+    /// It is there for long enough that an Enter or a click is meant for it.
+    pub fn settled(&self, now: Duration) -> bool {
+        self.shown.is_some_and(|shown| now.saturating_sub(shown) >= SETTLE)
     }
 
     pub fn on_key(&mut self, code: KeyCode, window: u16, height: u16) -> Answer {
@@ -83,11 +112,14 @@ impl Dialog {
                 self.cancel_chosen = !self.cancel_chosen;
             }
             code => {
-                let layout = Layout::new(self, window, height);
-                (_, self.scroll) = layout.list().step(code, (0, self.scroll));
+                self.at = Layout::new(self, window, height).list.step(code, self.at);
             }
         }
         Answer::Open
+    }
+
+    pub fn scroll(&mut self, rows: isize, window: u16, height: u16) {
+        self.at = Layout::new(self, window, height).list.scroll(self.at, rows);
     }
 }
 
@@ -97,8 +129,7 @@ struct Layout {
     height: u16,
     /// Everything between title and buttons.
     lines: Vec<Line>,
-    /// How many of them fit at once.
-    visible: usize,
+    list: List,
 }
 
 #[derive(Default)]
@@ -123,22 +154,25 @@ impl Layout {
             Body::Command(command) => {
                 lines.extend(wrap(command, room).into_iter().map(|first| Line { first, ..Line::default() }));
             }
-            Body::List(rows) => {
+            Body::List(rows, folders) => {
                 for (name, how) in rows {
                     let how = wrap(how, usize::from(width.saturating_sub(DETAIL + PAD)));
                     let names = std::iter::once(name.clone()).chain(std::iter::repeat(String::new()));
                     lines.extend(names.zip(how).map(|(first, second)| Line { first, second, muted: false }));
                 }
+                if !folders.is_empty() {
+                    lines.push(Line::default());
+                }
+                let folders = folders.iter().flat_map(|folder| wrap(folder, room));
+                lines.extend(folders.map(|first| Line { first, muted: true, ..Line::default() }));
             }
         }
-        // Frame, blank and title above; two blanks, buttons, blank and frame below.
+        // Frame, blank and title above; two blanks, buttons, blank and frame below. The first of the
+        // two blanks says how much is below, when there is more than fits.
         let fixed = 8;
-        let visible = lines.len().min(usize::from(height).saturating_sub(fixed));
-        Layout { width, height: (fixed + visible) as u16, lines, visible }
-    }
-
-    fn list(&self) -> List {
-        List::text(self.lines.len(), self.visible)
+        let list = List::text(usize::from(height).saturating_sub(fixed - 1), lines.len());
+        let height = height.min((fixed + lines.len()) as u16);
+        Layout { width, height, lines, list }
     }
 }
 
@@ -149,25 +183,31 @@ pub fn draw(dialog: &Dialog, c: &mut Canvas) {
     let (muted, plain) = (c.theme.muted(), Style::new());
     c.clear(left, top, w, h);
     c.frame(left, top, w, h, muted);
+    c.wheel(View::Dialog);
+    (top..top + h).for_each(|y| c.click(left, y, w, Click::Question));
 
     let x = left + PAD;
     let end = left + w - PAD;
-    c.put_fit(x, top + 2, &dialog.title, end, plain.add_modifier(Modifier::BOLD));
-    let first = layout.list().first((0, dialog.scroll));
-    let lines = layout.lines.iter().skip(first).take(layout.visible);
+    let list = &layout.list;
+    let title_end = c.above(end, top + 2, list.first(dialog.at));
+    c.put_fit(x, top + 2, &dialog.title, title_end, plain.add_modifier(Modifier::BOLD));
+    let lines = layout.lines.iter().skip(list.first(dialog.at)).take(list.height());
     for (y, line) in (top + 3..).zip(lines) {
         let stop = if line.second.is_empty() { end } else { left + DETAIL - 1 };
         c.put_fit(x, y, &line.first, stop, if line.muted { muted } else { plain });
         c.put(left + DETAIL, y, &line.second, muted);
     }
+    c.more(x, top + 3 + list.height() as u16, list.below(dialog.at));
 
     let y = top + h - 3;
     let styles = if dialog.cancel_chosen { (plain, c.theme.button()) } else { (c.theme.button(), plain) };
-    let after = c.put(x, y, &format!(" {} ", dialog.button), styles.0);
+    let ok = c.put(x, y, &format!(" {} ", dialog.button), styles.0);
+    c.click(x, y, ok - x, Click::Button { cancel: false });
     // Both labels keep their place when the choice moves, so only the colour changes.
-    let after = c.put(after + 1, y, c.lang.t(" Cancel ", " Batal "), styles.1);
+    let after = c.put(ok + 1, y, c.lang.t(" Cancel ", " Batal "), styles.1);
+    c.click(ok + 1, y, after - ok - 1, Click::Button { cancel: true });
     let mut hint = c.lang.t("←→ choose, Enter", "←→ pilih, Enter").to_string();
-    if layout.list().more(0) > 0 {
+    if list.scrolls() {
         hint = format!("{}, {hint}", c.lang.t("↑↓ see all", "↑↓ gulir"));
     }
     if usize::from(after) + 1 + width(&hint) <= end.into() {
@@ -223,9 +263,16 @@ mod tests {
         key(&mut a, KeyCode::Enter);
         let page = lines(&render(&mut a, 60, 16)).join("\n");
         assert!(page.contains("echo 0 ") && !page.contains("echo 29") && page.contains("Cancel"));
+        // Of the note, a blank row and 30 lines, eight are in view.
+        assert!(page.contains("│  ↓ 24 more lines  ") && page.matches("more line").count() == 1, "{page}");
+        // The same for what is above, in the row of the title.
+        keys(&mut a, KeyCode::Down, 3);
+        let page = lines(&render(&mut a, 60, 16)).join("\n");
+        assert!(page.contains("  ↑ 3 more lines  │") && page.contains("│  ↓ 21 more lines  "), "{page}");
         keys(&mut a, KeyCode::Down, 40);
         let page = lines(&render(&mut a, 60, 16)).join("\n");
         assert!(!page.contains("echo 0 ") && page.contains("echo 29") && page.contains("Cancel"), "{page}");
+        assert!(page.contains("↑ 24 more lines") && page.matches("more line").count() == 1, "{page}");
         // One press goes back at once, however often down was pressed.
         key(&mut a, KeyCode::Up);
         assert!(!lines(&render(&mut a, 60, 16)).join("\n").contains("echo 29"));
@@ -243,7 +290,7 @@ mod tests {
             for code in cancel {
                 assert!(key(&mut a, code).is_empty());
             }
-            assert!(a.dialog.is_none() && a.open.is_some());
+            assert!(a.dialog.is_none() && a.in_pane());
         }
         key(&mut a, KeyCode::Enter);
         keys(&mut a, KeyCode::Tab, 2);
