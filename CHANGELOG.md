@@ -13,7 +13,8 @@ sehatop no longer asks you to install other programs, and it can update itself.
 ### Changed
 - The wear of the SSD is shown right away, without a password and without `smartmontools`. This needs udisks2 2.10 or newer, which most desktops have. On older systems `smartmontools` is still needed, and sehatop now says so before you choose the action and offers to install it.
 - The health of the SSD is saved to the history once a week, and the History page compares its wear with about a month ago.
-- The disk speed test no longer needs `fio`. It uses the same settings as before, so new results can be compared with old ones.
+- The disk speed test no longer needs `fio`. It uses the same settings as before, so new results can be compared with old ones. The app doesn't offer it any more for an SSD that is worn or wears out fast, because it writes 3.5 GB.
+- Long messages are shown completely instead of being cut off.
 
 ## [0.2.0] - 2026-12-24
 
