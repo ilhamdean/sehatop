@@ -8,6 +8,7 @@ Checks the health of a Linux laptop from the terminal. Rust, Ratatui, one binary
 - `src/checks/`: turns readings into the lines of the Health page. Every rule and every sentence about health lives here, none in the UI.
 - `src/clean/`: finds and deletes things that take up space. The only code that deletes files. `git_index.rs` reads `.git/index` without git; what it can't read counts as committed.
 - `src/bench/`: CPU load test and disk speed test. The disk test keeps the settings of the `fio` runs it replaced, because the history compares both.
+- `src/brightness.rs`: puts the screen and keyboard light back after `system76-power`, which dims them with some profiles.
 - `src/update.rs`: finds and installs a newer release. The only code that talks to GitHub. Only a parsed `Version` goes into an address, never text from the network.
 - `src/history.rs`: append-only `history.jsonl`, trends and notes. `src/known.rs`: what the user put aside, `known.json` next to it.
 - `src/ui/`: app state, drawing, and a small runtime that owns the terminal. `src/report.rs`: the same lines as plain text.
