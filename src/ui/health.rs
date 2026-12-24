@@ -163,7 +163,8 @@ fn draw_line(c: &mut Canvas, y: u16, check: &Check, selected: bool, meter: Optio
         return;
     };
     if let Some(share) = check.meter.filter(|_| SENTENCE + cells <= end) {
-        c.meter(SENTENCE, y, cells, share, accent);
+        let colour = if check.level == Level::Known { theme.used() } else { accent };
+        c.meter(SENTENCE, y, cells, share, colour);
     }
 }
 
@@ -309,16 +310,32 @@ mod tests {
     fn a_meter_can_be_read_without_colours() {
         for (theme, unselected) in [(Theme::COLOURLESS, "━━╸───────"), (Theme::PLAIN, "━━╸━━━━━━━")]
         {
-            let mut a = with_checks(app(En), checks());
-            a.theme = theme;
-            let meter = |a: &mut App| {
-                let page = page(a, 113, 33);
-                let line = page.iter().find(|l| l.contains("✓ SSD")).cloned().unwrap_or_default();
-                line.chars().skip(SENTENCE.into()).take(METER.into()).collect::<String>()
-            };
-            assert_eq!(meter(&mut a), unselected);
-            keys(&mut a, KeyCode::Down, 7);
-            assert_eq!(meter(&mut a), "━━╸───────", "the selected line never has colours here");
+            // What the user knows has no colour of its own, so its meter could become one long line.
+            for (level, mark) in [(Level::Good, "✓"), (Level::Known, "–")] {
+                let mut list = checks();
+                let ssd = list.iter().position(|check| check.id == "ssd").unwrap();
+                list[ssd].level = level;
+                let mut a = with_checks(app(En), list);
+                a.theme = theme;
+                let meter = |a: &mut App| {
+                    let buffer = render(a, 113, 33);
+                    let area = a.layout().list();
+                    let line = |y: &u16| {
+                        buffer[(area.x, *y)].symbol() == mark
+                            && buffer[(area.x + NAME, *y)].symbol() == "S"
+                            && buffer[(area.x + NAME + 1, *y)].symbol() == "S"
+                    };
+                    let y = area.rows().map(|row| row.y).find(line).expect("the line of the SSD");
+                    let cells = (0..METER).map(|x| &buffer[(area.x + SENTENCE + x, y)]);
+                    let faint = |cell: &ratatui::buffer::Cell| cell.modifier.contains(Modifier::DIM);
+                    let filled = cells.clone().take(2).any(faint);
+                    (cells.map(|cell| cell.symbol()).collect::<String>(), filled)
+                };
+                assert_eq!(meter(&mut a), (unselected.to_string(), false), "{level:?}");
+                keys(&mut a, KeyCode::Down, ssd);
+                let selected = "━━╸───────".to_string();
+                assert_eq!(meter(&mut a), (selected, false), "the selected line never has colours here");
+            }
         }
     }
 

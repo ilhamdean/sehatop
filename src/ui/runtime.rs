@@ -42,6 +42,13 @@ pub fn run(lang: Lang) -> io::Result<()> {
             "aplikasi ini butuh terminal, pakai `sehatop report` untuk teks biasa",
         )));
     }
+    // It can't move the cursor, so every frame would come out as a heap of codes.
+    if std::env::var_os("TERM").is_some_and(|term| term == "dumb") {
+        return Err(io::Error::other(lang.t(
+            "this terminal can't show the app, use `sehatop report` for plain text",
+            "terminal ini tidak bisa menampilkan aplikasinya, pakai `sehatop report` untuk teks biasa",
+        )));
+    }
     let theme = Theme::detect();
     let jobs = Jobs::default();
     // Dropped after the screen: the terminal is back at once, then the last work is stopped.

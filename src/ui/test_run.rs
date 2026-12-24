@@ -236,12 +236,17 @@ mod tests {
             pkg_throttle: None,
         });
         let mut a = with_checks(app(En), checks());
-        let redraws = |a: &mut App| {
-            render(a, 113, 33);
+        let redraws_in = |a: &mut App, (width, height)| {
+            render(a, width, height);
             a.on_event(sensors.clone());
             a.dirty
         };
+        let redraws = |a: &mut App| redraws_in(a, (113, 33));
         assert!(redraws(&mut a));
+        key(&mut a, KeyCode::Enter);
+        assert!(!redraws_in(&mut a, (80, 24)), "only its title would fit");
+        assert!(redraws_in(&mut a, (80, 25)));
+        key(&mut a, KeyCode::Esc);
         key(&mut a, KeyCode::Down);
         assert!(!redraws(&mut a), "no other check has a chart");
         key(&mut a, KeyCode::Up);

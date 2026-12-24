@@ -188,8 +188,9 @@ pub fn draw(dialog: &Dialog, c: &mut Canvas) {
 
     let x = left + PAD;
     let end = left + w - PAD;
-    c.put_fit(x, top + 2, &dialog.title, end, plain.add_modifier(Modifier::BOLD));
     let list = &layout.list;
+    let title_end = c.above(end, top + 2, list.first(dialog.at));
+    c.put_fit(x, top + 2, &dialog.title, title_end, plain.add_modifier(Modifier::BOLD));
     let lines = layout.lines.iter().skip(list.first(dialog.at)).take(list.height());
     for (y, line) in (top + 3..).zip(lines) {
         let stop = if line.second.is_empty() { end } else { left + DETAIL - 1 };
@@ -263,11 +264,15 @@ mod tests {
         let page = lines(&render(&mut a, 60, 16)).join("\n");
         assert!(page.contains("echo 0 ") && !page.contains("echo 29") && page.contains("Cancel"));
         // Of the note, a blank row and 30 lines, eight are in view.
-        assert!(page.contains("│  ↓ 24 more lines  "), "{page}");
+        assert!(page.contains("│  ↓ 24 more lines  ") && page.matches("more line").count() == 1, "{page}");
+        // The same for what is above, in the row of the title.
+        keys(&mut a, KeyCode::Down, 3);
+        let page = lines(&render(&mut a, 60, 16)).join("\n");
+        assert!(page.contains("  ↑ 3 more lines  │") && page.contains("│  ↓ 21 more lines  "), "{page}");
         keys(&mut a, KeyCode::Down, 40);
         let page = lines(&render(&mut a, 60, 16)).join("\n");
         assert!(!page.contains("echo 0 ") && page.contains("echo 29") && page.contains("Cancel"), "{page}");
-        assert!(!page.contains("more line"), "{page}");
+        assert!(page.contains("↑ 24 more lines") && page.matches("more line").count() == 1, "{page}");
         // One press goes back at once, however often down was pressed.
         key(&mut a, KeyCode::Up);
         assert!(!lines(&render(&mut a, 60, 16)).join("\n").contains("echo 29"));

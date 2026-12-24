@@ -20,8 +20,9 @@ use super::scroll::At;
 /// Rows for one step of the wheel.
 const WHEEL: isize = 3;
 
-/// Nobody presses a key twice in this time, but a key that is held down repeats faster.
-const REPEAT: Duration = Duration::from_millis(150);
+/// A key that is held down repeats faster than this, even at five times a second or when the
+/// connection stalls for a moment. Someone who presses it again and again is slower.
+const REPEAT: Duration = Duration::from_millis(300);
 
 /// `h`, `j`, `k` and `l` are the arrows for those who are used to them.
 fn plain(code: KeyCode) -> KeyCode {
@@ -557,8 +558,9 @@ mod tests {
         for mut a in questions() {
             render(&mut a, 100, 28);
             assert!(enter_after(&mut a, 500).is_empty());
-            for _ in 0..100 {
-                assert!(enter_after(&mut a, 33).is_empty() && a.dialog.is_some());
+            // The usual rate, and five times a second for three seconds.
+            for wait in [33; 100].into_iter().chain([200; 15]) {
+                assert!(enter_after(&mut a, wait).is_empty() && a.dialog.is_some());
                 render(&mut a, 100, 28);
             }
             // Some terminals say so themselves.
@@ -567,6 +569,17 @@ mod tests {
             a.clock += Duration::from_secs(5);
             assert!(a.on_key(held).is_empty() && a.dialog.is_some());
             assert_eq!(enter_after(&mut a, 400).len(), 1);
+        }
+    }
+
+    #[test]
+    fn someone_who_presses_enter_several_times_gets_through() {
+        for mut a in questions() {
+            render(&mut a, 100, 28);
+            // The one that comes too early doesn't make the next one wait any longer.
+            assert!(enter_after(&mut a, 400).is_empty() && a.dialog.is_some());
+            assert_eq!(enter_after(&mut a, 400).len(), 1);
+            assert!(a.dialog.is_none());
         }
     }
 

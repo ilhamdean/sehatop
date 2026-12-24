@@ -9,7 +9,7 @@ use super::canvas::Canvas;
 use super::drawn::{Click, Drawn};
 use super::hint::{self, Hint};
 use super::layout::{INDENT, Layout, MAX_WIDTH, MIN_SIZE};
-use super::text::{fit, width};
+use super::text::{fit, width, wrap};
 use super::{detail, dialog, health, help};
 
 /// The longest model name that still looks like a name and not like a part number.
@@ -39,6 +39,9 @@ pub fn draw(app: &App, frame: &mut Frame) -> Drawn {
     if app.help {
         c.fade();
         help::draw(&mut c.part(content));
+    }
+    if app.theme.console {
+        c.use_console_signs();
     }
     drawn
 }
@@ -122,9 +125,12 @@ fn draw_too_small(c: &mut Canvas) {
         format!("Please make this window larger ({w}×{h} or more)"),
         format!("Perbesar dulu jendela ini (minimal {w}×{h})"),
     );
-    let text = fit(&text, c.width().into());
-    let x = c.width().saturating_sub(width(&text) as u16) / 2;
-    c.put(x, c.height() / 2, &text, Style::new());
+    let lines = wrap(&text, c.width().into());
+    let top = c.height().saturating_sub(lines.len() as u16) / 2;
+    for (y, line) in (top..).zip(&lines) {
+        let x = c.width().saturating_sub(width(line) as u16) / 2;
+        c.put(x, y, line, Style::new());
+    }
 }
 
 #[cfg(test)]
@@ -156,11 +162,38 @@ mod tests {
                 assert!(filled[0].contains(text));
                 assert!(key(&mut a, KeyCode::Enter).is_empty() && !a.in_pane());
             }
+            // The size is what the user needs to know, so all of the sentence shows.
+            for (w, h) in [(40, 10), (30, 8), (20, 5)] {
+                let page = lines(&render(&mut with_checks(app(lang), checks()), w, h));
+                let words: Vec<&str> = page.iter().flat_map(|l| l.split_whitespace()).collect();
+                assert!(words.join(" ").starts_with(text) && page.join("").contains("60×16"), "{page:#?}");
+            }
             // Even without room for the sentence nothing may break.
             for (w, h) in [(1, 1), (10, 2)] {
                 render(&mut with_checks(app(lang), checks()), w, h);
             }
         }
+    }
+
+    #[test]
+    fn the_linux_console_only_gets_signs_that_its_fonts_have() {
+        let mut theme = Theme::PLAIN;
+        theme.console = true;
+        let mut seen = String::new();
+        for mut a in views(En).into_iter().chain(ssd_views(Id)) {
+            a.theme = theme;
+            a.temperatures.extend((0..120).map(|t| Some(40.0 + f64::from(t) / 2.0)));
+            a.say(Tone::Good, "It worked");
+            for (w, h) in [(80, 24), (113, 33)] {
+                seen += &lines(&render(&mut a, w, h)).concat();
+            }
+        }
+        // Found in the Lat15, Lat2 and Uni fonts of the package console-setup.
+        let known = "–—…·×°−≥←↑→↓▲●■░▒█─│━╸═╌╭╮╰╯✗";
+        let unknown: std::collections::BTreeSet<char> =
+            seen.chars().filter(|c| !c.is_ascii() && !known.contains(*c)).collect();
+        assert!(unknown.is_empty(), "{unknown:?}");
+        assert!(seen.contains("+ It worked") && seen.contains("-  System logs"), "the marks still differ");
     }
 
     /// Every page and view of the app, as the keys that lead there.
