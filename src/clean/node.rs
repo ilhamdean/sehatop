@@ -11,9 +11,11 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use super::cargo::{Found, is_build_folder};
+use serde_json::Value;
+
+use super::cargo::{Found, is_build_folder, is_skipped};
 use super::git_index;
 use super::usage::Running;
 
@@ -29,11 +31,17 @@ const LOCK_FILES: [&str; 6] =
 /// Bun and npm before version 7 leave nothing like it.
 const INSTALLED: [&str; 4] = [".package-lock.json", ".modules.yaml", ".yarn-integrity", ".yarn-state.yml"];
 
+/// What shows that a folder is the top of a repository. Only the first one can be read here.
+pub(super) const REPOSITORIES: [&str; 7] = [".git", ".hg", ".svn", ".jj", ".sl", ".bzr", ".pijul"];
+
 /// Next.js: every build leaves the first one, the development server the second one, since version
 /// 16 in a folder of its own.
 const NEXT: [&str; 3] = ["BUILD_ID", "build-manifest.json", "dev/build-manifest.json"];
+/// Where the pages are that Next.js builds.
+const NEXT_SOURCE: [&str; 4] = ["app", "pages", "src/app", "src/pages"];
 /// Nuxt 3 and later write the first two, Nuxt 2 the last one.
 const NUXT: [&str; 3] = ["nuxt.json", "nuxt.d.ts", "components/nuxt-child.js"];
+const NUXT_SOURCE: [&str; 5] = ["app", "pages", "app.vue", "src/pages", "src/app.vue"];
 
 /// Is this one of the files, or a folder with one of them, by which these folders are recognised?
 pub(super) fn is_marker(name: &OsStr) -> bool {
@@ -49,6 +57,22 @@ pub(super) fn is_modules_folder(path: &Path) -> bool {
         && has_lock_file(path)
 }
 
+/// When the packages in this `node_modules` were complete, or `None` when nothing says so. Scripts
+/// that change packages run right after the install, so they get an hour.
+pub(super) fn installed_at(modules: &Path) -> Option<SystemTime> {
+    let notes = INSTALLED.iter().filter_map(|name| modules.join(name).symlink_metadata().ok());
+    Some(notes.filter_map(|meta| meta.modified().ok()).max()? + Duration::from_secs(3600))
+}
+
+/// Is this code that was changed after the install? Then somebody repaired or tried something in a
+/// package, and that is nowhere else. Other files say nothing: some packages keep notes beside
+/// their code.
+pub(super) fn is_changed(file: &Path, installed: SystemTime) -> bool {
+    let endings = ["js", "jsx", "ts", "tsx", "mjs", "cjs", "vue"];
+    file.extension().is_some_and(|ending| endings.iter().any(|e| ending == *e))
+        && file.symlink_metadata().and_then(|meta| meta.modified()).is_ok_and(|time| time > installed)
+}
+
 /// Is this a real folder that Next.js or Nuxt built into? The name alone says nothing: people also
 /// keep a file of their own in there.
 pub(super) fn is_web_build(path: &Path) -> bool {
@@ -61,15 +85,55 @@ pub(super) fn is_web_build(path: &Path) -> bool {
         && markers.iter().any(|name| path.join(name).symlink_metadata().is_ok_and(|m| m.is_file()))
 }
 
+/// Can this build be made again from what is beside it? A server only gets the finished pages, for
+/// example the `standalone` folder of Next.js, and there `next build` has nothing to build from.
+/// Texts that the pages read while they run are copied along, also from `app`, so a folder with that
+/// name is not enough.
+pub(super) fn has_source(build: &Path) -> bool {
+    let folders: &[&str] = if build.ends_with(".nuxt") { &NUXT_SOURCE } else { &NEXT_SOURCE };
+    let mut open: Vec<PathBuf> = folders.iter().map(|name| build.with_file_name(name)).collect();
+    while let Some(path) = open.pop() {
+        let ending = path.extension().and_then(OsStr::to_str);
+        if matches!(ending, Some("js" | "jsx" | "ts" | "tsx" | "vue")) && path.is_file() {
+            return true;
+        }
+        let entries = std::fs::read_dir(&path).into_iter().flatten().flatten();
+        let real = entries.filter(|e| !is_skipped(&e.file_name()) && !e.path().is_symlink());
+        open.extend(real.map(|entry| entry.path()));
+    }
+    false
+}
+
 fn is_beside_package(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_dir()) && path.with_file_name("package.json").is_file()
 }
 
-/// Next to the folder, or above it in the same project: the packages of a monorepo share one.
+/// Next to the folder, or above it in the same project: the packages of a workspace share one.
 fn has_lock_file(path: &Path) -> bool {
-    let project = project_of(path);
-    let mut folders = path.ancestors().skip(1).take_while(|p| p.starts_with(project));
-    folders.any(|p| LOCK_FILES.iter().any(|name| p.join(name).is_file()))
+    let (project, package) = (project_of(path), path.parent().unwrap_or(path));
+    LOCK_FILES.iter().any(|name| {
+        let mut above = package.ancestors().skip(1).take_while(|p| p.starts_with(project));
+        package.join(name).is_file() || above.any(|folder| is_locked_in(package, folder, name))
+    })
+}
+
+/// Does the lock file in this folder above hold the packages of this one? A folder that only
+/// happens to lie below another project is not in there. pnpm, npm, Bun and Yarn from version 2
+/// name the folder of every package of the workspace. Yarn 1 doesn't, so that can't be found out.
+fn is_locked_in(package: &Path, folder: &Path, lock_file: &str) -> bool {
+    let name = package.strip_prefix(folder).ok().and_then(Path::to_str);
+    let (Some(name), Ok(text)) = (name, std::fs::read_to_string(folder.join(lock_file))) else {
+        return false;
+    };
+    match lock_file {
+        "pnpm-lock.yaml" => {
+            let packages = text.split_once("\nimporters:\n");
+            packages.is_some_and(|(_, list)| list.contains(&format!("\n  {name}:\n")))
+        }
+        "yarn.lock" => text.contains(&format!("@workspace:{name}\"")),
+        "bun.lock" => text.contains(&format!("\"{name}\": {{")),
+        _ => serde_json::from_str::<Value>(&text).is_ok_and(|lock| lock["packages"][name].is_object()),
+    }
 }
 
 /// The project that one of these folders belongs to: the repository around it, or the folder with
@@ -77,7 +141,8 @@ fn has_lock_file(path: &Path) -> bool {
 /// looks old is still needed by the rest.
 pub(super) fn project_of(path: &Path) -> &Path {
     let package = path.parent().unwrap_or(path);
-    package.ancestors().find(|p| exists(&p.join(".git"))).unwrap_or(package)
+    let is_top = |folder: &&Path| REPOSITORIES.iter().any(|name| exists(&folder.join(name)));
+    package.ancestors().find(is_top).unwrap_or(package)
 }
 
 /// Also when it can't be looked at.
@@ -92,7 +157,7 @@ pub(super) fn is_committed(path: &Path) -> bool {
     let project = project_of(path);
     let git = project.join(".git");
     if !exists(&git) {
-        return false;
+        return REPOSITORIES.iter().any(|name| exists(&project.join(name)));
     }
     let (Some(git), Ok(inside)) = (git_folder(&git), path.strip_prefix(project)) else { return true };
     match std::fs::read(git.join("index")) {
@@ -157,11 +222,20 @@ impl Last {
         (days >= IDLE_DAYS).then_some(())
     }
 
-    /// Every commit, checkout and `git add` changes one of these files.
     fn git(&mut self, git: &Path) -> Option<()> {
         let git = git_folder(git)?;
-        self.saw(&git.join("HEAD").metadata().ok()?)?;
-        for name in ["index", "logs/HEAD"] {
+        git.join("HEAD").metadata().ok()?;
+        self.checkout(&git)?;
+        // Other checkouts of this repository can be anywhere, and they often borrow its packages.
+        match std::fs::read_dir(git.join("worktrees")) {
+            Ok(mut others) => others.try_for_each(|other| self.checkout(&other.ok()?.path())),
+            Err(e) => (e.kind() == ErrorKind::NotFound).then_some(()),
+        }
+    }
+
+    /// Every commit, checkout and `git add` changes one of these files.
+    fn checkout(&mut self, git: &Path) -> Option<()> {
+        for name in ["HEAD", "index", "logs/HEAD"] {
             match git.join(name).metadata() {
                 Ok(meta) => self.saw(&meta)?,
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -192,8 +266,14 @@ pub(super) fn idle_projects(
 ) -> HashMap<PathBuf, u32> {
     let Some(running) = running else { return HashMap::new() };
     let folders = found.modules.iter().chain(&found.web).chain(&found.links);
-    let projects: HashSet<&Path> = folders.map(|path| project_of(path)).collect();
-    let unused = projects.into_iter().filter(|project| !running.uses(project));
+    let (mut projects, mut used) = (HashSet::new(), HashSet::new());
+    for path in folders {
+        projects.insert(project_of(path));
+        if running.uses(path) {
+            used.insert(project_of(path));
+        }
+    }
+    let unused = projects.into_iter().filter(|project| !used.contains(project) && !running.uses(project));
     let mut idle: HashMap<PathBuf, u32> =
         unused.filter_map(|p| Some((p.to_path_buf(), idle_days(p, cancel)?))).collect();
     // A project in use may need the packages of another one that looks old. That one then counts as
@@ -410,12 +490,30 @@ mod tests {
             age(&path, 50);
         }
         assert_eq!(days(&tree), Some(40));
+        assert_eq!(days(&dir.join("main")), Some(40));
         age(&git.join("index"), 2);
         assert_eq!(days(&tree), None);
-        assert_eq!(days(&dir.join("main")), Some(40));
         // The repository it belongs to is gone.
         fs::remove_dir_all(&git).unwrap();
         assert_eq!(days(&tree), None);
+    }
+
+    #[test]
+    fn work_in_a_worktree_elsewhere_keeps_the_main_checkout() {
+        let (_keep, dir) = folder();
+        fake_web_project(&dir);
+        let trees = dir.join(".git/worktrees");
+        for name in ["HEAD", "index", "logs/HEAD"] {
+            write(&trees.join("old/HEAD"), "ref: refs/heads/old");
+            write(&trees.join("task").join(name), "text");
+            age(&trees, 35);
+            assert_eq!(days(&dir), Some(35), "{name}");
+            age(&trees.join("task").join(name), 2);
+            assert_eq!(days(&dir), None, "{name}");
+            fs::remove_dir_all(&trees).unwrap();
+        }
+        // The other way round it doesn't count: each of them has its own packages.
+        assert_eq!(days(&dir), Some(40));
     }
 
     #[test]
@@ -445,10 +543,46 @@ mod tests {
         assert!(!is_modules_folder(&modules));
     }
 
+    /// The lock file of pnpm for a workspace with this package.
+    fn workspace_lock(package: &str) -> String {
+        format!("lockfileVersion: '9.0'\n\nimporters:\n\n  .: {{}}\n\n  {package}:\n    dependencies:\n")
+    }
+
+    #[test]
+    fn a_lock_file_above_counts_only_when_it_holds_this_package() {
+        let (_keep, dir) = folder();
+        fake_web_project(&dir);
+        let package = dir.join("packages/ui");
+        write(&package.join("package.json"), "{}");
+        write(&package.join("node_modules/left-pad/index.js"), "");
+        let locks = [
+            ("pnpm-lock.yaml", workspace_lock("packages/ui"), true),
+            ("package-lock.json", r#"{"packages": {"packages/ui": {"version": "1"}}}"#.into(), true),
+            ("bun.lock", r#"{"workspaces": {"packages/ui": {"name": "ui"}}}"#.into(), true),
+            ("yarn.lock", r#"  resolution: "ui@workspace:packages/ui""#.into(), true),
+            // Another package of the workspace, or a project of its own above this one.
+            ("pnpm-lock.yaml", workspace_lock("packages/ui-kit"), false),
+            ("pnpm-lock.yaml", workspace_lock("old/packages/ui"), false),
+            ("package-lock.json", r#"{"packages": {"": {}, "node_modules/ui": {}}}"#.into(), false),
+            // Something it needs has the name of the folder.
+            ("pnpm-lock.yaml", "\ndependencies:\n  packages/ui:\n    version: 1.0.0\n".into(), false),
+            ("package-lock.json", r#"{"dependencies": {"packages/ui": {}}}"#.into(), false),
+            // Yarn 1 doesn't say which packages it holds.
+            ("yarn.lock", "left-pad@^1.0.0:\n  version \"1.3.0\"\n".into(), false),
+        ];
+        for (name, text, holds_it) in locks {
+            write(&dir.join("package-lock.json"), "{}");
+            write(&dir.join(name), &text);
+            assert_eq!(has_lock_file(&package.join("node_modules")), holds_it, "{name}: {text}");
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+    }
+
     #[test]
     fn a_lock_file_counts_up_to_the_top_of_the_repository() {
         let (_keep, dir) = folder();
         fake_web_project(&dir.join("mono"));
+        write(&dir.join("mono/pnpm-lock.yaml"), workspace_lock("packages/ui"));
         let package = dir.join("mono/packages/ui/node_modules");
         write(&package.join("left-pad/index.js"), "");
         assert!(!is_modules_folder(&package));
@@ -486,6 +620,48 @@ mod tests {
         assert!(!is_web_build(&dir.join("other/.next")));
         symlink(dir.join("other/.next"), dir.join(".next")).unwrap();
         assert!(!is_web_build(&dir.join(".next")));
+    }
+
+    #[test]
+    fn a_web_build_needs_its_source_beside_it() {
+        let (_keep, dir) = folder();
+        let next = ["app/page.tsx", "app/[lang]/layout.js", "pages/index.jsx", "src/app/page.js"];
+        let nuxt = ["app.vue", "app/app.vue", "pages/index.vue", "src/pages/index.vue", "src/app.vue"];
+        let cases = [(".next", &next[..]), (".nuxt", &nuxt[..])];
+        for (name, sources) in cases {
+            for source in sources {
+                let project = dir.join("app");
+                // What a server gets, with texts that the pages read.
+                write(&project.join("server.js"), "");
+                write(&project.join("nuxt.config.ts"), "");
+                write(&project.join("app/posts/first.mdx"), "");
+                write(&project.join("pages/node_modules/left-pad/index.js"), "");
+                symlink("..", project.join("pages/loop")).unwrap();
+                assert!(!has_source(&project.join(name)), "{name}");
+                write(&project.join(source), "");
+                assert!(has_source(&project.join(name)), "{name}: {source}");
+                fs::remove_dir_all(&project).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_can_be_said_about_repositories_of_another_kind() {
+        let (_keep, dir) = folder();
+        let modules = fake_web_project(&dir.join("app"));
+        for kind in &REPOSITORIES[1..] {
+            // Beside a .git it is a second view of the same repository.
+            fs::create_dir(dir.join("app").join(kind)).unwrap();
+            assert!(!is_committed(&modules), "{kind}");
+            fs::rename(dir.join("app/.git"), dir.join("git")).unwrap();
+            assert!(is_committed(&modules), "{kind}");
+            // The nearest one counts.
+            fs::rename(dir.join("app").join(kind), dir.join(kind)).unwrap();
+            assert!(is_committed(&modules), "{kind}");
+            fs::rename(dir.join("git"), dir.join("app/.git")).unwrap();
+            assert!(!is_committed(&modules), "{kind}");
+            fs::remove_dir(dir.join(kind)).unwrap();
+        }
     }
 
     #[test]
@@ -558,6 +734,24 @@ mod tests {
         age(&dir.join("outer/src/new.js"), 40);
         age(&dir.join("outer/inner/.git/index"), 1);
         assert_eq!(idle(&dir, &Running::default()), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn using_one_folder_of_a_project_keeps_all_of_it() {
+        let (_keep, dir) = folder();
+        let dev = dir.join("Dev");
+        fake_web_project(&dev.join("mono"));
+        fake_web_project(&dev.join("other"));
+        let package = dev.join("mono/packages/ui/node_modules");
+        write(&package.join("left-pad/index.js"), "");
+        age(&dev.join("mono/packages"), 40);
+        assert_eq!(idle(&dev, &Running::default()), ["mono", "other"]);
+        // Somebody works in a checkout that borrows the packages. It is in a place that isn't
+        // searched for projects.
+        fs::create_dir(dir.join("tree")).unwrap();
+        symlink(&package, dir.join("tree/node_modules")).unwrap();
+        let running = Running::default().working_in(HashSet::from([dir.join("tree")]));
+        assert_eq!(idle(&dev, &running), ["other"]);
     }
 
     #[test]
