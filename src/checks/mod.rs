@@ -29,7 +29,7 @@ pub(crate) use {
 /// Column widths of the Health page and the report, in characters.
 pub(crate) const NAME_WIDTH: usize = 14;
 pub(crate) const SENTENCE_WIDTH: usize = 30;
-pub(crate) const VALUE_WIDTH: usize = 11;
+pub(crate) const VALUE_WIDTH: usize = 14;
 
 /// The groups of the Health page, in the order they are shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -344,11 +344,12 @@ fn filled(percent: f64) -> Option<f64> {
     Some((percent / 100.0).clamp(0.0, 1.0))
 }
 
-/// "5 updates", or just the number when the word would not fit its column.
+/// "5 updates", or just the number when it is so long that the word would push the sentence aside.
 fn counted(n: u32, word: &str, lang: Lang) -> String {
+    const WIDTH: usize = 11;
     let number = lang.num(f64::from(n), 0);
     let full = format!("{number} {word}");
-    if full.chars().count() <= VALUE_WIDTH { full } else { number }
+    if full.chars().count() <= WIDTH { full } else { number }
 }
 
 #[cfg(test)]
@@ -429,7 +430,7 @@ mod tests {
             lines,
             [
                 (Attention, "cooling", "Gets hot under heavy work", "95°C"),
-                (Attention, "battery", "Holds much less than when new", "56%"),
+                (Attention, "battery", "Holds much less than when new", "56% of new"),
                 (Suggestion, "power-profile", "Makes the laptop hot and loud", "Performance"),
                 (Suggestion, "boot-partition", "Needs a one-time repair", "not clean"),
                 (Suggestion, "updates", "Some apps can be updated", "5 updates"),

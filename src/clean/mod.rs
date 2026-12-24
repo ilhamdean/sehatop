@@ -116,6 +116,8 @@ fn item(key: &'static str, lang: Lang, job: Option<Job>) -> Item {
     const NEXT_BUILD: (&str, &str) = ("Rebuilt on the next build", "Dibuat lagi saat build berikutnya");
     const REBUILT: (&str, &str) = ("Rebuilt automatically", "Dibuat lagi otomatis");
     const AGAIN: (&str, &str) = ("Downloaded again when needed", "Diunduh lagi kalau dibutuhkan");
+    // Short, because a narrow window cuts the longer ones.
+    const GONE: (&str, &str) = ("Gone for good", "Hilang permanen");
     let (name, note) = match key {
         "rust" => (("Rust build output", "Hasil build Rust"), NEXT_BUILD),
         "node" => (
@@ -137,13 +139,8 @@ fn item(key: &'static str, lang: Lang, job: Option<Job>) -> Item {
         "thumbnails" => (("Thumbnails", "Thumbnail gambar"), REBUILT),
         // `gio` empties the trash of every connected drive. The size is that of the home folder
         // only, because the others don't free anything on this disk.
-        "trash" => (
-            ("Trash", "Tempat sampah"),
-            ("Gone for good, also on connected drives", "Hilang permanen, juga di drive lain"),
-        ),
-        "journal" => {
-            (("System logs", "Log sistem"), ("Old logs are gone for good", "Log lama hilang permanen"))
-        }
+        "trash" => (("Trash", "Tempat sampah"), GONE),
+        "journal" => (("System logs", "Log sistem"), GONE),
         "flatpak" => (
             ("Flatpak apps", "Aplikasi Flatpak"),
             ("Remove unused ones in your app store", "Hapus lewat toko aplikasi"),
@@ -188,10 +185,10 @@ fn item(key: &'static str, lang: Lang, job: Option<Job>) -> Item {
 fn about(key: &str, can_clean: bool) -> (&'static str, &'static str) {
     match (key, can_clean) {
         ("rust", true) => (
-            "Files that Rust makes while building. They come back with the next build, which then \
-             takes longer once.",
-            "File yang dibuat Rust saat build. Nanti muncul lagi di build berikutnya, yang jadi lebih \
-             lama sekali itu saja.",
+            "Files that Rust makes while building. The next build makes them again, so only that one \
+             takes longer.",
+            "File yang dibuat Rust saat build. Build berikutnya membuatnya lagi, jadi cuma build itu \
+             yang lebih lama.",
         ),
         ("rust", false) => (
             "Files that Rust makes while building. All of them are in use now. To clean them, close \
@@ -207,15 +204,15 @@ fn about(key: &str, can_clean: bool) -> (&'static str, &'static str) {
         ),
         ("web", _) => (
             "Files that Next.js and Nuxt make while building, in projects that nobody touched for 30 \
-             days. They come back with the next build, which then takes longer once.",
+             days. The next build makes them again, so only that one takes longer.",
             "File yang dibuat Next.js dan Nuxt saat build, di proyek yang sudah 30 hari tidak \
-             dikerjakan. Nanti muncul lagi di build berikutnya, yang jadi lebih lama sekali itu saja.",
+             dikerjakan. Build berikutnya membuatnya lagi, jadi cuma build itu yang lebih lama.",
         ),
         ("docker-build", true) => (
-            "Steps that Docker keeps from building images. They come back with the next build of each \
-             image, which then takes longer once.",
-            "Langkah yang disimpan Docker saat membuat image. Nanti muncul lagi di build berikutnya, \
-             yang jadi lebih lama sekali itu saja.",
+            "Steps that Docker keeps from building images. The next build of an image makes them \
+             again, so only that one takes longer.",
+            "Langkah yang disimpan Docker saat membuat image. Build berikutnya membuatnya lagi, jadi \
+             cuma build itu yang lebih lama.",
         ),
         ("docker-build", false) => (
             "Steps that Docker keeps from building images. BUILDX_BUILDER selects a builder of your \
@@ -236,10 +233,10 @@ fn about(key: &str, can_clean: bool) -> (&'static str, &'static str) {
              sisanya hilang permanen.",
         ),
         ("go", true) => (
-            "What Go keeps from building and testing. It comes back with the next build, which then \
-             takes longer once.",
-            "Hasil build dan tes yang disimpan Go. Nanti muncul lagi di build berikutnya, yang jadi \
-             lebih lama sekali itu saja.",
+            "What Go keeps from building and testing. The next build makes it again, so only that one \
+             takes longer.",
+            "Hasil build dan tes yang disimpan Go. Build berikutnya membuatnya lagi, jadi cuma build \
+             itu yang lebih lama.",
         ),
         ("go", false) => (
             "What Go keeps from building and testing. Go itself is not installed any more, so you can \
