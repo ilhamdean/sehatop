@@ -2,14 +2,14 @@
 
 use ratatui::layout::Rect;
 
-use super::app::{App, Applying, Effect, Page};
+use super::app::{App, Effect, Page};
 use super::detail;
 use super::dialog::{Confirm, Dialog};
 use super::message::{Tone, Undo};
 use super::sheet::Sheet;
 use super::test_run::{STRESS_SECONDS, TestRun};
 use crate::bench::DISK_TEST_WRITES_GB;
-use crate::checks::{ActionKind, Change};
+use crate::checks::ActionKind;
 use crate::util::tilde;
 
 impl App {
@@ -31,9 +31,9 @@ impl App {
         let run = lang.t("Run", "Jalankan");
         let start = lang.t("Start", "Mulai");
         self.dialog = Some(match action.kind {
-            ActionKind::Apply(change) => return self.change_setting(change, false),
-            ActionKind::PutAside(id) => return vec![Effect::PutAside(id)],
-            ActionKind::BringBack(id) => return vec![Effect::BringBack(id)],
+            ActionKind::Apply(setting) => return self.change_setting(Effect::Apply(setting)),
+            ActionKind::PutAside(id) => return vec![Effect::PutAside(id, None)],
+            ActionKind::BringBack(id) => return vec![Effect::BringBack(id, None)],
             ActionKind::Guide { title, steps } => {
                 self.pane.guide = Some(Sheet::steps(title, &steps));
                 return Vec::new();
@@ -89,14 +89,13 @@ impl App {
         Vec::new()
     }
 
-    fn change_setting(&mut self, change: Change, is_undo: bool) -> Vec<Effect> {
+    fn change_setting(&mut self, change: Effect) -> Vec<Effect> {
         // One at a time: two changes to the same setting would race each other.
-        if self.applying.is_some() {
+        if self.applying {
             return Vec::new();
         }
-        let commands = change.commands.clone();
-        self.applying = Some(Applying { change, is_undo });
-        vec![Effect::Apply(commands)]
+        self.applying = true;
+        vec![change]
     }
 
     /// Put back what the last action did. It doesn't ask, because nothing new happens.
@@ -106,9 +105,9 @@ impl App {
         };
         self.message = None;
         match undo {
-            Undo::Change(change) => self.change_setting(change, true),
-            Undo::PutAside(id) => vec![Effect::BringBack(id)],
-            Undo::BringBack(id) => vec![Effect::PutAside(id)],
+            Undo::Change(back) => self.change_setting(Effect::TakeBack(back)),
+            Undo::PutAside(id, before) => vec![Effect::BringBack(id, Some(before))],
+            Undo::BringBack(id, before) => vec![Effect::PutAside(id, Some(before))],
         }
     }
 
@@ -147,7 +146,7 @@ mod tests {
     use super::super::drawn::Click;
     use super::super::fixtures::{app, bar, checks, click, key, lines, open, release, render, with_checks};
     use super::*;
-    use crate::checks::{Check, Level};
+    use crate::checks::{Check, Level, Setting, TakeBack};
     use crate::clean::ScanEvent;
     use crate::known::Known;
     use crate::lang::Lang::{En, Id};
@@ -173,20 +172,19 @@ mod tests {
         }
     }
 
-    /// The power profile with a way back, and the app after the user chose to change it.
+    /// The app after the user chose to change the power profile.
     fn changing(w: u16, h: u16) -> App {
-        let command = |name: &str| vec![vec!["set-profile".to_string(), name.into()]];
-        let undo = Change { commands: command("fast"), done: "It is fast again.".into(), undo: None };
-        let change =
-            Change { commands: command("calm"), done: "It is calm now.".into(), undo: Some(Box::new(undo)) };
-        let mut list = checks();
-        list[0].detail.actions[0].kind = ActionKind::Apply(change);
-        let mut a = with_checks(app(En), list);
+        let mut a = with_checks(app(En), checks());
         a.resize(w, h);
         open(&mut a, "cooling");
-        assert_eq!(key(&mut a, KeyCode::Enter), [Effect::Apply(command("calm"))]);
+        assert_eq!(key(&mut a, KeyCode::Enter), [Effect::Apply(Setting::BalancedProfile)]);
         assert!(key(&mut a, KeyCode::Enter).is_empty(), "one change at a time");
         a
+    }
+
+    fn way_back() -> TakeBack {
+        let command = ["set-profile", "fast"].map(String::from).to_vec();
+        TakeBack { commands: vec![command], done: "It is fast again.".into() }
     }
 
     #[test]
@@ -194,14 +192,15 @@ mod tests {
         for (w, h) in [(60, 16), (80, 24), (113, 33)] {
             let mut a = changing(w, h);
             assert_eq!(bar(&mut a, w, h), "Working…");
-            assert_eq!(a.on_event(Event::Applied(1, Ok(()))), [Effect::Read]);
+            let done = Event::Applied(Ok("It is calm now.".into()), Some(way_back()));
+            assert_eq!(a.on_event(done), [Effect::Read]);
             let shown = bar(&mut a, w, h);
             assert!(shown.starts_with("✓ It is calm now. ") && shown.ends_with(" u undo"), "{shown}");
             // Without a second question: it only puts back what was there.
-            assert!(matches!(&key(&mut a, KeyCode::Char('u'))[..], [Effect::Apply(c)] if c[0][1] == "fast"));
+            assert_eq!(key(&mut a, KeyCode::Char('u')), [Effect::TakeBack(way_back())]);
             assert_eq!(bar(&mut a, w, h), "Working…");
             assert!(key(&mut a, KeyCode::Char('u')).is_empty());
-            a.on_event(Event::Applied(1, Ok(())));
+            a.on_event(Event::Applied(Ok("It is fast again.".into()), None));
             assert_eq!(bar(&mut a, w, h), "✓ It is fast again.");
         }
     }
@@ -209,20 +208,20 @@ mod tests {
     #[test]
     fn a_change_that_failed_halfway_can_be_put_back_too() {
         let undo = |a: &mut App| key(a, KeyCode::Char('u'));
-        let failed = |worked| Event::Applied(worked, Err("asusctl did not answer".into()));
+        let failed = |back| Event::Applied(Err("asusctl did not answer".into()), back);
         let mut a = changing(113, 33);
-        a.on_event(failed(0));
+        a.on_event(failed(None));
         assert_eq!(bar(&mut a, 113, 33), "✗ asusctl did not answer");
         assert!(undo(&mut a).is_empty(), "nothing was changed");
 
         let mut a = changing(113, 33);
         // Also when the way back itself fails, as often as it takes.
-        for worked in [1, 0, 0] {
-            a.on_event(failed(worked));
+        for _ in 0..3 {
+            a.on_event(failed(Some(way_back())));
             assert!(bar(&mut a, 113, 33).ends_with("u undo"));
-            assert!(matches!(&undo(&mut a)[..], [Effect::Apply(c)] if c[0][1] == "fast"));
+            assert_eq!(undo(&mut a), [Effect::TakeBack(way_back())]);
         }
-        a.on_event(Event::Applied(1, Ok(())));
+        a.on_event(Event::Applied(Ok("It is fast again.".into()), None));
         assert_eq!(bar(&mut a, 113, 33), "✓ It is fast again.");
     }
 
@@ -250,6 +249,7 @@ mod tests {
         let found = evaluated(&Known::default());
         let battery: Vec<Check> = found.iter().filter(|check| check.id == "battery").cloned().collect();
         let known = evaluated(&Known::of(&battery));
+        let note = || vec![("battery/worn".to_string(), None)];
         for (w, h) in [(80, 24), (113, 33)] {
             for way in ways {
                 let mut a = with_checks(app(En), found.clone());
@@ -258,8 +258,8 @@ mod tests {
                 // The last action. What it leads to is said, and the line is still the selected one.
                 let last = |a: &App| a.selected_check().unwrap().detail.actions.len() - 1;
                 let index = last(&a);
-                assert_eq!(way(&mut a, index), [Effect::PutAside("battery")]);
-                let answer = Event::PutAside("battery", Ok("Battery".into()));
+                assert_eq!(way(&mut a, index), [Effect::PutAside("battery", None)]);
+                let answer = Event::PutAside("battery", Ok(("Battery".into(), note())));
                 assert_eq!(a.on_event(answer), [Effect::Refresh]);
                 a.set_checks(known.clone(), String::new());
                 assert_eq!(selected(&a), ("battery", Level::Known));
@@ -267,16 +267,17 @@ mod tests {
                 assert!(bar(&mut a, w, h).starts_with("✓ Battery moved to the end of the list."));
 
                 let index = last(&a);
-                assert_eq!(way(&mut a, index), [Effect::BringBack("battery")]);
-                let answer = Event::BroughtBack("battery", Ok("Battery".into()));
+                assert_eq!(way(&mut a, index), [Effect::BringBack("battery", None)]);
+                let answer = Event::BroughtBack("battery", Ok(("Battery".into(), note())));
                 assert_eq!(a.on_event(answer), [Effect::Refresh]);
                 a.set_checks(found.clone(), String::new());
                 assert_eq!(selected(&a), ("battery", Level::Attention));
                 assert!(bar(&mut a, w, h).starts_with("✓ Battery is shown as a finding again."));
-                // Both have a way back.
-                assert_eq!(key(&mut a, KeyCode::Char('u')), [Effect::PutAside("battery")]);
-                a.on_event(Event::PutAside("battery", Ok("Battery".into())));
-                assert_eq!(click(&mut a, Click::Key(KeyCode::Char('u'))), [Effect::BringBack("battery")]);
+                // Both have a way back, to the notes as they were.
+                assert_eq!(key(&mut a, KeyCode::Char('u')), [Effect::PutAside("battery", Some(note()))]);
+                a.on_event(Event::PutAside("battery", Ok(("Battery".into(), note()))));
+                let effects = click(&mut a, Click::Key(KeyCode::Char('u')));
+                assert_eq!(effects, [Effect::BringBack("battery", Some(note()))]);
             }
         }
     }

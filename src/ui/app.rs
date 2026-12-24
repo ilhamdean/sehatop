@@ -18,9 +18,10 @@ use super::selection::Selection;
 use super::test_run::TestRun;
 use super::theme::Theme;
 use crate::bench::{self, Sample, Speed, StressResult};
-use crate::checks::{Action, Change, Check};
+use crate::checks::{Action, Check, Setting, TakeBack};
 use crate::clean::{CleanEvent, Item, ScanEvent};
 use crate::history::{Entry, Trend};
+use crate::known::Edit;
 use crate::lang::Lang;
 use crate::model::{Data, Reading, Release, Sensors, Smart};
 use crate::update::{RUNNING, Version};
@@ -47,13 +48,6 @@ impl Page {
     }
 }
 
-/// A setting that is being changed.
-pub struct Applying {
-    pub change: Change,
-    /// It puts back an earlier change.
-    pub is_undo: bool,
-}
-
 /// Something the runtime has to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -76,11 +70,13 @@ pub enum Effect {
     Clean(Vec<Item>),
     /// Run these in the real terminal: key and command.
     CleanInTerminal(Vec<(&'static str, String)>),
-    /// Run these in the background, one after another, until one fails.
-    Apply(Vec<Vec<String>>),
-    /// Hide the finding of this check until it gets worse, and show it again.
-    PutAside(&'static str),
-    BringBack(&'static str),
+    /// Change this in the background, or put it back.
+    Apply(Setting),
+    TakeBack(TakeBack),
+    /// Hide the findings of this check until they get worse, and show them again. To undo the other
+    /// one it comes with the notes from before.
+    PutAside(&'static str, Option<Edit>),
+    BringBack(&'static str, Option<Edit>),
     /// Run this in the real terminal.
     Terminal(String),
     ReadSmart(String),
@@ -103,11 +99,12 @@ pub enum Event {
     Clean(CleanEvent),
     /// `Err` holds a sentence for the user, also below.
     CleanedInTerminal(Vec<(&'static str, Result<(), String>)>),
-    /// How many commands of a change worked, and whether that was all of them.
-    Applied(usize, Result<(), String>),
-    /// The id and name of the check that the user knows about now, or no longer.
-    PutAside(&'static str, Result<String, String>),
-    BroughtBack(&'static str, Result<String, String>),
+    /// What a change did, and the way back when it changed something, also if it failed halfway.
+    Applied(Result<String, String>, Option<TakeBack>),
+    /// The id and name of the check that the user knows about now, or no longer, and the notes from
+    /// before.
+    PutAside(&'static str, Result<(String, Edit), String>),
+    BroughtBack(&'static str, Result<(String, Edit), String>),
     /// A command in the real terminal ended.
     TerminalDone(Result<(), String>),
     SmartRead(Result<Smart, String>),
@@ -161,7 +158,8 @@ pub struct App {
     /// The list of all keys lies on top of everything.
     pub help: bool,
     pub(super) message: Option<Message>,
-    pub(super) applying: Option<Applying>,
+    /// A setting is being changed.
+    pub(super) applying: bool,
     /// The new sehatop that is being downloaded.
     pub(super) updating: Option<Version>,
     reading: bool,
@@ -203,7 +201,7 @@ impl App {
             dialog: None,
             help: false,
             message: None,
-            applying: None,
+            applying: false,
             updating: None,
             reading: false,
             read_again: false,
@@ -348,7 +346,7 @@ impl App {
 
     /// Something is going on, so the runtime should look for news more often.
     pub fn busy(&self) -> bool {
-        self.reading || self.applying.is_some() || self.updating.is_some() || self.working()
+        self.reading || self.applying || self.updating.is_some() || self.working()
     }
 
     pub fn go(&mut self, page: Page) -> Vec<Effect> {
@@ -449,7 +447,15 @@ impl App {
                 self.cleanup.on_terminal(results, lang);
                 self.after_cleaning()
             }
-            Event::Applied(worked, result) => self.after_change(worked, result),
+            Event::Applied(result, back) => {
+                self.applying = false;
+                let undo = back.map(Undo::Change);
+                match result {
+                    Ok(done) => self.tell(Tone::Good, done, undo),
+                    Err(why) => self.tell(Tone::Bad, why, undo),
+                }
+                self.read()
+            }
             Event::TerminalDone(result) => {
                 match result {
                     Ok(()) => self.say(Tone::Good, lang.t("Done", "Selesai")),
@@ -457,20 +463,20 @@ impl App {
                 }
                 self.read()
             }
-            Event::PutAside(id, Ok(name)) => {
+            Event::PutAside(id, Ok((name, before))) => {
                 let text = lang.t(
                     format!("{name} moved to the end of the list. It comes back when it gets worse."),
                     format!("{name} pindah ke akhir daftar. Nanti naik lagi kalau memburuk."),
                 );
-                self.tell(Tone::Good, text, Some(Undo::PutAside(id)));
+                self.tell(Tone::Good, text, Some(Undo::PutAside(id, before)));
                 vec![Effect::Refresh]
             }
-            Event::BroughtBack(id, Ok(name)) => {
+            Event::BroughtBack(id, Ok((name, before))) => {
                 let text = lang.t(
                     format!("{name} is shown as a finding again."),
                     format!("{name} ditampilkan lagi seperti semula."),
                 );
-                self.tell(Tone::Good, text, Some(Undo::BringBack(id)));
+                self.tell(Tone::Good, text, Some(Undo::BringBack(id, before)));
                 vec![Effect::Refresh]
             }
             Event::PutAside(_, Err(why)) | Event::BroughtBack(_, Err(why)) => {
@@ -580,20 +586,6 @@ impl App {
         effects
     }
 
-    /// Say what changed, and offer the way back where there is something to put back.
-    fn after_change(&mut self, worked: usize, result: Result<(), String>) -> Vec<Effect> {
-        let Some(Applying { change, is_undo }) = self.applying.take() else { return self.read() };
-        match result {
-            Ok(()) => self.tell(Tone::Good, change.done, change.undo.map(|undo| Undo::Change(*undo))),
-            Err(why) => {
-                // Without this a way back that failed once would be gone for good.
-                let undo = if is_undo { Some(change) } else { change.undo.map(|undo| *undo) };
-                self.tell(Tone::Bad, why, undo.filter(|_| is_undo || worked > 0).map(Undo::Change));
-            }
-        }
-        self.read()
-    }
-
     fn after_cleaning(&mut self) -> Vec<Effect> {
         if self.cleanup.take_finished() {
             self.message = self.cleanup.result(self.lang, None);
@@ -671,7 +663,7 @@ impl App {
             })
         } else if self.page == Page::CleanUp && self.cleanup.asks_password() {
             plain(self.lang.t("It asks for your password at the end", "Di akhir nanti diminta kata sandi"))
-        } else if self.applying.is_some() {
+        } else if self.applying {
             plain(self.lang.t("Working…", "Sedang dikerjakan…"))
         } else if let Some(version) = self.updating {
             plain(

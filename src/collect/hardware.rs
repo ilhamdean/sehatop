@@ -156,10 +156,23 @@ fn on_ac_from(sys: &Path) -> Option<bool> {
         .filter(|d| text(d.join("type")).as_deref() == Some("Mains"))
         .filter_map(|d| read_num(d.join("online")))
         .collect();
-    (!online.is_empty()).then(|| online.contains(&1.0))
+    if online.is_empty() { on_ac_from_battery(sys) } else { Some(online.contains(&1.0)) }
 }
 
-pub(super) fn battery() -> Battery {
+/// Some laptops have no "Mains", for example when they charge over USB-C. A battery says for sure
+/// where the power comes from only while it is being emptied or filled.
+fn on_ac_from_battery(sys: &Path) -> Option<bool> {
+    let batteries = entries(&sys.join("class/power_supply")).into_iter().filter(|dir| is_laptop_battery(dir));
+    let states: Vec<String> = batteries.filter_map(|dir| text(dir.join("status"))).collect();
+    let any = |state: &str| states.iter().any(|s| s == state);
+    match (any("Discharging"), any("Charging")) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        _ => None,
+    }
+}
+
+pub fn battery() -> Battery {
     battery_from(Path::new("/sys"))
 }
 
@@ -322,6 +335,34 @@ mod tests {
         let b = battery_from(dir.path());
         assert!(b.present);
         assert_eq!((b.health_pct, b.power_w, b.charge_limit), (None, None, None));
+    }
+
+    #[test]
+    fn a_battery_tells_where_the_power_comes_from_when_no_charger_does() {
+        let on_ac = |status: &str, more: &[(&str, &str)]| {
+            let battery =
+                [("class/power_supply/BAT0/type", "Battery"), ("class/power_supply/BAT0/status", status)];
+            on_ac_from(tree(&[&battery[..], more].concat()).path())
+        };
+        assert_eq!(on_ac("Discharging", &[]), Some(false));
+        assert_eq!(on_ac("Charging", &[]), Some(true));
+        // Kept at its limit, or nobody knows.
+        for unclear in ["Not charging", "Full", "Unknown"] {
+            assert_eq!(on_ac(unclear, &[]), None, "{unclear}");
+        }
+        let mains = [("class/power_supply/AC/type", "Mains"), ("class/power_supply/AC/online", "1")];
+        assert_eq!(on_ac("Discharging", &mains), Some(true), "a weak charger is a charger");
+        let mouse = [
+            ("class/power_supply/hid/type", "Battery"),
+            ("class/power_supply/hid/scope", "Device"),
+            ("class/power_supply/hid/status", "Discharging"),
+        ];
+        assert_eq!(on_ac("Full", &mouse), None);
+        let second = |status| {
+            [("class/power_supply/BAT1/type", "Battery"), ("class/power_supply/BAT1/status", status)]
+        };
+        assert_eq!(on_ac("Unknown", &second("Discharging")), Some(false));
+        assert_eq!(on_ac("Charging", &second("Discharging")), None, "one battery fills the other");
     }
 
     #[test]

@@ -362,13 +362,13 @@ mod tests {
                 a.say(Tone::Good, "The Balanced profile is on. ".repeat(4).trim());
                 let without = bar(&mut a, w, h);
                 assert!(!without.contains(label), "{without}");
-                a.message.as_mut().unwrap().undo = Some(Undo::BringBack("battery"));
+                a.message.as_mut().unwrap().undo = Some(Undo::BringBack("battery", vec![]));
                 let page = lines(&render(&mut a, w, h));
                 let first = &page[usize::from(a.layout().bar.y)];
                 assert!(first.ends_with(&format!("  {label}")), "{first}");
                 assert_eq!(first.chars().count(), usize::from(w.min(150)) - 3, "{first}");
                 let effects = click(&mut a, Click::Key(KeyCode::Char('u')));
-                assert_eq!((effects, a.message()), (vec![Effect::PutAside("battery")], None));
+                assert_eq!((effects, a.message()), (vec![Effect::PutAside("battery", Some(vec![]))], None));
             }
         }
     }
