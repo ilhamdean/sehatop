@@ -11,7 +11,8 @@ use crate::checks::{Action, ActionKind, Check, Detail, Level, Measurement};
 use crate::clean::{Item, Job, Work};
 use crate::history::Trend;
 use crate::lang::Lang;
-use crate::model;
+use crate::model::{self, Release};
+use crate::update::Version;
 
 /// An app that has read everything, with nothing on its pages yet.
 pub fn app(lang: Lang) -> App {
@@ -97,18 +98,26 @@ pub fn checks() -> Vec<Check> {
             ActionKind::ReadSmart { device: "/dev/nvme0".into() },
         ),
     ];
+    let mut updates =
+        check("updates", Suggestion, ["Updates", "Some apps can be updated", "5 updates"], None);
+    updates.detail.actions =
+        vec![action("Update sehatop to 0.3.1", "from GitHub", ActionKind::UpdateSehatop(release()))];
     vec![
         cooling,
         check("battery", Attention, ["Battery", "Holds much less than when new", "56%"], Some(0.56)),
         check("power", Suggestion, ["Power profile", "Makes the laptop hot and loud", "Performance"], None),
         boot,
-        check("updates", Suggestion, ["Updates", "Some apps can be updated", "5 updates"], None),
+        updates,
         check("memory", Good, ["Memory", "Enough room, 6.9 GB free", "55%"], Some(0.55)),
         check("disk", Good, ["Disk", "Enough room, 109 GB free", "76%"], Some(0.76)),
         ssd,
         check("wifi", Good, ["WiFi", "Stable for the last 7 days", "0 crashes"], None),
         check("system", Good, ["System", "All services are running", "0 failed"], None),
     ]
+}
+
+pub fn release() -> Release {
+    Release { version: Version::parse("0.3.1").unwrap(), file: "/usr/local/bin/sehatop".into() }
 }
 
 fn cooling_detail() -> Detail {

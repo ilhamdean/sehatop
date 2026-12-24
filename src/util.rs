@@ -4,6 +4,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process_group, waitid};
@@ -23,11 +24,18 @@ impl Output {
 /// Run a command and return its output. Never panics and never waits longer than `timeout`:
 /// the whole process group is killed then. stderr is dropped, and the locale is C.
 pub fn run(cmd: &[&str], timeout: Duration) -> Output {
-    let fail = |code| Output { code, stdout: String::new() };
-    let Some((program, args)) = cmd.split_first() else { return fail(126) };
+    let Some((program, args)) = cmd.split_first() else { return Output { code: 126, stdout: String::new() } };
+    let (code, bytes) = run_until(Command::new(program).args(args), timeout, &AtomicBool::new(false));
+    Output { code, stdout: String::from_utf8_lossy(&bytes).into_owned() }
+}
+
+/// The same for output that isn't text, and it also ends soon after `cancel` is set, with 130.
+pub fn run_until(command: &mut Command, timeout: Duration, cancel: &AtomicBool) -> (i32, Vec<u8>) {
+    // Short enough that stopping feels immediate.
+    const STEP: Duration = Duration::from_millis(50);
+    let fail = |code| (code, Vec::new());
     let group = Group::spawn(
-        Command::new(program)
-            .args(args)
+        command
             .env("LC_ALL", "C")
             .env("LANG", "C")
             .stdin(Stdio::null())
@@ -48,17 +56,29 @@ pub fn run(cmd: &[&str], timeout: Duration) -> Output {
         let _ = tx.send(bytes);
     });
     let deadline = Instant::now() + timeout;
-    // Returning early drops the group, which kills it.
-    let Ok(bytes) = rx.recv_timeout(timeout) else { return fail(124) };
+    let over = || match deadline.saturating_duration_since(Instant::now()) {
+        _ if cancel.load(Ordering::Relaxed) => Err(130),
+        Duration::ZERO => Err(124),
+        left => Ok(left),
+    };
+    let bytes = loop {
+        // Returning early drops the group, which kills it.
+        let left = match over() {
+            Ok(left) => left,
+            Err(code) => return fail(code),
+        };
+        if let Ok(bytes) = rx.recv_timeout(left.min(STEP)) {
+            break bytes;
+        }
+    };
     // stdout is closed, so the command is finishing; still honour the deadline.
     while !group.ended() {
-        if Instant::now() >= deadline {
-            return fail(124);
+        if let Err(code) = over() {
+            return fail(code);
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let code = group.finish().and_then(|status| status.code()).unwrap_or(126);
-    Output { code, stdout: String::from_utf8_lossy(&bytes).into_owned() }
+    (group.finish().and_then(|status| status.code()).unwrap_or(126), bytes)
 }
 
 /// A command and everything it starts, as one process group. The whole group is killed when this
@@ -243,6 +263,28 @@ mod tests {
         let script = "sleep 60 & echo $! > \"$0\"; exit 0";
         let out = run(&["sh", "-c", script, file.to_str().unwrap()], Duration::from_secs(2));
         assert_eq!(out.code, 124);
+        assert!(gone(&read(&file).unwrap()));
+    }
+
+    #[test]
+    fn a_command_ends_soon_after_it_was_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("id");
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while read(&file).is_none_or(|id| id.is_empty()) && start.elapsed() < Duration::from_secs(20)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                cancel.store(true, Ordering::Relaxed);
+            });
+            let mut command = Command::new("sh");
+            command.args(["-c", "sleep 60 & echo $! > \"$0\"; wait"]).arg(&file);
+            assert_eq!(run_until(&mut command, Duration::from_secs(30), &cancel), (130, Vec::new()));
+        });
+        assert!(start.elapsed() < Duration::from_secs(25));
         assert!(gone(&read(&file).unwrap()));
     }
 

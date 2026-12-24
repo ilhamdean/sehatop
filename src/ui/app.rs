@@ -23,7 +23,9 @@ use crate::checks::{Action, ActionKind, Check};
 use crate::clean::{CleanEvent, Item, ScanEvent};
 use crate::history::{Entry, Trend};
 use crate::lang::Lang;
-use crate::model::{Data, Reading, Sensors, Smart};
+use crate::model::{Data, Reading, Release, Sensors, Smart};
+use crate::update::Version;
+use crate::util::tilde;
 
 /// The chart shows two minutes, one reading per second.
 pub const CHART_SECONDS: usize = 120;
@@ -77,6 +79,8 @@ pub enum Effect {
     StressTest,
     DiskTest,
     StopTest,
+    /// Download this in the background and put it in the place of the running program.
+    UpdateSehatop(Release),
 }
 
 /// Something that happened outside.
@@ -103,6 +107,10 @@ pub enum Event {
     DiskDone(Option<Value>),
     /// The running test ended without a result; the sentence tells the user why.
     TestFailed(String),
+    /// GitHub has answered. Comes at most once.
+    Release(Release),
+    /// This version of sehatop is in place now.
+    Updated(Result<Version, String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +174,8 @@ pub struct App {
     pub dialog: Option<Dialog>,
     message: Option<(Tone, String)>,
     applying: bool,
+    /// The new sehatop that is being downloaded.
+    updating: Option<Version>,
     reading: bool,
     /// Something changed while the collectors were running, so they have to run once more.
     read_again: bool,
@@ -201,6 +211,7 @@ impl App {
             dialog: None,
             message: None,
             applying: false,
+            updating: None,
             reading: false,
             read_again: false,
             spoiled: false,
@@ -294,7 +305,7 @@ impl App {
 
     /// Something is going on, so the runtime should look for news more often.
     pub fn busy(&self) -> bool {
-        self.reading || self.applying || self.working()
+        self.reading || self.applying || self.updating.is_some() || self.working()
     }
 
     /// Is the live chart, or anything else that follows the sensors, on the screen?
@@ -518,6 +529,16 @@ impl App {
                 );
                 Dialog::new(title.into(), note, start, Confirm::DiskTest)
             }
+            ActionKind::UpdateSehatop(_) if self.updating.is_some() => return Vec::new(),
+            ActionKind::UpdateSehatop(release) => {
+                let file = tilde(&release.file);
+                let note = lang.t(
+                    format!("Downloads the new version from GitHub and checks it. Then it replaces {file}."),
+                    format!("Mengunduh versi baru dari GitHub dan mengeceknya. Lalu {file} diganti."),
+                );
+                let update = lang.t("Update", "Perbarui");
+                Dialog::new(action.label, note, update, Confirm::UpdateSehatop(release))
+            }
         });
         Vec::new()
     }
@@ -570,6 +591,10 @@ impl App {
                 self.start_test(TestRun::stress(limit), Effect::StressTest)
             }
             Confirm::DiskTest => self.start_test(TestRun::disk(), Effect::DiskTest),
+            Confirm::UpdateSehatop(release) => {
+                self.updating = Some(release.version);
+                vec![Effect::UpdateSehatop(release)]
+            }
         }
     }
 
@@ -685,6 +710,28 @@ impl App {
                 effects
             }
             Event::TestFailed(why) => self.finish_test(why),
+            Event::Release(release) => {
+                self.data.release = Some(release);
+                vec![Effect::Refresh]
+            }
+            Event::Updated(result) => {
+                self.updating = None;
+                match result {
+                    Ok(version) => {
+                        // Nothing left to install, although the old version still runs.
+                        self.data.release = None;
+                        let text = lang.t(
+                            format!("sehatop {version} is installed. Close and open it to use it."),
+                            format!(
+                                "sehatop {version} sudah terpasang. Tutup lalu buka lagi untuk memakainya."
+                            ),
+                        );
+                        self.say(Tone::Good, text);
+                    }
+                    Err(why) => self.say(Tone::Bad, why),
+                }
+                vec![Effect::Refresh]
+            }
         }
     }
 
@@ -774,6 +821,12 @@ impl App {
             plain(self.lang.t("It asks for your password at the end", "Di akhir nanti diminta kata sandi"))
         } else if self.applying {
             plain(self.lang.t("Working…", "Sedang dikerjakan…"))
+        } else if let Some(version) = self.updating {
+            plain(
+                &self
+                    .lang
+                    .t(format!("Downloading sehatop {version}…"), format!("Mengunduh sehatop {version}…")),
+            )
         } else if self.refreshing {
             plain(self.lang.t("Reading everything again…", "Membaca ulang semuanya…"))
         } else if self.page == Page::CleanUp {
@@ -845,7 +898,9 @@ fn draw_too_small(c: &mut Canvas) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixtures::{app, checks, items, key, lines, notes, open, render, trends, with_checks};
+    use super::super::fixtures::{
+        app, checks, items, key, keys, lines, notes, open, release, render, trends, with_checks,
+    };
     use super::*;
     use crate::clean::ScanEvent;
     use crate::lang::Lang::{En, Id};
@@ -1106,6 +1161,62 @@ mod tests {
     }
 
     #[test]
+    fn updating_sehatop_asks_first_and_runs_once() {
+        for lang in [En, Id] {
+            let mut a = with_checks(app(lang), checks());
+            open(&mut a, "updates");
+            key(&mut a, KeyCode::Enter);
+            let page = lines(&render(&mut a, 60, 16)).join("\n");
+            for text in ["sehatop", "0.3.1", "GitHub", "/usr/local/bin/sehatop"] {
+                assert!(page.contains(text), "{text}\n{page}");
+            }
+            assert!(!a.busy());
+            assert_eq!(key(&mut a, KeyCode::Enter), [Effect::UpdateSehatop(release())]);
+            assert!(a.busy());
+            // The message comes back after another one, and a second start does nothing.
+            for code in [KeyCode::Enter, KeyCode::Char('1')] {
+                assert!(key(&mut a, code).is_empty() && a.dialog.is_none());
+                let page = lines(&render(&mut a, 60, 16));
+                let text = lang.t("   Downloading sehatop 0.3.1…", "   Mengunduh sehatop 0.3.1…");
+                assert_eq!(page[14], text);
+            }
+        }
+    }
+
+    #[test]
+    fn the_end_of_an_update_is_told_and_the_release_forgotten() {
+        for lang in [En, Id] {
+            let mut a = with_checks(app(lang), checks());
+            assert_eq!(a.on_event(Event::Release(release())), [Effect::Refresh]);
+            open(&mut a, "updates");
+            keys(&mut a, KeyCode::Enter, 2);
+            let why = "GitHub can't be reached. Check your internet connection.";
+            assert_eq!(a.on_event(Event::Updated(Err(why.into()))), [Effect::Refresh]);
+            assert_eq!(a.message(), Some((Tone::Bad, why.into())));
+            assert_eq!(a.data.release, Some(release()), "still there to try again");
+            // Reading everything again doesn't forget it either.
+            assert_eq!(key(&mut a, KeyCode::Char('r')), [Effect::Read]);
+            for reading in readings() {
+                a.on_event(Event::Reading(reading));
+            }
+            a.on_event(Event::ReadingsDone);
+            assert_eq!(a.data.release, Some(release()));
+
+            keys(&mut a, KeyCode::Enter, 1);
+            assert_eq!(key(&mut a, KeyCode::Enter), [Effect::UpdateSehatop(release())]);
+            let version = release().version;
+            assert_eq!(a.on_event(Event::Updated(Ok(version))), [Effect::Refresh]);
+            assert_eq!((a.data.release.is_none(), a.busy()), (true, false));
+            let page = lines(&render(&mut a, 80, 24));
+            let text = lang.t(
+                "   sehatop 0.3.1 is installed. Close and open it to use it.",
+                "   sehatop 0.3.1 sudah terpasang. Tutup lalu buka lagi untuk memakainya.",
+            );
+            assert_eq!(page[22], text);
+        }
+    }
+
+    #[test]
     fn a_tiny_window_only_asks_for_more_room() {
         for (lang, text) in [(En, "Please make this window larger"), (Id, "Perbesar dulu jendela ini")] {
             for (w, h) in [(59, 16), (60, 15), (100, 3)] {
@@ -1126,7 +1237,7 @@ mod tests {
     /// Every page and view of the app, as the keys that lead there.
     fn views(lang: Lang) -> Vec<App> {
         use KeyCode::{BackTab, Char, Enter, Tab};
-        let ways: [&[KeyCode]; 12] = [
+        let ways: [&[KeyCode]; 14] = [
             &[],
             &[Enter],
             &[Enter, Char('2')],
@@ -1139,6 +1250,8 @@ mod tests {
             &[BackTab, Enter],
             &[Char('j'), Char('j'), Char('j'), Enter],
             &[Char('j'), Char('j'), Char('j'), Enter, Enter],
+            &[Char('j'), Char('j'), Char('j'), Char('j'), Enter],
+            &[Char('j'), Char('j'), Char('j'), Char('j'), Enter, Enter],
         ];
         ways.iter()
             .map(|way| {

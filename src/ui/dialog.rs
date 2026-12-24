@@ -6,6 +6,7 @@ use ratatui::style::{Modifier, Style};
 use super::canvas::Canvas;
 use super::scroll::List;
 use super::text::{sentences, width, wrap};
+use crate::model::Release;
 
 /// Space inside the frame, and where the second column of a list starts.
 const PAD: u16 = 3;
@@ -21,6 +22,7 @@ pub enum Confirm {
     ReadSmart(String),
     StressTest,
     DiskTest,
+    UpdateSehatop(Release),
 }
 
 pub enum Answer {
