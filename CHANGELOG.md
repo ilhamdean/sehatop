@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/).
 
-## [0.4.0] - UNRELEASED
+## [0.4.0] - 2026-12-24
 
 The list stays on the left and the details open next to it, and there are five new things it can tell or do.
 
