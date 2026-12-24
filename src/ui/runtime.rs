@@ -18,6 +18,7 @@ use super::terminal::{Screen, read_visibly, restore, run_visibly, say, wait_for_
 use super::test_run::STRESS_SECONDS;
 use super::text::sentence;
 use super::theme::Theme;
+use crate::brightness::Lights;
 use crate::checks::{Change, Check, Setting, TakeBack};
 use crate::clean::{CleanEvent, Item, ScanEvent};
 use crate::known::{self, Edit, Known};
@@ -324,7 +325,7 @@ impl Runtime {
                 // Read now, because it may have been changed elsewhere since the last time.
                 let before = (collect::power(), collect::battery());
                 let change = checks::change(setting, &before.0, &before.1, lang)?;
-                let (result, back) = apply(&change, lang);
+                let (result, back) = apply(&change, &Lights::of_this_laptop(), lang);
                 let result = result.map_err(|why| {
                     // An error alone doesn't tell what applies now.
                     let now = (collect::power(), collect::battery());
@@ -332,7 +333,9 @@ impl Runtime {
                 });
                 Some((result, back))
             }),
-            Effect::TakeBack(back) => self.change_setting(move |lang| Some(take_back(back, lang))),
+            Effect::TakeBack(back) => {
+                self.change_setting(move |lang| Some(take_back(back, &Lights::of_this_laptop(), lang)))
+            }
             Effect::StressTest => self.stress_test(),
             Effect::DiskTest => self.disk_test(),
             Effect::StopTest => self.test.store(true, Relaxed),
@@ -524,9 +527,28 @@ fn saved(kind: &str, data: Value) -> Event {
 /// A sentence about what a change did or why it failed, and the way back.
 type Applied = (Result<String, String>, Option<TakeBack>);
 
+fn apply(change: &Change, lights: &Lights, lang: Lang) -> Applied {
+    let commands = change.steps.iter().map(|step| &step.command);
+    with_note(lights.keep(commands, lang, || run_steps(change, lang)))
+}
+
+fn take_back(back: TakeBack, lights: &Lights, lang: Lang) -> Applied {
+    let commands = back.commands.clone();
+    with_note(lights.keep(commands.iter(), lang, || run_all(back, lang)))
+}
+
+/// It worked or not all the same, and the user should know this too.
+fn with_note(((result, back), note): (Applied, Option<&str>)) -> Applied {
+    let add = |text: String| match note {
+        Some(note) => format!("{} {note}", sentence(&text)),
+        None => text,
+    };
+    (result.map(add).map_err(add), back)
+}
+
 /// Run the steps one after another until one fails. Those before it did change something, so they
 /// can be taken back.
-fn apply(change: &Change, lang: Lang) -> Applied {
+fn run_steps(change: &Change, lang: Lang) -> Applied {
     for (worked, step) in change.steps.iter().enumerate() {
         if let Err(failed) = apply_one(&step.command, lang) {
             let changed = worked + usize::from(failed.may_have_worked);
@@ -566,7 +588,7 @@ fn after_an_error(
 
 /// Run all of them, also after one that fails: a program that doesn't answer must not keep the
 /// others from putting back their part. Then the whole way back can be tried again.
-fn take_back(back: TakeBack, lang: Lang) -> Applied {
+fn run_all(back: TakeBack, lang: Lang) -> Applied {
     let results: Vec<_> = back.commands.iter().map(|command| apply_one(command, lang)).collect();
     match results.into_iter().find_map(Result::err) {
         Some(failed) => {
@@ -651,13 +673,13 @@ mod tests {
             // What was stopped because it took too long may have done its work. 124 stands for that.
             (&[&["true"], &["sh", "-c", "exit 124"]], failed("sh did not answer"), back(&["2", "1"])),
         ] {
-            assert_eq!(apply(&change(steps), En), (result, way_back), "{steps:?}");
+            assert_eq!(apply(&change(steps), &no_lights(), En), (result, way_back), "{steps:?}");
         }
         // Nobody knows what one of them was before, so nothing could be promised.
         let mut unknown = change(&[&["true"], &["true"], &["false"]]);
         unknown.steps[0].back = None;
-        assert_eq!(apply(&unknown, En).1, None);
-        assert_eq!(apply(&change(&[]), En), (Ok("Changed.".into()), None));
+        assert_eq!(apply(&unknown, &no_lights(), En).1, None);
+        assert_eq!(apply(&change(&[]), &no_lights(), En), (Ok("Changed.".into()), None));
     }
 
     #[test]
@@ -668,11 +690,132 @@ mod tests {
             commands: vec![command(first), command(&["touch", &file])],
             done: "Changed back.".into(),
         };
-        let (result, again) = take_back(restore(&["false"]), En);
+        let (result, again) = take_back(restore(&["false"]), &no_lights(), En);
         let why = "This is not back to how it was yet. This did not work: false.";
         assert_eq!((result, again), (Err(why.into()), Some(restore(&["false"]))));
         assert!(std::path::Path::new(&file).exists(), "the other command did its part");
-        assert_eq!(take_back(restore(&["true"]), En), (Ok("Changed back.".into()), None));
+        assert_eq!(take_back(restore(&["true"]), &no_lights(), En), (Ok("Changed back.".into()), None));
+    }
+
+    fn no_lights() -> Lights {
+        Lights::new("/not-there", &["false"])
+    }
+
+    /// A laptop with a screen and a keyboard that can be dark, and with a system76-power that does
+    /// what it is told.
+    struct Lit(tempfile::TempDir);
+
+    impl Lit {
+        const SCREEN: &str = "class/backlight/panel/brightness";
+        const KEYS: &str = "class/leds/maker::kbd_backlight/brightness";
+        const CAPS_LOCK: &str = "class/leds/input3::capslock/brightness";
+
+        fn new() -> Lit {
+            let lit = Lit(tempfile::tempdir().unwrap());
+            for (file, value) in [(Lit::SCREEN, "57600"), (Lit::KEYS, "3"), (Lit::CAPS_LOCK, "1")] {
+                std::fs::create_dir_all(lit.path(file).parent().unwrap()).unwrap();
+                std::fs::write(lit.path(file), format!("{value}\n")).unwrap();
+            }
+            for program in ["system76-power", "another-tool"] {
+                std::os::unix::fs::symlink("/bin/sh", lit.path(program)).unwrap();
+            }
+            lit
+        }
+
+        fn path(&self, name: &str) -> std::path::PathBuf {
+            self.0.path().join(name)
+        }
+
+        /// This program sets these files, and ends with this code.
+        fn command(&self, program: &str, values: &[(&str, u32)], code: i32) -> Vec<String> {
+            let set = |(file, value): &(&str, u32)| format!("echo {value} > {}; ", self.path(file).display());
+            let script = values.iter().map(set).collect::<String>() + &format!("exit {code}");
+            command(&[self.path(program).to_str().unwrap(), "-c", &script])
+        }
+
+        /// The lights, set by something that only writes down what it was asked for.
+        fn lights(&self) -> Lights {
+            let script = format!("echo \"$@\" >> {}", self.path("asked").display());
+            Lights::new(self.0.path(), &["sh", "-c", &script, "sh"])
+        }
+
+        fn asked(&self) -> Vec<String> {
+            let asked = std::fs::read_to_string(self.path("asked")).unwrap_or_default();
+            asked.lines().map(str::to_string).collect()
+        }
+    }
+
+    fn one_step(command: Vec<String>) -> Change {
+        let step = Step { command, back: None };
+        Change { steps: vec![step], done: "Changed.".into(), undone: String::new() }
+    }
+
+    const DARKER: [(&str, u32); 3] = [(Lit::SCREEN, 38400), (Lit::KEYS, 1), (Lit::CAPS_LOCK, 0)];
+    const SET_BACK: [&str; 2] = ["backlight panel 57600", "leds maker::kbd_backlight 3"];
+
+    #[test]
+    fn what_a_change_of_the_profile_made_darker_is_set_back() {
+        // Also when it failed or took too long, because the screen is dark all the same.
+        for (code, worked) in [(0, true), (1, false), (124, false)] {
+            let lit = Lit::new();
+            let change = one_step(lit.command("system76-power", &DARKER, code));
+            let (result, _) = apply(&change, &lit.lights(), En);
+            assert_eq!(result.is_ok(), worked, "{result:?}");
+            assert_eq!(lit.asked(), SET_BACK, "{code}");
+        }
+    }
+
+    #[test]
+    fn what_the_way_back_made_darker_is_set_back() {
+        let lit = Lit::new();
+        let commands = vec![command(&["true"]), lit.command("system76-power", &DARKER, 0)];
+        let back = TakeBack { commands, done: "Changed back.".into() };
+        assert_eq!(take_back(back, &lit.lights(), En), (Ok("Changed back.".into()), None));
+        assert_eq!(lit.asked(), SET_BACK);
+    }
+
+    #[test]
+    fn the_light_is_left_alone_when_nothing_made_it_darker() {
+        // The user made the keyboard brighter in the meantime.
+        for (program, values) in [
+            ("system76-power", &[][..]),
+            ("system76-power", &[(Lit::SCREEN, 57600), (Lit::KEYS, 4)]),
+            ("another-tool", &DARKER),
+        ] {
+            let lit = Lit::new();
+            let change = one_step(lit.command(program, values, 0));
+            assert_eq!(apply(&change, &lit.lights(), En).0, Ok("Changed.".into()));
+            assert_eq!(lit.asked(), [""; 0], "{program} {values:?}");
+        }
+    }
+
+    #[test]
+    fn a_light_that_stays_dark_is_told_and_the_change_still_worked() {
+        let result = |values, code, set: &[&str], lang| {
+            let lit = Lit::new();
+            let change = one_step(lit.command("system76-power", values, code));
+            apply(&change, &Lights::new(lit.0.path(), set), lang).0
+        };
+        let screen = "Changed. The screen may be darker now.";
+        for set in ["false", "not-a-command"] {
+            assert_eq!(result(&DARKER, 0, &[set], En).as_deref(), Ok(screen), "{set}");
+        }
+        let id = result(&DARKER, 0, &["false"], Id);
+        assert_eq!(id.as_deref(), Ok("Changed. Layar mungkin jadi lebih redup."));
+        let keys = result(&[(Lit::KEYS, 0)], 0, &["false"], En);
+        assert_eq!(keys.as_deref(), Ok("Changed. The keyboard light may be darker now."));
+        // A failure tells both.
+        let failed = result(&DARKER, 124, &["false"], En).unwrap_err();
+        assert!(failed.ends_with("system76-power did not answer. The screen may be darker now."), "{failed}");
+    }
+
+    #[test]
+    fn a_laptop_without_such_lights_is_fine() {
+        let lit = Lit::new();
+        std::fs::remove_dir_all(lit.path("class")).unwrap();
+        let change = one_step(lit.command("system76-power", &[], 0));
+        assert_eq!(apply(&change, &lit.lights(), En).0, Ok("Changed.".into()));
+        assert_eq!(lit.asked(), [""; 0]);
     }
 
     #[test]

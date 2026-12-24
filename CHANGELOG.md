@@ -28,6 +28,9 @@ The list stays on the left and the details open next to it, and there are five n
 - What could not be read is no longer shown as fine.
 - `sehatop json` also has the end of support, the base speed of the CPU and how long heat slowed it down.
 
+### Fixed
+- On laptops with system76-power, such as those with Pop!_OS, "Use the Balanced power profile" and its undo no longer leave the screen and the keyboard light darker than before.
+
 ## [0.3.0] - 2026-12-24
 
 sehatop no longer asks you to install other programs, and it can update itself.
