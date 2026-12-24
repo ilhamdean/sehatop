@@ -5,6 +5,7 @@
 //! stopped containers, AI models, Flatpak and Steam are listed so the user knows, and never deleted.
 
 mod cargo;
+mod git_index;
 mod node;
 mod remove;
 mod scan;

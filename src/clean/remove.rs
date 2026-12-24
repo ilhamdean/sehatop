@@ -270,6 +270,7 @@ mod tests {
     use std::process::Command;
 
     use super::super::cargo::fake_project;
+    use super::super::git_index::fake_index;
     use super::super::node::{age, fake_web_project, write};
     use super::*;
 
@@ -453,7 +454,7 @@ mod tests {
         assert_eq!(refusal("node", &dir.join("app/src"), &places), Some(Refusal::Changed));
         assert_eq!(refusal("node", &dir.join("gone/node_modules"), &places), Some(Refusal::Gone));
         write(&dir.join(".git/HEAD"), "");
-        write(&dir.join("app/.git/index"), "node_modules/left-pad/index.js");
+        write(&dir.join("app/.git/index"), fake_index(&["node_modules/left-pad/index.js"]));
         age(&dir.join("app/.git"), 40);
         assert_eq!(refusal("node", &modules, &places), Some(Refusal::Changed));
         assert_eq!(refusal("web", &build, &places), None);
