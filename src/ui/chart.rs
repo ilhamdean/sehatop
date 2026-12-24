@@ -229,40 +229,44 @@ pub fn bars(c: &mut Canvas, y: u16, end: u16, chart: &Chart) -> bool {
     true
 }
 
-/// The days below the bars, from the newest to the oldest. One that would touch its neighbour is
-/// left out. The month stands where it changes.
+/// The days below the bars. The newest one is always there, another one only where it doesn't touch
+/// its neighbours. The first one of a month has its name.
 fn days(c: &mut Canvas, y: u16, chart: &Chart, spacing: Spacing, room: u16) {
-    let bars = &chart.bars[chart.bars.len() - spacing.shown..];
-    let Some(((newest, _), older)) = bars.split_last() else { return };
-    let name = |day: &NaiveDate| c.lang.day(&day.to_string());
     let every = if chart.days.is_some() { LEAST_LABEL_STEP.div_ceil(spacing.step()).into() } else { 1 };
+    let bars = chart.bars[chart.bars.len() - spacing.shown..].iter().enumerate().rev();
+    let mut days: Vec<(u16, NaiveDate)> =
+        bars.step_by(every).map(|(i, (day, _))| (spacing.x(i, room), *day)).collect();
+    // Several tests of one day need its name only once.
+    days.dedup_by_key(|(_, day)| *day);
+    let Some((newest, _)) = days.first().copied() else { return };
 
-    let mut labels = vec![(spacing.x(older.len(), room), newest.day().to_string())];
-    let mut last = *newest;
-    for (i, (day, _)) in older.iter().enumerate().rev() {
-        // Several tests of one day need its name only once.
-        if (older.len() - i) % every != 0 || *day == last {
-            continue;
+    let mut last: Option<(u16, NaiveDate)> = None;
+    for (x, day) in days.into_iter().rev() {
+        let same_month = |last: NaiveDate| (day.year(), day.month()) == (last.year(), last.month());
+        let label = match last {
+            Some((_, last)) if same_month(last) => day.day().to_string(),
+            _ => c.lang.day(&day.to_string()),
+        };
+        let after = x + width(&label) as u16 + 2;
+        let free = last.is_none_or(|(end, _)| end <= x) && after <= newest;
+        if x == newest {
+            c.put(x, y, &label, Style::new().add_modifier(Modifier::BOLD));
+        } else if free {
+            c.put(x, y, &label, c.theme.muted());
+            last = Some((after, day));
         }
-        let same_month = (day.year(), day.month()) == (last.year(), last.month());
-        let label = if same_month { day.day().to_string() } else { name(day) };
-        let x = spacing.x(i, room);
-        if labels.last().is_some_and(|(next, _)| x + width(&label) as u16 + 2 <= *next) {
-            labels.push((x, label));
-            last = *day;
-        }
-    }
-    let month = name(newest).split(' ').nth(1).unwrap_or_default().to_string();
-    c.put(BARS_X + room + 2, y, &month, c.theme.muted());
-    for (i, (x, label)) in labels.iter().enumerate() {
-        let style = if i == 0 { Style::new().add_modifier(Modifier::BOLD) } else { c.theme.muted() };
-        c.put(*x, y, label, style);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    use super::super::drawn::Drawn;
+    use super::super::theme::Theme;
     use super::*;
+    use crate::lang::Lang::{self, En, Id};
 
     #[test]
     fn the_area_covers_two_minutes_with_the_newest_at_the_right() {
@@ -318,6 +322,34 @@ mod tests {
             unit: "%",
             wait: "",
         }
+    }
+
+    #[test]
+    fn the_name_of_a_month_stands_at_its_first_day() {
+        let row = |days: &[(u32, u32)], lang: Lang| {
+            let chart = Chart {
+                bars: (days.iter())
+                    .map(|(day, month)| (NaiveDate::from_ymd_opt(2026, *month, *day).unwrap(), Some(1.0)))
+                    .collect(),
+                ..chart(&[], None)
+            };
+            let mut buffer = Buffer::empty(Rect::new(0, 0, 60, 1));
+            let mut drawn = Drawn::default();
+            let theme = Theme::mixed((30, 30, 46), (205, 214, 244));
+            let room = 60 - BARS_X - LIMIT_WIDTH;
+            super::days(
+                &mut Canvas::new(&mut buffer, &mut drawn, theme, lang),
+                0,
+                &chart,
+                Spacing::new(&chart, room),
+                room,
+            );
+            let row = buffer.content.iter().map(|cell| cell.symbol()).collect::<String>();
+            row.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(row(&[(8, 1), (26, 5), (27, 5)], En), "8 Jan 26 May 27");
+        assert_eq!(row(&[(29, 4), (30, 4), (2, 5)], En), "29 Apr 30 2 May");
+        assert_eq!(row(&[(29, 4), (30, 4), (2, 5)], Id), "29 Apr 30 2 Mei");
     }
 
     #[test]

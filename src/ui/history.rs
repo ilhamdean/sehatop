@@ -13,7 +13,7 @@ use super::hint::Hint;
 use super::layout::Layout;
 use super::scroll::List;
 use super::selection::Selection;
-use super::sheet::{NOTE, Sheet};
+use super::sheet::{self, Sheet};
 use super::text::{width, wrap};
 use crate::history::{self, Trend, Verdict};
 use crate::lang::Lang;
@@ -169,7 +169,7 @@ impl HistoryPage {
         let step = usize::from(places.step);
         let lines = (0..self.trends.len()).map(|i| i * step..i * step + 1).collect();
         let total = (self.trends.len() * step).saturating_sub(step - 1);
-        List::new(total, places.list.height.saturating_sub(head).into(), lines)
+        List::within(places.list.height.saturating_sub(head).into(), total, lines)
     }
 
     fn list_in(&self, layout: &Layout, lang: Lang) -> List {
@@ -190,10 +190,12 @@ impl HistoryPage {
             (Some(sheet), _) => sheet.on_key(code, layout.pane()),
             _ if back => self.open = false,
             (_, KeyCode::Enter | KeyCode::Right) => {
-                if self.places(layout, lang).line.is_some() || self.open || self.trends.is_empty() {
-                    self.open_notes(lang);
-                } else {
-                    self.open_line();
+                let shown = self.places(layout, lang).line.is_some() || self.open || self.trends.is_empty();
+                match code {
+                    _ if !shown => self.open_line(),
+                    KeyCode::Enter => self.open_notes(lang),
+                    // Right goes into the line, and there is no further in.
+                    _ => {}
                 }
             }
             _ => {
@@ -209,9 +211,12 @@ impl HistoryPage {
     }
 
     pub fn open_notes(&mut self, lang: Lang) {
-        if !self.notes.is_empty() {
-            self.all_notes = Some(Sheet::notes(all_notes(lang).into(), &self.notes));
-        }
+        let title = lang.t("All notes", "Semua catatan").into();
+        let none = lang.t(
+            "Nothing here yet. Load tests, disk tests and checks of the SSD will be listed here.",
+            "Belum ada apa-apa. Nanti tes beban, tes disk, dan cek SSD dicatat di sini.",
+        );
+        self.all_notes = Some(Sheet::notes(title, &self.notes, none));
     }
 
     /// Beside or above its details a click selects the line, otherwise it opens it.
@@ -246,7 +251,7 @@ impl HistoryPage {
         }
         if !open && !self.trends.is_empty() && self.places(layout, lang).line.is_none() {
             hints.push(Hint::new("Enter", KeyCode::Enter, lang.t("open", "buka")));
-        } else if !self.notes.is_empty() {
+        } else {
             hints.push(Hint::new("Enter", KeyCode::Enter, lang.t("all notes", "catatan")));
         }
         hints.extend(open.then(|| Hint::back(lang)));
@@ -281,13 +286,15 @@ impl HistoryPage {
         }
         let top = head.len() as u16 + 1;
         let at = self.selected.at(&self.ids());
-        let first = self.list(places, top).first(at) as u16;
+        let list = self.list(places, top);
+        let (first, end) = (list.first(at) as u16, top + list.height() as u16);
+        c.more(0, end, list.below(at));
         let columns = Columns::new(&self.trends, c.width(), c.lang, beside_a_pane);
         for (i, trend) in self.trends.iter().enumerate() {
             let Some(y) = (top + i as u16 * places.step).checked_sub(first).filter(|y| *y >= top) else {
                 continue;
             };
-            if y >= c.height() {
+            if y >= end {
                 break;
             }
             draw_line(c, y, trend, &columns, i == at.line);
@@ -306,11 +313,14 @@ impl HistoryPage {
             return;
         }
         c.title(0, c.lang.t("What happened", "Yang sudah terjadi"));
-        let room = usize::from(c.width() - NOTE);
-        for (y, (day, text)) in (1..c.height()).zip(&self.notes) {
-            c.put_fit(0, y, day, NOTE - 1, c.theme.muted());
+        // A day with its year needs more room, but only where it is in view.
+        let shown = &self.notes[..self.notes.len().min(usize::from(c.height()) - 1)];
+        let start = sheet::column(shown, sheet::AFTER_DAY);
+        let room = usize::from(c.width() - start);
+        for (y, (day, text)) in (1..).zip(shown) {
+            c.put(0, y, day, c.theme.muted());
             let short = text.split(", ").next().unwrap_or(text);
-            c.put_fit(NOTE, y, if width(text) <= room { text } else { short }, c.width(), Style::new());
+            c.put_fit(start, y, if width(text) <= room { text } else { short }, c.width(), Style::new());
             c.click_lines(y, 1, Click::Notes);
         }
     }
@@ -364,15 +374,12 @@ fn draw_line(c: &mut Canvas, y: u16, trend: &Trend, at: &Columns, selected: bool
     }
 }
 
-fn all_notes(lang: Lang) -> &'static str {
-    lang.t("All notes", "Semua catatan")
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::app::App;
     use super::super::fixtures::{
-        app, click, footer, key, keys, lines, mouse, notes, page, pane, render, screen, trends, trends_in,
+        app, click, footer, key, keys, lines, more, mouse, notes, page, pane, render, screen, trends,
+        trends_in,
     };
     use super::super::theme::Theme;
     use super::*;
@@ -423,15 +430,15 @@ mod tests {
                                                                                    ▂▂ ▁▁ ▄▄ ▆▆ ██ ██ ██
                                                               ▅▅ ▄▄ ▃▃ ▄▄ ▇▇ ▅▅ ██ ██ ██ ██ ██ ██ ██ ██
     What happened                                             ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██
-    12 Dec  Health saved                            50%       ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██
+    12 Dec  Load test stopped early                 50%       ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██
     9 Dec   Load test reached 95°C                            ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██
     8 Dec   SSD check: 23% worn                               ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██
-    7 Dec   Health saved                                      ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██
+    7 Dec   Disk test                                         ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██
                                                               ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██
                                                               ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██
                                                      0%       ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██ ██
                                                          ──────────────────────────────────────────────
-                                                           9     11    13    15    17    19    21    23  Dec
+                                                           9 Dec       13    15    17    19    21    23
 
 
 
@@ -469,7 +476,7 @@ mod tests {
                  ███ ███ ███ ███ ███ ███ ███ ███ ███ ███ ███ ███ ███ ███
       0%         ███ ███ ███ ███ ███ ███ ███ ███ ███ ███ ███ ███ ███ ███
           ──────────────────────────────────────────────────────────────
-             9       11      13      15      17      19      21      23   Dec
+             9 Dec   11      13      15      17      19      21      23
 
     ↑↓ select    Enter all notes    Tab next page    ? all keys    q quit
 
@@ -478,7 +485,10 @@ mod tests {
         // A taller one has room for the latest notes, too.
         let tall = page(&mut opened(En), 80, 34);
         let at = tall.iter().position(|l| l == "What happened").unwrap();
-        assert!(tall[at + 1].starts_with("12 Dec  Health saved") && tall.len() >= at + 4, "{tall:#?}");
+        assert!(
+            tall[at + 1].starts_with("12 Dec  Load test stopped early") && tall.len() >= at + 4,
+            "{tall:#?}"
+        );
     }
 
     #[test]
@@ -487,7 +497,10 @@ mod tests {
         let list = page(&mut a, 60, 16);
         assert_eq!(list[2], "Disk used         62%   → 76%      +14   since 10 Dec");
         assert_eq!(list[4], "SSD wear          23%     checked once   on 8 Dec");
-        assert_eq!((list[7].as_str(), list[8].as_str()), ("What happened", "12 Dec  Health saved"));
+        assert_eq!(
+            (list[7].as_str(), list[8].as_str()),
+            ("What happened", "12 Dec  Load test stopped early")
+        );
         assert_eq!(footer(&mut a, 60, 16), "↑↓ select    Enter open    ? all keys    q quit");
 
         key(&mut a, KeyCode::Enter);
@@ -497,13 +510,16 @@ mod tests {
             (line[1].as_str(), line[2].as_str()),
             ("Up 14 points since 10 Dec.", "Above 80% it gets tight.")
         );
-        assert!(line[11].ends_with("23  Dec"), "{line:#?}");
+        assert!(line[11].ends_with("  23") && line[11].contains(" Dec  "), "{line:#?}");
         assert_eq!(footer(&mut a, 60, 16), "Enter all notes    Esc back    ? all keys    q quit");
         // The other lines are one key away.
         key(&mut a, KeyCode::Down);
         assert!(page(&mut a, 60, 16)[0].starts_with("Battery capacity"));
 
+        // The line is open, so there is no further in. The notes have their own key.
         key(&mut a, KeyCode::Right);
+        assert!(page(&mut a, 60, 16)[0].starts_with("Battery capacity"));
+        key(&mut a, KeyCode::Enter);
         assert_eq!(page(&mut a, 60, 16)[0], "All notes");
         key(&mut a, KeyCode::Left);
         assert!(page(&mut a, 60, 16)[0].starts_with("Battery capacity"));
@@ -514,6 +530,37 @@ mod tests {
         a.resize(60, 16);
         key(&mut a, KeyCode::Enter);
         assert!(footer(&mut a, 60, 16).contains("Esc kembali"));
+    }
+
+    #[test]
+    fn only_enter_opens_the_notes_beside_the_pane() {
+        let mut a = opened(En);
+        a.resize(113, 33);
+        let before = pane(&mut a, 113, 33);
+        key(&mut a, KeyCode::Right);
+        assert_eq!(pane(&mut a, 113, 33), before);
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(pane(&mut a, 113, 33)[0], "All notes");
+    }
+
+    #[test]
+    fn the_notes_make_room_for_a_year() {
+        let old = |day: &str| (day.to_string(), "Disk test: reads 1,995 MB/s, writes 5 MB/s".to_string());
+        let mut a = opened_with(En, trends(), vec![old("9 Dec"), old("31 Dec 2025")]);
+        for (w, h) in [(60, 16), (99, 34), (100, 16), (113, 33)] {
+            let shown = page(&mut a, w, h);
+            let at = shown.iter().position(|l| l == "What happened").unwrap();
+            assert!(shown[at + 1].starts_with("9 Dec        Disk test"), "{shown:#?}");
+            assert!(shown[at + 2].starts_with("31 Dec 2025  Disk test"), "{shown:#?}");
+        }
+        a.resize(113, 33);
+        key(&mut a, KeyCode::Enter);
+        assert!(pane(&mut a, 113, 33)[3].starts_with("31 Dec 2025  Disk test: reads 1,995 MB/s, writes"));
+
+        // The latest ones keep their room as long as no year is among them.
+        let many = [many_notes(), vec![old("31 Dec 2025")]].concat();
+        let mut a = opened_with(En, trends(), many);
+        assert!(page(&mut a, 100, 16).last().unwrap().contains(" Dec  Note number"));
     }
 
     #[test]
@@ -565,16 +612,18 @@ mod tests {
         let shown = pane(&mut a, 113, 33);
         assert_eq!((shown[0].as_str(), shown[2].as_str()), ("All notes", "40 Dec  Note number 40"));
         assert_eq!(page(&mut a, 113, 33), list, "the list stays");
+        assert_eq!(more(&shown), Some(18));
         assert_eq!(footer(&mut a, 113, 33), "↑↓ scroll    Esc back    Tab next page    ? all keys    q quit");
         // The blue mark is where the keys act.
         assert_eq!(render(&mut a, 113, 33)[(2, 6)].symbol(), " ");
 
         keys(&mut a, KeyCode::Down, 60);
-        assert_eq!(pane(&mut a, 113, 33).last().unwrap(), "1 Dec   Note number 1");
+        let last = |a: &mut App| pane(a, 113, 33).into_iter().rfind(|l| l.contains("Note")).unwrap();
+        assert_eq!((last(&mut a).as_str(), more(&pane(&mut a, 113, 33))), ("1 Dec   Note number 1", None));
         mouse(&mut a, MouseEventKind::ScrollUp, (60, 10));
-        assert_eq!(pane(&mut a, 113, 33).last().unwrap(), "4 Dec   Note number 4");
+        assert_eq!((last(&mut a).as_str(), more(&pane(&mut a, 113, 33))), ("4 Dec   Note number 4", Some(3)));
         mouse(&mut a, MouseEventKind::ScrollUp, (10, 10));
-        assert_eq!(pane(&mut a, 113, 33).last().unwrap(), "4 Dec   Note number 4", "that was the list");
+        assert_eq!(last(&mut a), "4 Dec   Note number 4", "that was the list");
         key(&mut a, KeyCode::Esc);
         assert_eq!(pane(&mut a, 113, 33), line);
         assert_eq!(render(&mut a, 113, 33)[(2, 6)].symbol(), "▌");
@@ -642,7 +691,7 @@ mod tests {
         let shown = pane(&mut a, 113, 33);
         // 9 and 12 December are blank, although the days have their place.
         assert_eq!(shown[16].chars().skip(6).take(18).collect::<String>(), "     ██ ██    ██ █");
-        assert!(shown[20].starts_with("        9     11    13    15"), "{shown:#?}");
+        assert!(shown[20].starts_with("        9 Dec       13    15"), "{shown:#?}");
     }
 
     #[test]
@@ -702,9 +751,13 @@ mod tests {
                     let first =
                         shown.iter().filter(|l| l.ends_with(lang.t("first day", "hari pertama"))).count();
                     assert_eq!(first, count, "{w}x{h}: {shown:#?}");
-                    // There are no notes to open, and without a line nothing at all.
-                    assert_eq!(footer(&mut a, w, h).contains("Enter"), count > 0 && w == 60);
+                    assert!(!shown.iter().any(|l| l == lang.t("What happened", "Yang sudah terjadi")));
                 }
+                // All notes say what they are for as long as there are none.
+                a.resize(113, 33);
+                key(&mut a, KeyCode::Enter);
+                let shown = pane(&mut a, 113, 33);
+                assert!(shown[2].starts_with(lang.t("Nothing here yet. Load", "Belum ada apa-apa. Nanti")));
             }
         }
     }

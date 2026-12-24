@@ -2,6 +2,7 @@
 //! and events go in, `Effect`s come out, and the runtime carries them out. `input` has the keys.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -104,7 +105,7 @@ pub enum Event {
     CleanedInTerminal(Vec<(&'static str, Result<(), String>)>),
     /// How many commands of a change worked, and whether that was all of them.
     Applied(usize, Result<(), String>),
-    /// The id and name of the check that is under Known now, or no longer.
+    /// The id and name of the check that the user knows about now, or no longer.
     PutAside(&'static str, Result<String, String>),
     BroughtBack(&'static str, Result<String, String>),
     /// A command in the real terminal ended.
@@ -130,6 +131,10 @@ pub struct App {
     pub width: u16,
     pub height: u16,
     pub page: Page,
+    /// Time since the start, told by the runtime before every key and click.
+    pub clock: Duration,
+    /// When Enter was pressed the last time.
+    pub(super) last_enter: Option<Duration>,
     /// Something visible changed since the last frame.
     pub dirty: bool,
     /// What stood where on the last frame.
@@ -180,6 +185,8 @@ impl App {
             width: 0,
             height: 0,
             page: Page::Health,
+            clock: Duration::ZERO,
+            last_enter: None,
             dirty: true,
             drawn: Drawn::default(),
             data: Data::default(),
@@ -219,6 +226,15 @@ impl App {
         if (self.width, self.height) != (width, height) {
             (self.width, self.height) = (width, height);
             self.dirty = true;
+        }
+    }
+
+    /// This frame is on the screen now.
+    pub fn on_screen(&mut self, drawn: Drawn) {
+        (self.drawn, self.dirty) = (drawn, false);
+        let (now, hidden) = (self.clock, self.help || self.too_small());
+        if let Some(dialog) = self.dialog.as_mut().filter(|_| !hidden) {
+            dialog.shown(now);
         }
     }
 
@@ -443,8 +459,8 @@ impl App {
             }
             Event::PutAside(id, Ok(name)) => {
                 let text = lang.t(
-                    format!("{name} is under Known now. It comes back when it gets worse."),
-                    format!("{name} sekarang ada di Sudah tahu. Nanti muncul lagi kalau memburuk."),
+                    format!("{name} moved to the end of the list. It comes back when it gets worse."),
+                    format!("{name} pindah ke akhir daftar. Nanti naik lagi kalau memburuk."),
                 );
                 self.tell(Tone::Good, text, Some(Undo::PutAside(id)));
                 vec![Effect::Refresh]

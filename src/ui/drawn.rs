@@ -23,6 +23,8 @@ pub enum Click {
     Button {
         cancel: bool,
     },
+    /// Somewhere else on the question, where nothing happens. A click outside of it closes it.
+    Question,
 }
 
 /// What the wheel scrolls.

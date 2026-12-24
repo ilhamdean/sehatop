@@ -47,31 +47,35 @@ impl Hint {
     }
 
     fn width(&self) -> usize {
-        width(&self.key) + 1 + width(&self.label)
+        let label = if self.label.is_empty() { 0 } else { 1 + width(&self.label) };
+        width(&self.key) + label
     }
 }
 
 /// Put these into one line of `room` cells, together with the two that are always there. Narrow
-/// windows get smaller gaps first, then fewer hints: what is easiest to guess goes first, and the way
-/// back last.
+/// windows get smaller gaps first, then fewer hints: what is easiest to guess goes first, then the
+/// words after the question mark, and the way back last.
 fn fitting(mut hints: Vec<Hint>, room: usize, lang: Lang) -> (Vec<Hint>, u16) {
-    let fixed = [
-        Hint::new("?", KeyCode::Char('?'), lang.t("all keys", "semua tombol")),
-        Hint::new("q", KeyCode::Char('q'), lang.t("quit", "keluar")),
-    ];
+    let quit = Hint::new("q", KeyCode::Char('q'), lang.t("quit", "keluar"));
+    let help = |label| Hint::new("?", KeyCode::Char('?'), label);
+    let long = [help(lang.t("all keys", "semua tombol")), quit.clone()];
+    let short = [help(""), quit];
     loop {
-        let text: usize = hints.iter().chain(&fixed).map(Hint::width).sum();
-        let gaps = hints.len() + fixed.len() - 1;
-        let gap = (2..=4).rev().find(|gap| text + gaps * gap <= room);
-        if gap.is_some() || hints.is_empty() {
-            hints.extend(fixed);
-            return (hints, gap.unwrap_or(2) as u16);
-        }
         let easy = |key: &str| hints.iter().position(|hint| hint.key == key);
-        // A box in front of a line already asks for Space.
-        let guessed = easy("Tab").or(easy(ARROWS)).or(easy(lang.t("Space", "Spasi")));
+        let guessed = easy("Tab").or(easy(ARROWS));
+        for fixed in [Some(&long), guessed.is_none().then_some(&short)].into_iter().flatten() {
+            let text: usize = hints.iter().chain(fixed).map(Hint::width).sum();
+            let gaps = hints.len() + fixed.len() - 1;
+            if let Some(gap) = (2..=4).rev().find(|gap| text + gaps * gap <= room) {
+                hints.extend(fixed.iter().cloned());
+                return (hints, gap as u16);
+            }
+        }
         let last = hints.iter().rposition(|hint| hint.code != Some(KeyCode::Esc));
-        hints.remove(guessed.or(last).unwrap_or(0));
+        let Some(next) = guessed.or(last).or(hints.len().checked_sub(1)) else {
+            return (short.to_vec(), 2);
+        };
+        hints.remove(next);
     }
 }
 
@@ -79,8 +83,9 @@ pub fn draw(c: &mut Canvas, hints: Vec<Hint>) {
     let (hints, gap) = fitting(hints, c.width().into(), c.lang);
     let mut x = 0;
     for hint in hints {
-        let after = c.put(x, 0, &hint.key, c.theme.blue().add_modifier(Modifier::BOLD));
-        let end = c.put(after + 1, 0, &hint.label, c.theme.muted());
+        c.put(x, 0, &hint.key, c.theme.blue().add_modifier(Modifier::BOLD));
+        c.put(x + width(&hint.key) as u16 + 1, 0, &hint.label, c.theme.muted());
+        let end = x + hint.width() as u16;
         if let Some(code) = hint.code {
             c.click(x, 0, end - x, Click::Key(code));
         } else if hint.key == ARROWS {
@@ -131,9 +136,28 @@ mod tests {
                 let hints = vec![space.clone(), enter.clone(), Hint::back(lang)];
                 fitting(hints, room, lang).0.into_iter().map(|hint| hint.key).collect()
             };
-            assert_eq!(left(60), ["Enter", "Esc", "?", "q"]);
-            assert_eq!(left(40), ["Esc", "?", "q"]);
+            let tick = lang.t("Space", "Spasi");
+            assert_eq!(left(60), [tick, "Enter", "Esc", "?", "q"]);
+            assert_eq!(left(40), [tick, "Esc", "?", "q"]);
+            assert_eq!(left(28), ["Esc", "?", "q"]);
         }
+    }
+
+    #[test]
+    fn the_words_after_the_question_mark_go_before_a_key_that_does_something() {
+        let hints = || {
+            let space = Hint::new("Spasi", KeyCode::Char(' '), "centang");
+            let enter = Hint::new("Enter", KeyCode::Enter, "bersihkan");
+            vec![Hint::arrows("pilih"), space, enter, Hint::new("→", KeyCode::Right, "buka")]
+        };
+        let label = |room| {
+            let (hints, gap) = fitting(hints(), room, Id);
+            assert!(hints.iter().any(|hint| hint.key == "Spasi") && gap >= 2);
+            let used: usize = hints.iter().map(Hint::width).sum();
+            assert!(used + (hints.len() - 1) * usize::from(gap) <= room);
+            hints.into_iter().find(|hint| hint.key == "?").unwrap().label
+        };
+        assert_eq!([80, 53].map(label), ["semua tombol", ""]);
     }
 
     #[test]

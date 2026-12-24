@@ -69,13 +69,13 @@ fn rows(line: &Line, lang: Lang, room: u16, space: Option<usize>) -> Vec<Row<'_>
     }
     match &line.item.job {
         Some(Job { work: Work::Delete(_), .. }) => {
-            rows.extend([Row::Blank, Row::Title(lang.t("What will be deleted", "Yang akan dihapus"))]);
+            rows.extend([Row::Blank, Row::Title(lang.t("What this deletes", "Yang dihapus"))]);
             if line.item.size.is_none() {
                 rows.push(Row::Text(lang.t("measuring…", "menghitung…").into()));
             }
         }
         Some(job) => {
-            rows.extend([Row::Blank, Row::Title(lang.t("What will be run", "Yang akan dijalankan"))]);
+            rows.extend([Row::Blank, Row::Title(lang.t("What this runs", "Perintah yang dijalankan"))]);
             rows.extend(text(&job.shown).map(Row::Command));
             if matches!(job.work, Work::Terminal(_)) {
                 let password = lang.t("It asks for your password.", "Nanti diminta kata sandi.");
@@ -105,7 +105,7 @@ fn space(height: u16) -> usize {
 
 /// All rows of a line in this part of the window, for moving through them.
 pub fn list(line: &Line, lang: Lang, area: Rect) -> List {
-    List::text(rows(line, lang, area.width, None).len(), space(area.height))
+    List::text(space(area.height), rows(line, lang, area.width, None).len())
 }
 
 /// `alone` means that there is no list beside it.
@@ -114,10 +114,10 @@ pub fn draw(c: &mut Canvas, line: &Line, details: &Details, alone: bool) {
     let lang = c.lang;
     let space = space(c.height());
     let rows = rows(line, lang, c.width(), (!details.all).then_some(space));
-    let first = List::text(rows.len(), space).first(details.at);
+    let list = List::text(space, rows.len());
     let columns = Columns::new(&line.item.folders, lang);
     let (muted, plain, right) = (c.theme.muted(), Style::new(), c.width());
-    for (y, row) in (TOP..).zip(rows.iter().skip(first).take(space)) {
+    for (y, row) in (TOP..).zip(rows.iter().skip(list.first(details.at)).take(list.height())) {
         match row {
             Row::Blank => {}
             Row::Title(text) => c.title(y, text),
@@ -141,6 +141,7 @@ pub fn draw(c: &mut Canvas, line: &Line, details: &Details, alone: bool) {
             }
         }
     }
+    c.more(0, TOP + list.height() as u16, list.below(details.at));
 }
 
 /// Beside the list the name is enough; a page of its own also has the box.
@@ -242,7 +243,7 @@ pub fn disk_bar(c: &mut Canvas, y: u16, disk: Space, freed: u64) {
 mod tests {
     use super::super::app::{App, Event};
     use super::super::fixtures::{
-        app, bar, click, footer, item, items, key, keys, mouse, page, pane, render,
+        app, bar, click, footer, item, items, key, keys, more, mouse, page, pane, render,
     };
     use super::super::theme::Theme;
     use super::*;
@@ -290,7 +291,7 @@ mod tests {
             "Rust build output                         21.0 GB
 Files that Rust makes while building.
 
-What will be deleted
+What this deletes
 ~/code/project-1/target                    2.0 GB
 ~/code/project-2/target                    1.9 GB
 ~/code/project-3/target                    1.8 GB
@@ -322,15 +323,18 @@ Your disk
                 let mut a = opened(lang, vec![rust(40), item("go", Some(5), true)]);
                 a.resize(w, h);
                 key(&mut a, KeyCode::Right);
-                let keys = footer(&mut a, w, h);
-                assert!(keys.contains(lang.t("↓ scroll", "↓ gulir")) && keys.contains("Esc"), "{keys}");
+                assert!(footer(&mut a, w, h).contains("Esc"));
                 let title = lang.t("Your disk", "Disk kamu");
                 let disk = |shown: &[String]| shown.iter().position(|row| row == title);
                 let first = disk(&pane(&mut a, w, h));
-                let mut seen = String::new();
+                let (mut seen, mut left) = (String::new(), usize::MAX);
                 for _ in 0..50 {
                     let shown = pane(&mut a, w, h);
                     assert_eq!(disk(&shown), first, "{shown:#?}");
+                    // Every step says how much is still below, until nothing is.
+                    let below = more(&shown).unwrap_or(0);
+                    assert!(below + 1 == left || left == usize::MAX || (below, left) == (0, 0), "{shown:#?}");
+                    left = below;
                     assert!(shown[0].contains("Rust build output"), "the title stays as well");
                     seen += &(shown.join("\n") + "\n");
                     key(&mut a, KeyCode::Down);
@@ -338,7 +342,7 @@ Your disk
                 for i in 1..=40 {
                     assert!(seen.contains(&format!("~/code/project-{i}/target ")), "{w}x{h}: {i}\n{seen}");
                 }
-                assert!(!seen.contains(lang.t("smaller", "lebih kecil")), "{seen}");
+                assert!(left == 0 && !seen.contains(lang.t("smaller", "lebih kecil")), "{seen}");
                 key(&mut a, KeyCode::Esc);
                 assert!(!a.cleanup.in_pane());
                 assert!(!footer(&mut a, w, h).contains("Esc"));
@@ -383,7 +387,7 @@ Your disk
                 assert!(a.dialog.is_none() && a.cleanup.in_pane(), "one step back at a time");
                 key(&mut a, back);
                 assert!(!a.cleanup.in_pane());
-                assert!(page(&mut a, w, h).iter().any(|row| row.contains("Safe to clean")));
+                assert!(page(&mut a, w, h).iter().any(|row| row.contains("sehatop can clean these")));
             }
         }
         // A window that gets wider or narrower keeps what is open.
@@ -391,7 +395,7 @@ Your disk
         a.resize(80, 24);
         key(&mut a, KeyCode::Right);
         assert!(page(&mut a, 80, 24)[0].starts_with("■  Rust build output"));
-        assert!(page(&mut a, 100, 28).iter().any(|row| row == "Safe to clean"));
+        assert!(page(&mut a, 100, 28).iter().any(|row| row == "sehatop can clean these"));
         assert!(page(&mut a, 80, 24)[0].starts_with("■  Rust build output"));
     }
 
@@ -448,7 +452,7 @@ Your disk
         keys(&mut a, KeyCode::Down, 3);
         let shown = pane(&mut a, 100, 28);
         assert_eq!(shown[0], "System logs                                5.4 GB");
-        let from = shown.iter().position(|row| row == "What will be run").unwrap();
+        let from = shown.iter().position(|row| row == "What this runs").unwrap();
         assert_eq!(
             shown[from + 1..from + 3],
             ["sudo journalctl --vacuum-size=200M", "It asks for your password."]

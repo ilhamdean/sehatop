@@ -12,6 +12,7 @@ use ratatui::crossterm::event as input;
 use serde_json::Value;
 
 use super::app::{App, Effect, Event};
+use super::drawn::Drawn;
 use super::frame::draw;
 use super::terminal::{Screen, read_visibly, restore, run_visibly, say, wait_for_enter};
 use super::test_run::STRESS_SECONDS;
@@ -50,7 +51,8 @@ pub fn run(lang: Lang) -> io::Result<()> {
     let (tx, rx) = channel();
     let app = App::new(lang, theme, Vec::new());
     let (known, test) = (Known::default(), Arc::default());
-    let mut runtime = Runtime { app, screen, jobs: jobs.clone(), lang, tx, rx, test, known };
+    let start = Instant::now();
+    let mut runtime = Runtime { app, start, screen, jobs: jobs.clone(), lang, tx, rx, test, known };
     let result = runtime.run();
     let Runtime { app, screen, rx, .. } = runtime;
     drop(screen);
@@ -161,6 +163,7 @@ fn watch_signals(jobs: Jobs, lent: Arc<AtomicBool>) -> io::Result<()> {
 
 struct Runtime {
     app: App,
+    start: Instant,
     screen: Screen,
     jobs: Jobs,
     lang: Lang,
@@ -194,13 +197,15 @@ impl Runtime {
 
     fn draw(&mut self) -> io::Result<()> {
         let app = &mut self.app;
+        let mut drawn = Drawn::default();
         self.screen.terminal.draw(|frame| {
             // Asking the terminal again could give another size than the one this frame has.
             let size = frame.area();
             app.resize(size.width, size.height);
-            app.drawn = draw(app, frame);
+            drawn = draw(app, frame);
         })?;
-        app.dirty = false;
+        app.clock = self.start.elapsed();
+        app.on_screen(drawn);
         Ok(())
     }
 
@@ -208,7 +213,9 @@ impl Runtime {
     fn keys(&mut self, mut wait: Duration) -> io::Result<Vec<Effect>> {
         let mut effects = Vec::new();
         while input::poll(wait)? {
-            match input::read()? {
+            let event = input::read()?;
+            self.app.clock = self.start.elapsed();
+            match event {
                 input::Event::Key(key) => effects.extend(self.app.on_key(key)),
                 input::Event::Mouse(mouse) => effects.extend(self.app.on_mouse(mouse)),
                 input::Event::Resize(..) => self.app.dirty = true,

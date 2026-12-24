@@ -264,7 +264,7 @@ mod tests {
                 a.set_checks(known.clone(), String::new());
                 assert_eq!(selected(&a), ("battery", Level::Known));
                 assert!(a.in_pane());
-                assert!(bar(&mut a, w, h).starts_with("✓ Battery is under Known now."));
+                assert!(bar(&mut a, w, h).starts_with("✓ Battery moved to the end of the list."));
 
                 let index = last(&a);
                 assert_eq!(way(&mut a, index), [Effect::BringBack("battery")]);

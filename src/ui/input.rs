@@ -1,6 +1,8 @@
 //! Keys and the mouse. The same keys do the same on every page, and a click does what the key for
 //! it does.
 
+use std::time::Duration;
+
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -17,6 +19,9 @@ use super::scroll::At;
 
 /// Rows for one step of the wheel.
 const WHEEL: isize = 3;
+
+/// Nobody presses a key twice in this time, but a key that is held down repeats faster.
+const REPEAT: Duration = Duration::from_millis(150);
 
 /// `h`, `j`, `k` and `l` are the arrows for those who are used to them.
 fn plain(code: KeyCode) -> KeyCode {
@@ -35,6 +40,7 @@ impl App {
             return Vec::new();
         }
         self.dirty = true;
+        let repeated = self.is_repeated(&key);
         let held =
             key.modifiers.intersection(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
         if (key.code, held) == (KeyCode::Char('c'), KeyModifiers::CONTROL) {
@@ -58,7 +64,7 @@ impl App {
             return Vec::new();
         }
         if self.dialog.is_some() {
-            return self.dialog_key(code);
+            return self.dialog_key(code, repeated);
         }
         if self.testing() {
             return self.test_key(code);
@@ -77,6 +83,12 @@ impl App {
                 }
             },
         }
+    }
+
+    /// Is this Enter held down? Few terminals say so.
+    fn is_repeated(&mut self, key: &KeyEvent) -> bool {
+        let last = if key.code == KeyCode::Enter { self.last_enter.replace(self.clock) } else { None };
+        key.kind == KeyEventKind::Repeat || last.is_some_and(|last| self.clock.saturating_sub(last) < REPEAT)
     }
 
     /// The user did something, so a remark about the last key is over. A result stays until it is
@@ -192,7 +204,32 @@ impl App {
         }
     }
 
-    fn dialog_key(&mut self, code: KeyCode) -> Vec<Effect> {
+    /// Keys that wait together arrive before the next frame, and Enter may still be held down from
+    /// opening the question. Both must not answer it.
+    fn dialog_key(&mut self, code: KeyCode, repeated: bool) -> Vec<Effect> {
+        let Some(dialog) = self.dialog.as_ref().filter(|dialog| dialog.was_shown()) else {
+            return Vec::new();
+        };
+        if code == KeyCode::Enter && (repeated || !dialog.settled(self.clock)) {
+            return Vec::new();
+        }
+        self.answer(code)
+    }
+
+    fn click_question(&mut self, x: u16, y: u16) -> Vec<Effect> {
+        if !self.dialog.as_ref().is_some_and(|dialog| dialog.settled(self.clock)) {
+            return Vec::new();
+        }
+        let confirmed = match self.drawn.click_at(x, y) {
+            Some(Click::Question) => return Vec::new(),
+            click => click == Some(Click::Button { cancel: false }),
+        };
+        self.dirty = true;
+        let dialog = self.dialog.take().filter(|_| confirmed);
+        dialog.map_or(Vec::new(), |dialog| self.confirmed(dialog.confirm))
+    }
+
+    fn answer(&mut self, code: KeyCode) -> Vec<Effect> {
         let Some(dialog) = &mut self.dialog else { return Vec::new() };
         match dialog.on_key(code, self.width, self.height) {
             Answer::Open => return Vec::new(),
@@ -241,16 +278,13 @@ impl App {
             (self.help, self.dirty) = (false, true);
             return Vec::new();
         }
+        if self.dialog.is_some() {
+            return self.click_question(x, y);
+        }
         let Some(click) = self.drawn.click_at(x, y) else { return Vec::new() };
         self.dirty = true;
         match click {
             Click::Key(code) => return self.on_key(code.into()),
-            Click::Button { cancel } => {
-                if let Some(dialog) = &mut self.dialog {
-                    dialog.choose(cancel);
-                }
-                return self.dialog_key(KeyCode::Enter);
-            }
             // The keys for these wait until the test is over, too.
             _ if self.testing() => return Vec::new(),
             _ => {}
@@ -468,6 +502,82 @@ mod tests {
         assert!(key(&mut a, KeyCode::Enter).is_empty() && a.dialog.is_some());
     }
 
+    /// Everything that asks before it runs something, with the question just opened by Enter.
+    fn questions() -> Vec<App> {
+        let mut cleaning = searched(100, 28);
+        press(&mut cleaning, KeyCode::Enter, KeyModifiers::NONE);
+        let mut all = vec![cleaning];
+        // A load test, a command in the terminal, reading the SSD, and an update of sehatop.
+        for (id, action) in [("cooling", 3), ("boot", 0), ("ssd", 1), ("updates", 1)] {
+            let mut a = full(100, 28);
+            open(&mut a, id);
+            keys(&mut a, KeyCode::Down, action);
+            press(&mut a, KeyCode::Enter, KeyModifiers::NONE);
+            all.push(a);
+        }
+        for a in &all {
+            assert!(a.dialog.is_some());
+        }
+        all
+    }
+
+    /// Enter arrives this much later, and nobody has drawn anything in between.
+    fn enter_after(a: &mut App, ms: u64) -> Vec<Effect> {
+        a.clock += Duration::from_millis(ms);
+        press(a, KeyCode::Enter, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn nothing_answers_a_question_before_it_was_on_the_screen() {
+        for mut a in questions() {
+            // However long the first frame takes.
+            assert!(enter_after(&mut a, 5).is_empty() && enter_after(&mut a, 5000).is_empty());
+            for code in [KeyCode::Tab, KeyCode::Left, KeyCode::Esc] {
+                assert!(press(&mut a, code, KeyModifiers::NONE).is_empty());
+            }
+            // Neither the list of keys nor a window that is too small shows it.
+            a.help = true;
+            render(&mut a, 100, 28);
+            a.help = false;
+            render(&mut a, 30, 8);
+            a.resize(100, 28);
+            assert!(enter_after(&mut a, 5000).is_empty() && a.dialog.is_some());
+
+            // The second Enter of two quick ones comes too early even now.
+            render(&mut a, 100, 28);
+            assert!(enter_after(&mut a, 200).is_empty() && a.dialog.is_some());
+            // The question still starts where it did, and one that is meant for it works.
+            assert_eq!(enter_after(&mut a, 600).len(), 1);
+            assert!(a.dialog.is_none());
+        }
+    }
+
+    #[test]
+    fn an_enter_that_is_held_down_never_confirms() {
+        for mut a in questions() {
+            render(&mut a, 100, 28);
+            assert!(enter_after(&mut a, 500).is_empty());
+            for _ in 0..100 {
+                assert!(enter_after(&mut a, 33).is_empty() && a.dialog.is_some());
+                render(&mut a, 100, 28);
+            }
+            // Some terminals say so themselves.
+            let mut held = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            held.kind = KeyEventKind::Repeat;
+            a.clock += Duration::from_secs(5);
+            assert!(a.on_key(held).is_empty() && a.dialog.is_some());
+            assert_eq!(enter_after(&mut a, 400).len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_question_can_be_closed_as_soon_as_it_is_there() {
+        for mut a in questions() {
+            render(&mut a, 100, 28);
+            assert!(press(&mut a, KeyCode::Esc, KeyModifiers::NONE).is_empty() && a.dialog.is_none());
+        }
+    }
+
     #[test]
     fn the_place_survives_a_change_of_the_window() {
         let mut a = with_checks(app(En), checks());
@@ -558,6 +668,42 @@ mod tests {
             click(&mut a, Click::Key(KeyCode::Char('?')));
             assert!(a.help);
         }
+    }
+
+    #[test]
+    fn a_click_beside_a_question_closes_it_and_one_inside_does_not() {
+        let corner = (0, 27);
+        for mut a in questions() {
+            render(&mut a, 100, 28);
+            let ok = a.drawn.place(Click::Button { cancel: false }).unwrap();
+            // Its title is two rows above the first text, and right of both buttons nothing happens.
+            for place in [(ok.x + 8, ok.y - 2), (ok.x + 40, ok.y), (ok.x - 3, ok.y)] {
+                assert!(mouse(&mut a, LEFT, place).is_empty() && a.dialog.is_some(), "{place:?}");
+            }
+            assert!(mouse(&mut a, LEFT, corner).is_empty() && a.dialog.is_none());
+        }
+        // Only the question goes. What was clicked on behind it doesn't happen.
+        let mut a = searched(100, 28);
+        key(&mut a, KeyCode::Enter);
+        render(&mut a, 100, 28);
+        assert!(mouse(&mut a, LEFT, (6, 2)).is_empty());
+        assert!(a.dialog.is_none() && a.page == Page::CleanUp);
+    }
+
+    #[test]
+    fn a_double_click_opens_a_question_and_does_not_answer_it() {
+        let mut a = searched(100, 28);
+        render(&mut a, 100, 28);
+        let enter = a.drawn.place(Click::Key(KeyCode::Enter)).unwrap();
+        mouse(&mut a, LEFT, enter.into());
+        render(&mut a, 100, 28);
+        a.clock += Duration::from_millis(200);
+        let ok = a.drawn.place(Click::Button { cancel: false }).unwrap();
+        for at in [enter, ok] {
+            let event = MouseEvent { kind: LEFT, column: at.x, row: at.y, modifiers: KeyModifiers::NONE };
+            assert!(a.on_mouse(event).is_empty() && a.dialog.is_some());
+        }
+        assert_eq!(mouse(&mut a, LEFT, ok.into()).len(), 1);
     }
 
     #[test]
@@ -687,7 +833,7 @@ mod tests {
         a.set_history(trends(), String::new(), many);
         a.go(Page::History);
         // The first one opens the selected line.
-        keys(&mut a, KeyCode::Right, 2);
+        keys(&mut a, KeyCode::Enter, 2);
         let top = page(&mut a, 60, 16);
         mouse(&mut a, MouseEventKind::ScrollDown, (10, 8));
         assert_eq!(page(&mut a, 60, 16)[2], top[5]);

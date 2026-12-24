@@ -384,13 +384,7 @@ impl CleanUp {
             hints.push(Hint::new("Enter", KeyCode::Enter, lang.t("go on", "lanjutkan")));
         }
         if self.in_pane() {
-            let scroll = lang.t("scroll", "gulir");
-            // A narrow footer drops the arrows first, but nothing else says that there is more.
-            let hint = || match layout.split {
-                Some(_) => Hint::arrows(scroll),
-                None => Hint::new("↓", KeyCode::Down, scroll),
-            };
-            hints.extend(more.then(hint));
+            hints.extend(more.then(|| Hint::arrows(lang.t("scroll", "gulir"))));
         } else if !self.lines.is_empty() {
             hints.push(Hint::arrows(lang.t("select", "pilih")));
         }
@@ -424,7 +418,8 @@ impl CleanUp {
         let items = self.chosen();
         let size = lang.size(self.total());
         // Only lines that rebuild themselves are ticked from the start.
-        let mut text = if items.iter().all(|i| i.ticked) {
+        let all_come_back = items.iter().all(|item| item.ticked);
+        let mut text = if all_come_back {
             lang.t(
                 "All of it can be rebuilt. Your project files stay as they are.",
                 "Semuanya bisa dibuat lagi. File proyekmu tidak disentuh.",
@@ -452,7 +447,10 @@ impl CleanUp {
             }
         }
         let title = lang.t(format!("Clean {size}?"), format!("Bersihkan {size}?"));
-        Dialog::new(title, text, lang.t("Clean", "Bersihkan"), Confirm::Clean(keys)).list(rows, folders)
+        let dialog = Dialog::new(title, text, lang.t("Clean", "Bersihkan"), Confirm::Clean(keys));
+        let dialog = dialog.list(rows, folders);
+        // One Enter too many must not cost anything that is gone for good.
+        if all_come_back { dialog } else { dialog.careful() }
     }
 
     /// Clean the lines the user agreed to. Nothing happens while a run is going on.
@@ -617,7 +615,7 @@ impl CleanUp {
                 rows.push(Row::Title(if line.listed {
                     lang.t("Check these yourself", "Cek sendiri dulu")
                 } else {
-                    lang.t("Safe to clean", "Aman dibersihkan")
+                    lang.t("sehatop can clean these", "Bisa dibersihkan di sini")
                 }));
                 group = Some(line.listed);
             }
@@ -647,8 +645,9 @@ impl CleanUp {
         }
         let rows = self.rows(c.lang);
         let at = self.selected.at(&self.keys());
-        let first = list(&rows, c.height().saturating_sub(top)).first(at);
-        for (y, row) in (top..c.height()).zip(rows.iter().skip(first)) {
+        let list = list(&rows, c.height().saturating_sub(top));
+        c.more(NAME, top + list.height() as u16, list.below(at));
+        for (y, row) in (top..).zip(rows.iter().skip(list.first(at)).take(list.height())) {
             match row {
                 Row::Blank => {}
                 Row::Title(text) => c.title(y, text),
@@ -781,7 +780,7 @@ fn draw_line(c: &mut Canvas, y: u16, line: &Line, selected: bool, alone: bool) {
 
 fn list(rows: &[Row], height: u16) -> List {
     let lines = rows.iter().enumerate().filter(|(_, row)| matches!(row, Row::Line(..)));
-    List::new(rows.len(), height.into(), lines.map(|(y, _)| y..y + 1).collect())
+    List::within(height.into(), rows.len(), lines.map(|(y, _)| y..y + 1).collect())
 }
 
 #[cfg(test)]
@@ -846,8 +845,8 @@ mod tests {
 
     28.6 GB will be freed    measuring…       Rust build output                         14.1 GB
                                               Made again when it is needed.
-    Safe to clean
-  ▌ ■  Rust build output        14.1 GB       What will be run
+    sehatop can clean these
+  ▌ ■  Rust build output        14.1 GB       What this runs
     ■  Docker build cache       10.7 GB       delete the target folder
     □  Docker images             8.4 GB
     □  System logs               5.4 GB
@@ -880,11 +879,11 @@ mod tests {
     ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     109 GB free now                                     138 GB after cleaning
 
-    Safe to clean
+    sehatop can clean these
   ▌ ■  Rust build output    Rebuilt on the next build                 14.1 GB
     ■  Docker build cache   Rebuilt on the next build                 10.7 GB
     □  Docker images        Gone until downloaded or built again       8.4 GB
-    □  System logs          Old logs are gone for good                 5.4 GB
+    □  System logs          Gone for good                              5.4 GB
     ■  Go build cache       Rebuilt automatically                      3.8 GB
 
     Check these yourself
@@ -946,8 +945,24 @@ mod tests {
         assert!(line("Clean 34.0 GB?").is_some() && line("This can't be undone.").is_some(), "{shown:#?}");
         assert!(line("All of it can be rebuilt").is_none());
         let logs = line("System logs         sudo journalctl --vacuum-size=200M").unwrap();
-        assert!(shown[logs + 1].contains("│                      Old logs are gone for good"), "{shown:#?}");
+        assert!(shown[logs + 1].contains("│                      Gone for good"), "{shown:#?}");
         assert!(line("This can't be undone. It asks for your password.").is_some());
+    }
+
+    #[test]
+    fn the_question_starts_on_cancel_when_something_is_gone_for_good() {
+        // Docker images and system logs. The other lines rebuild themselves.
+        for (line, careful) in [(2, true), (3, true), (4, false)] {
+            let mut a = opened(En, items());
+            keys(&mut a, KeyCode::Down, line);
+            if careful {
+                key(&mut a, KeyCode::Char(' '));
+            }
+            key(&mut a, KeyCode::Enter);
+            let effects = key(&mut a, KeyCode::Enter);
+            assert_eq!((effects.is_empty(), a.cleanup.cleaning()), (careful, !careful), "line {line}");
+            assert!(a.dialog.is_none());
+        }
     }
 
     #[test]
@@ -988,8 +1003,8 @@ mod tests {
         key(&mut a, KeyCode::Enter);
         for (w, h) in [(60, 16), (80, 24)] {
             let page = lines(&render(&mut a, w, h)).join("\n");
-            assert!(page.contains("Old logs are gone for good   "), "{page}");
-            assert!(page.contains("more lines below") && !page.contains("/srv/project-30/"), "{page}");
+            assert!(page.contains("  Gone for good   "), "{page}");
+            assert!(page.contains("more lines   ") && !page.contains("/srv/project-30/"), "{page}");
         }
     }
 
@@ -1079,7 +1094,7 @@ mod tests {
         send(&mut a, item("rust", None, true));
         send(&mut a, item("pip", None, false));
         send(&mut a, item("pip", Some(0), false));
-        assert_eq!(names(&mut a)[..7], ["e", "rust", "go", "npm", "", "ck", "steam"]);
+        assert_eq!(names(&mut a)[..7], ["atop", "rust", "go", "npm", "", "ck", "steam"]);
 
         key(&mut a, KeyCode::Down);
         let before = names(&mut a);
@@ -1093,7 +1108,7 @@ mod tests {
         send(&mut a, look("flatpak", Some(5)));
         send(&mut a, item("pnpm", Some(5), true));
         let shown = names(&mut a);
-        assert_eq!(shown[..9], ["e", "rust", "go", "npm", "docker-build", "pnpm", "", "ck", "flatpak"]);
+        assert_eq!(shown[..9], ["atop", "rust", "go", "npm", "docker-build", "pnpm", "", "ck", "flatpak"]);
         // A line that turns out to be one for the user stays where it is as well.
         send(&mut a, look("npm", Some(8)));
         a.on_event(Event::Scan(ScanEvent::Done));
@@ -1113,13 +1128,13 @@ mod tests {
         let shown = names(&mut a);
         assert_eq!(shown[..6], before[..6], "{shown:?}");
         // The new lines are below, and the one that can be cleaned has its title again.
-        assert_eq!(shown[6..9], ["flatpak", "", "e"], "{shown:?}");
+        assert_eq!(shown[6..9], ["flatpak", "", "atop"], "{shown:?}");
         assert_eq!(shown[9], "go");
         // The next search puts everything into its place.
         key(&mut a, KeyCode::Home);
         a.on_event(Event::Scan(ScanEvent::Done));
         key(&mut a, KeyCode::Char('r'));
-        assert_eq!(names(&mut a)[..8], ["e", "rust", "go", "", "ck", "flatpak", "steam", "models"]);
+        assert_eq!(names(&mut a)[..8], ["atop", "rust", "go", "", "ck", "flatpak", "steam", "models"]);
     }
 
     #[test]
@@ -1131,7 +1146,7 @@ mod tests {
         key(&mut a, KeyCode::Char(' '));
         keys(&mut a, KeyCode::Down, 2);
         assert!(key(&mut a, KeyCode::Char('r')).contains(&Effect::Scan));
-        assert_eq!(names(&mut a)[..4], ["e", "rust", "go", "npm"]);
+        assert_eq!(names(&mut a)[..4], ["atop", "rust", "go", "npm"]);
         assert!(row(&mut a, "go").ends_with("measuring…"));
         for item in list().into_iter().filter(|i| i.key != "go") {
             send(&mut a, item);
@@ -1140,7 +1155,7 @@ mod tests {
         assert!(row(&mut a, "rust").starts_with('□'), "unticked by the user");
         assert!(row(&mut a, "go").ends_with("empty"));
         key(&mut a, KeyCode::Char('r'));
-        assert_eq!(names(&mut a)[..4], ["e", "rust", "npm", ""]);
+        assert_eq!(names(&mut a)[..4], ["atop", "rust", "npm", ""]);
     }
 
     #[test]
@@ -1192,6 +1207,8 @@ mod tests {
         keys(&mut a, KeyCode::Down, 3);
         key(&mut a, KeyCode::Char(' '));
         key(&mut a, KeyCode::Enter);
+        // The question starts on "Cancel".
+        key(&mut a, KeyCode::Left);
         let effects = key(&mut a, KeyCode::Enter);
         (a, effects)
     }
@@ -1532,7 +1549,10 @@ mod tests {
                 }
                 key(&mut a, KeyCode::Home);
                 let shown = fixtures::page(&mut a, w, h);
-                assert!(shown[..5].iter().any(|l| l.starts_with(lang.t("Safe", "Aman"))), "{shown:#?}");
+                assert!(
+                    shown[..5].iter().any(|l| l.starts_with(lang.t("sehatop can", "Bisa dibersihkan"))),
+                    "{shown:#?}"
+                );
                 // Name and size have a gap between them beside the pane as well.
                 let names = shown.iter().filter(|l| l.contains("Docker build cache"));
                 names.for_each(|l| {

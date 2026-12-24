@@ -40,19 +40,36 @@ impl At {
 
 pub struct List {
     total: usize,
+    /// Rows in view.
     height: usize,
     /// Rows of the lines that can be selected.
     lines: Vec<Range<usize>>,
 }
 
 impl List {
-    pub fn new(total: usize, height: usize, lines: Vec<Range<usize>>) -> List {
+    fn new(total: usize, height: usize, lines: Vec<Range<usize>>) -> List {
         List { total, height, lines }
     }
 
+    /// A list in a part of the window with this many rows. When it is taller, the last one of them
+    /// says how much is below, and stays free at the end, so that nothing moves.
+    pub fn within(room: usize, total: usize, lines: Vec<Range<usize>>) -> List {
+        List::new(total, if total > room { room.saturating_sub(1) } else { room }, lines)
+    }
+
     /// Only to read: nothing in it can be selected.
-    pub fn text(total: usize, height: usize) -> List {
-        List::new(total, height, Vec::new())
+    pub fn text(room: usize, total: usize) -> List {
+        List::within(room, total, Vec::new())
+    }
+
+    /// How many rows are in view.
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// How many are below them.
+    pub fn below(&self, at: At) -> usize {
+        self.last() - self.first(at)
     }
 
     fn last(&self) -> usize {
@@ -210,11 +227,26 @@ mod tests {
 
     #[test]
     fn a_list_without_selectable_lines_only_scrolls() {
-        let text = List::text(14, 10);
+        let text = List::text(11, 14);
         assert_eq!(walk(&text, KeyCode::Down, At::top()).len(), 5);
         assert_eq!(text.first(text.step(KeyCode::End, At::top())), 4);
         assert_eq!(text.first(text.step(KeyCode::Up, At::top())), 0);
         assert!(text.scrolls() && !List::text(10, 10).scrolls());
+    }
+
+    #[test]
+    fn the_last_row_of_the_window_says_how_much_is_below() {
+        let text = List::text(10, 14);
+        assert_eq!((text.height(), text.below(At::top())), (9, 5));
+        let below: Vec<_> = (0..6)
+            .scan(At::top(), |at, _| {
+                *at = text.step(KeyCode::Down, *at);
+                Some(text.below(*at))
+            })
+            .collect();
+        assert_eq!(below, [4, 3, 2, 1, 0, 0]);
+        // Everything fits, so every row is there for it.
+        assert_eq!((List::text(14, 14).height(), List::text(14, 14).below(At::top())), (14, 0));
     }
 
     #[test]
