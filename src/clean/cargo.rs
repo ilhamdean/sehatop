@@ -1,4 +1,4 @@
-//! Finding the `target` folders Cargo built into.
+//! One walk through the user's projects, and the `target` folders Cargo built into.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -48,11 +48,24 @@ pub(super) fn dev_roots(setting: Option<&OsStr>, home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Every build folder below these roots, each real folder once, as a path without symlinks.
-/// Symlinks are never followed and never returned: several checkouts may share one build folder
-/// through them.
-pub(super) fn find_targets(roots: &[PathBuf], cancel: &AtomicBool) -> Vec<PathBuf> {
-    let mut found = Vec::new();
+/// What the walk found, as paths without symlinks above the last name, each real folder once.
+#[derive(Debug, Default)]
+pub(super) struct Found {
+    /// The folders Cargo built into.
+    pub targets: Vec<PathBuf>,
+    /// Every `node_modules`, whether it may go or not.
+    pub modules: Vec<PathBuf>,
+    /// Every `.next` and `.nuxt`.
+    pub web: Vec<PathBuf>,
+    /// `node_modules` that are symlinks. Never something to delete, but they say who else uses the
+    /// real folder.
+    pub links: Vec<PathBuf>,
+}
+
+/// Search below these roots, reading every folder once. Symlinks are never followed: several
+/// checkouts may share one build folder through them.
+pub(super) fn find(roots: &[PathBuf], cancel: &AtomicBool) -> Found {
+    let mut found = Found::default();
     let mut seen = HashSet::new();
     for root in roots {
         let Ok(root) = root.canonicalize() else { continue };
@@ -68,26 +81,39 @@ pub(super) fn find_targets(roots: &[PathBuf], cancel: &AtomicBool) -> Vec<PathBu
                 && meta.dev() == top.dev()
                 && seen.insert((meta.dev(), meta.ino()))
             {
-                found.push(target);
+                found.targets.push(target);
             }
-            if depth < MAX_DEPTH {
-                open.extend(subfolders(&folder, top.dev()).map(|f| (f, depth + 1)));
+            for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                let list = match name.to_str() {
+                    Some("node_modules") => Some(&mut found.modules),
+                    Some(".next" | ".nuxt") => Some(&mut found.web),
+                    _ if depth == MAX_DEPTH || is_skipped(&name) => continue,
+                    _ => None,
+                };
+                // The metadata is that of a symlink itself, so a link is no folder here.
+                let Ok(meta) = entry.metadata() else { continue };
+                if meta.is_symlink() && name == "node_modules" {
+                    found.links.push(entry.path());
+                }
+                // Another disk or a network folder mounted below is left alone.
+                if !meta.is_dir() || meta.dev() != top.dev() {
+                    continue;
+                }
+                match list {
+                    Some(list) if seen.insert((meta.dev(), meta.ino())) => list.push(entry.path()),
+                    Some(_) => {}
+                    None => open.push((entry.path(), depth + 1)),
+                }
             }
         }
     }
     found
 }
 
-/// Folders worth searching. Another disk or a network folder mounted below is left alone.
-fn subfolders(folder: &Path, disk: u64) -> impl Iterator<Item = PathBuf> {
-    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-    entries.filter_map(move |entry| {
-        let name = entry.file_name();
-        let skip = SKIP.iter().any(|s| name == *s) || name.as_encoded_bytes().starts_with(b".");
-        // The metadata is that of a symlink itself, so a link is no folder here.
-        let real = !skip && entry.metadata().is_ok_and(|m| m.is_dir() && m.dev() == disk);
-        real.then(|| entry.path())
-    })
+/// Folders the walk doesn't go into.
+pub(super) fn is_skipped(name: &OsStr) -> bool {
+    SKIP.iter().any(|s| name == *s) || name.as_encoded_bytes().starts_with(b".")
 }
 
 /// Is this a real folder that Cargo built into? A folder that is only called "target" is not, and
@@ -133,7 +159,7 @@ mod tests {
 
     fn find(roots: &[&Path]) -> Vec<PathBuf> {
         let roots: Vec<PathBuf> = roots.iter().map(|r| r.to_path_buf()).collect();
-        let mut found = find_targets(&roots, &AtomicBool::new(false));
+        let mut found = super::find(&roots, &AtomicBool::new(false)).targets;
         found.sort();
         found
     }

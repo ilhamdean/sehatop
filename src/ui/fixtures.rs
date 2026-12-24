@@ -160,7 +160,16 @@ fn cooling_detail() -> Detail {
 /// A line that `true` would clean, named after its key.
 pub fn item(key: &'static str, size: Option<u64>, ticked: bool) -> Item {
     let job = Job { shown: "true".into(), work: Work::Command(vec!["true".into()]) };
-    Item { key, name: key.into(), note: "Rebuilt automatically".into(), size, job: Some(job), ticked }
+    Item {
+        key,
+        name: key.into(),
+        note: "Rebuilt automatically".into(),
+        about: "Made again when it is needed.".into(),
+        size,
+        job: Some(job),
+        ticked,
+        folders: Vec::new(),
+    }
 }
 
 pub fn items() -> Vec<Item> {
@@ -171,15 +180,13 @@ pub fn items() -> Vec<Item> {
             false => Work::Command(vec!["true".into()]),
         };
         let job = Some(Job { shown: shown.into(), work });
-        Item { key, name: name.into(), note: note.into(), size, job, ticked }
+        Item { name: name.into(), note: note.into(), job, ..item(key, size, ticked) }
     };
     let look = |key, name: &str, note: &str, size| Item {
-        key,
         name: name.into(),
         note: note.into(),
-        size,
         job: None,
-        ticked: false,
+        ..item(key, size, false)
     };
     let rebuilt = "Rebuilt on the next build";
     vec![
