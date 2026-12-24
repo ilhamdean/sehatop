@@ -8,7 +8,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, Mo
 use ratatui::layout::Rect;
 use serde_json::json;
 
-use super::app::{App, Effect, Page};
+use super::app::{App, Effect};
 use super::drawn::Click;
 use super::frame::draw;
 use super::layout::{Focus, Layout};
@@ -91,10 +91,10 @@ fn part(app: &mut App, width: u16, height: u16, area: fn(&Layout) -> Rect) -> Ve
 
 /// Everything between header and footer, or the list when a pane stands beside it.
 pub fn page(app: &mut App, width: u16, height: u16) -> Vec<String> {
-    part(app, width, height, if app.page == Page::CleanUp { |layout| layout.page } else { Layout::list })
+    part(app, width, height, Layout::list)
 }
 
-/// The details of the selected check, in the pane or as a page.
+/// The details of the selected line, in the pane or as a page.
 pub fn pane(app: &mut App, width: u16, height: u16) -> Vec<String> {
     part(app, width, height, Layout::pane)
 }

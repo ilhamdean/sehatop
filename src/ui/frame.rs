@@ -44,6 +44,7 @@ pub fn draw(app: &App, frame: &mut Frame) -> Drawn {
 }
 
 fn draw_page(app: &App, layout: &Layout, c: &mut Canvas) {
+    let disk = app.data.disk.as_ref().and_then(|d| d.root);
     match (app.page, &layout.split) {
         (Page::Health, Some(split)) => {
             health::draw(app, &mut c.part(split.list));
@@ -51,10 +52,14 @@ fn draw_page(app: &App, layout: &Layout, c: &mut Canvas) {
         }
         (Page::Health, None) if app.in_pane() => detail::draw(app, &mut c.part(layout.page)),
         (Page::Health, None) => health::draw(app, &mut c.part(layout.page)),
-        (Page::CleanUp, _) => {
-            let disk = app.data.disk.as_ref().and_then(|d| d.root);
-            app.cleanup.draw(&mut c.part(layout.page), disk);
+        (Page::CleanUp, Some(split)) => {
+            app.cleanup.draw(&mut c.part(split.list), disk, false);
+            app.cleanup.draw_pane(&mut c.pane(split), disk, false);
         }
+        (Page::CleanUp, None) if app.cleanup.in_pane() => {
+            app.cleanup.draw_pane(&mut c.part(layout.page), disk, true);
+        }
+        (Page::CleanUp, None) => app.cleanup.draw(&mut c.part(layout.page), disk, true),
         (Page::History, _) => app.history.draw(layout, c),
     }
 }
@@ -63,7 +68,7 @@ fn hints(app: &App, layout: &Layout) -> Vec<Hint> {
     match app.page {
         Page::Health if app.in_pane() => detail::hints(app, layout.pane()),
         Page::Health => health::hints(app, layout.pane()),
-        Page::CleanUp => app.cleanup.hints(app.lang, layout.page),
+        Page::CleanUp => app.cleanup.hints(app.lang, layout),
         Page::History => app.history.hints(app.lang, layout),
     }
 }

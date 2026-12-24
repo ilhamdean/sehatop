@@ -16,6 +16,11 @@ impl Selection {
         found.unwrap_or(self.at.line.min(ids.len().saturating_sub(1)))
     }
 
+    /// The user has done something, so the selected line is the one they mean.
+    pub fn pinned(&self) -> bool {
+        self.id.is_some()
+    }
+
     pub fn at(&self, ids: &[&'static str]) -> At {
         self.at.with_line(self.index(ids))
     }

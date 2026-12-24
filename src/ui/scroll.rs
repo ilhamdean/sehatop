@@ -64,11 +64,6 @@ impl List {
         self.last() > 0
     }
 
-    /// First row to show, with `row` near the middle.
-    pub fn around(&self, row: usize) -> usize {
-        row.saturating_sub(self.height / 2).min(self.last())
-    }
-
     /// The first row nearest to `first` that has these rows in view, with some context.
     fn bring(&self, first: usize, rows: &Range<usize>, margin: usize) -> usize {
         // Little windows have no room for context.
