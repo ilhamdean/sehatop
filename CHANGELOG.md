@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-24
 
 The tool is now called `sehatop` and is rewritten in Rust. It is one file and no longer needs Python.
 
@@ -36,4 +36,5 @@ Rilis pertama.
 - Riwayat JSONL untuk tren baterai, umur SSD, dan hasil tes.
 - Dukungan suhu CPU Intel (`coretemp`) dan AMD (`k10temp`, `zenpower`), serta kipas dari driver asus, thinkpad, dell_smm, hp, dan applesmc.
 
+[0.2.0]: https://github.com/ilhamdean/sehatop/releases/tag/v0.2.0
 [0.1.0]: https://github.com/ilhamdean/sehatop/releases/tag/v0.1.0
