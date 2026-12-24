@@ -1155,28 +1155,42 @@ mod tests {
             .collect()
     }
 
+    /// What is different on this laptop, and its history.
+    type Laptop<'a> = (fn(&mut Disk), &'a [Entry]);
+
     /// The page of the SSD and the question behind its first action, with the real texts: the health
-    /// is known, the program for it is missing, and nobody knows how to install it.
+    /// is known, the program for it is missing, and nobody knows how to install it, without and with
+    /// an old reading.
     fn ssd_views(lang: Lang) -> Vec<App> {
-        let laptops: [fn(&mut Disk); 3] = [
-            |d| d.smart = Some(Smart { percentage_used: Some(25.0), ..Smart::default() }),
-            |d| {
-                d.has_smartctl = false;
-                d.smartctl_install = Some("sudo zypper install smartmontools".into());
-            },
-            |d| d.has_smartctl = false,
+        let old = Entry {
+            ts: "2026-12-08T09:30:00+08:00".into(),
+            kind: "smart".into(),
+            data: serde_json::json!({"percentage_used": 23, "media_errors": 0, "unsafe_shutdowns": 363}),
+            source: None,
+        };
+        let laptops: [Laptop; 4] = [
+            (|d| d.smart = Some(Smart { percentage_used: Some(25.0), ..Smart::default() }), &[]),
+            (
+                |d| {
+                    d.has_smartctl = false;
+                    d.smartctl_install = Some("sudo zypper install smartmontools".into());
+                },
+                &[],
+            ),
+            (|d| d.has_smartctl = false, &[]),
+            (|d| d.has_smartctl = false, &[old]),
         ];
-        let view = |edit: fn(&mut Disk), asks: bool| {
+        let view = |(edit, history): Laptop, asks: bool| {
             let mut data = model::sample();
             edit(data.disk.as_mut().unwrap());
-            let mut a = with_checks(app(lang), crate::checks::evaluate(&data, &[], lang));
+            let mut a = with_checks(app(lang), crate::checks::evaluate(&data, history, lang));
             open(&mut a, "ssd");
             if asks {
                 key(&mut a, KeyCode::Enter);
             }
             a
         };
-        laptops.into_iter().flat_map(|edit| [view(edit, false), view(edit, true)]).collect()
+        laptops.into_iter().flat_map(|laptop| [view(laptop, false), view(laptop, true)]).collect()
     }
 
     #[test]
