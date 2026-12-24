@@ -10,6 +10,8 @@ const WAITING: f64 = 5.0;
 /// Swap is the reserve. Linux leaves unused things there for days, so a well filled swap alone is
 /// no problem. When it and the memory are both over 90% full, systemd starts to close programs.
 const SWAP_USED: f64 = 90.0;
+/// The use goes up and down by some points all day.
+const MUCH_MORE: f64 = 10.0;
 
 pub(super) fn memory(input: &Input) -> Option<Check> {
     let lang = input.lang;
@@ -33,9 +35,10 @@ pub(super) fn memory(input: &Input) -> Option<Check> {
     let was_out = kills.is_some_and(|n| n > 0);
 
     // Worst first: the first one is the sentence, and the detail page explains all of them.
-    let mut problems: Vec<(String, String)> = Vec::new();
+    let mut problems: Vec<(&str, String, String)> = Vec::new();
     if was_out {
         problems.push((
+            "ran-out",
             lang.t("Ran out, programs were closed", "Pernah habis, program ditutup").to_string(),
             lang.t(
                 format!("Memory ran out {window}, and the system closed programs to go on."),
@@ -45,6 +48,7 @@ pub(super) fn memory(input: &Input) -> Option<Check> {
     }
     if is_low {
         problems.push((
+            "almost-full",
             lang.t(format!("Almost full, {free} free"), format!("Hampir penuh, {free} bebas")),
             lang.t(
                 format!("Only {free} of {} is free, so the laptop can get slow.", lang.size(total)),
@@ -54,6 +58,7 @@ pub(super) fn memory(input: &Input) -> Option<Check> {
     }
     if is_waiting {
         problems.push((
+            "waiting",
             lang.t("Programs wait for memory", "Program menunggu memori").to_string(),
             lang.t(
                 "Programs had to wait for memory in the last 5 minutes, which feels like stuttering.",
@@ -64,6 +69,7 @@ pub(super) fn memory(input: &Input) -> Option<Check> {
     }
     if is_swapping {
         problems.push((
+            "swap-full",
             lang.t("Swap is almost full", "Swap hampir penuh").to_string(),
             lang.t(
                 // Nothing about its speed or its place: it can be on the disk or, as zram, in memory.
@@ -77,11 +83,19 @@ pub(super) fn memory(input: &Input) -> Option<Check> {
     let level = if problems.is_empty() { Level::Good } else { Level::Attention };
     let sentence = problems.first().map_or_else(
         || lang.t(format!("Enough room, {free} free"), format!("Masih lega, {free} bebas")),
-        |(sentence, _)| sentence.clone(),
+        |(_, sentence, _)| sentence.clone(),
     );
     let name = lang.t("Memory", "Memori");
     let mut check = Check::new("memory", level, name, sentence, percent(used, lang));
     check.meter = filled(used);
+    (check.reason, check.weight) = match problems.first() {
+        // Every program that is closed is one too many.
+        Some(&(reason, ..)) if was_out => (reason, kills.map(|n| (f64::from(n), 1.0))),
+        Some(&(reason, ..)) => (reason, Some((used, MUCH_MORE))),
+        // The log takes longer than the rest, and some users may not read it.
+        None if kills.is_none() => ("ran-out", None),
+        None => ("", None),
+    };
     check.detail.text = if problems.is_empty() {
         lang.t("Programs have enough memory right now.", "Saat ini memori cukup untuk semua program.")
             .to_string()
@@ -92,7 +106,7 @@ pub(super) fn memory(input: &Input) -> Option<Check> {
             "Tutup program dan tab browser yang tidak dipakai. Kalau sering terjadi, laptop butuh memori \
              lebih besar untuk pekerjaan ini.",
         );
-        let texts = problems.iter().map(|(_, text)| text.as_str());
+        let texts = problems.iter().map(|(_, _, text)| text.as_str());
         texts.chain([advice]).collect::<Vec<_>>().join(" ")
     };
 

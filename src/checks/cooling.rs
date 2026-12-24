@@ -19,6 +19,8 @@ const SLOWER: f64 = 0.9;
 /// Cooling that can't take away 60 W is weak for a laptop with fans. Above that it is the power
 /// that is high. Only for tests of the older tool, which did not store the speed at the start.
 const WEAK_BELOW_WATTS: f64 = 60.0;
+/// A warmer room alone moves the temperature by a degree or two.
+const HOTTER: f64 = 3.0;
 
 /// What a load test says about the cooling.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -98,6 +100,14 @@ pub(super) fn cooling(input: &Input) -> Option<Check> {
     let slowed = verdict == Some(Verdict::SlowedByHeat);
     let shown = if slowed { test.map(|(_, max)| max) } else { hot_idle.or(test.map(|(_, max)| max)) };
     check.meter = shown.and_then(filled);
+    // It is measured last and only counts while the laptop has nothing to do.
+    let idle_unknown = cpu.temp_idle_c.is_none_or(|t| t >= HOT_IDLE);
+    let reason = match check.level {
+        _ if slowed => "slowed-by-heat",
+        Level::Good if !idle_unknown => "",
+        _ => "hot-when-idle",
+    };
+    (check.reason, check.weight) = (reason, shown.map(|temp| (temp, HOTTER)));
     check.detail.temperature_limit = Some(HOT);
     check.detail.text = text(test, verdict, hot_idle, input);
     check.detail.actions = actions(check.level, test.is_some(), input);

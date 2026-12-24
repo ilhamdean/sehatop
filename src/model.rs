@@ -22,6 +22,28 @@ pub struct System {
     pub uptime_s: Option<f64>,
     /// 1, 5 and 15 minute load averages.
     pub load: Option<[f64; 3]>,
+    /// `None` when nobody says how long, and on distributions without versions.
+    pub support: Option<Support>,
+}
+
+/// How long this version of Linux gets security updates, as days like "2029-05-31".
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Support {
+    /// The last day with security updates.
+    pub until: String,
+    /// The last day of the normal support, where an extended one follows: Debian LTS, or Ubuntu Pro
+    /// when this laptop has it.
+    pub normal_until: Option<String>,
+    /// `None` when sehatop doesn't know how this distribution moves to its next version.
+    pub upgrade_tool: Option<UpgradeTool>,
+}
+
+/// The program that moves this Linux to a newer version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpgradeTool {
+    DoReleaseUpgrade,
+    DnfSystemUpgrade,
 }
 
 /// One cheap reading of the sensors, taken every second.
@@ -68,6 +90,9 @@ pub struct Power {
     pub tool: Option<ProfileTool>,
     /// As the tool reports it: "Balanced" (system76-power) or "balanced" (powerprofilesctl).
     pub profile: Option<String>,
+    /// What the kernel reports: "quiet", "balanced", "performance". Other programs than the tool
+    /// above can set it too, such as asusd.
+    pub platform_profile: Option<String>,
     /// system76-power graphics mode: integrated, hybrid, nvidia, compute.
     pub graphics: Option<String>,
     pub asusd: Option<Asusd>,
@@ -298,6 +323,7 @@ pub fn sample() -> Data {
             os: some("Pop!_OS 24.04 LTS"),
             uptime_s: Some(36_000.0),
             load: Some([0.3, 0.3, 0.2]),
+            support: Some(Support { until: "2029-05-31".into(), ..Support::default() }),
         }),
         cpu: Some(Cpu {
             temp_c: Some(63.0),
@@ -315,6 +341,7 @@ pub fn sample() -> Data {
             on_ac: Some(true),
             tool: Some(ProfileTool::System76Power),
             profile: some("Performance"),
+            platform_profile: some("performance"),
             graphics: some("hybrid"),
             asusd: Some(Asusd {
                 on_ac: some("Balanced"),

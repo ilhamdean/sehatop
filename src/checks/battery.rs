@@ -1,7 +1,9 @@
 //! How much the battery still holds, and whether it is kept full all the time. The reading is
 //! the more worn battery when a laptop has two, so the sentences never claim to cover both.
 
-use super::{Action, ActionKind, Check, Input, Level, Measurement, asks_password, filled, guides, percent};
+use super::{
+    Action, ActionKind, Change, Check, Input, Level, Measurement, asks_password, filled, guides, percent,
+};
 use crate::history::Entry;
 use crate::lang::Lang;
 use crate::model::Battery;
@@ -14,6 +16,8 @@ const LESS: f64 = 80.0;
 const REAL_DROP: f64 = 2.0;
 /// Lithium batteries age much faster when they are kept above this.
 const GENTLE_LIMIT: f64 = 80.0;
+/// Points of capacity that a user who knows about the battery would notice as well.
+const NOTICEABLE: f64 = 5.0;
 
 pub(super) fn battery(input: &Input) -> Option<Check> {
     let lang = input.lang;
@@ -31,6 +35,7 @@ pub(super) fn battery(input: &Input) -> Option<Check> {
     check.meter = filled(health);
     check.detail.text = text(health, input);
     if level == Level::Attention {
+        (check.reason, check.weight) = ("worn", Some((100.0 - health, NOTICEABLE)));
         check.detail.actions.push(guides::replace_battery(battery.model.as_deref(), lang));
     }
     check.detail.measurements = measurements(battery, health, lang);
@@ -123,6 +128,7 @@ pub(super) fn charge_limit(input: &Input) -> Option<Check> {
     };
     let name = lang.t("Charge limit", "Batas isi daya");
     let mut check = Check::new("charge-limit", Level::Suggestion, name, sentence, percent(limit, lang));
+    check.reason = "high-limit";
     check.detail.text = lang
         .t(
             "The laptop is plugged in now. If it usually is, it keeps charging to the top, and a battery \
@@ -133,7 +139,7 @@ pub(super) fn charge_limit(input: &Input) -> Option<Check> {
              charger.",
         )
         .to_string();
-    check.detail.actions.push(set_limit(power.has_asusctl, lang));
+    check.detail.actions.push(set_limit(limit, power.has_asusctl, lang));
     check.detail.measurements = measurements_of_limit(battery, limit, lang);
     Some(check)
 }
@@ -149,14 +155,35 @@ fn measurements_of_limit(battery: &Battery, limit: f64, lang: Lang) -> Vec<Measu
     all
 }
 
-fn set_limit(has_asusctl: bool, lang: Lang) -> Action {
+fn asus_limit(limit: f64) -> Vec<Vec<String>> {
+    vec![["asusctl", "battery", "limit", &format!("{limit:.0}")].map(str::to_string).to_vec()]
+}
+
+fn set_limit(now: f64, has_asusctl: bool, lang: Lang) -> Action {
     let label = lang.t("Stop charging at 80%", "Berhenti mengisi di 80%");
     if has_asusctl {
-        let command = ["asusctl", "battery", "limit", "80"].map(str::to_string).to_vec();
+        let earlier = percent(now, lang);
+        // asusctl takes nothing above 100.
+        let undo = (now <= 100.0).then(|| Change {
+            commands: asus_limit(now),
+            done: lang.t(
+                format!("The charge limit is {earlier} again."),
+                format!("Batas isi daya kembali ke {earlier}."),
+            ),
+            undo: None,
+        });
+        let change = Change {
+            commands: asus_limit(GENTLE_LIMIT),
+            done: lang.t(
+                format!("The charge limit changed from {earlier} to 80%."),
+                format!("Batas isi daya berubah dari {earlier} ke 80%."),
+            ),
+            undo: undo.map(Box::new),
+        };
         return Action {
             label: label.to_string(),
             hint: lang.t("applies right away", "langsung berlaku").to_string(),
-            kind: ActionKind::Apply(vec![command]),
+            kind: ActionKind::Apply(change),
         };
     }
     Action::terminal(
@@ -260,8 +287,13 @@ mod tests {
     fn the_limit_is_set_with_the_tool_that_is_there() {
         let mut data = with(|b| b.charge_limit = Some(100.0));
         let check = line(&data, &[], "charge-limit");
-        let command = ["asusctl", "battery", "limit", "80"].map(String::from).to_vec();
-        assert_eq!(check.detail.actions[0].kind, ActionKind::Apply(vec![command]));
+        let ActionKind::Apply(change) = &check.detail.actions[0].kind else { panic!("{check:?}") };
+        let command = |limit: &str| vec![["asusctl", "battery", "limit", limit].map(String::from).to_vec()];
+        assert_eq!(change.commands, command("80"));
+        assert_eq!(change.done, "The charge limit changed from 100% to 80%.");
+        let undo = change.undo.as_deref().unwrap();
+        assert_eq!((&undo.commands, &*undo.done), (&command("100"), "The charge limit is 100% again."));
+        assert_eq!(undo.undo, None);
         assert_eq!(measured(&check, "Charge now").unwrap().note, "not charging");
         data.power.as_mut().unwrap().has_asusctl = false;
         let check = line(&data, &[], "charge-limit");

@@ -1,15 +1,20 @@
 //! Updates that wait to be installed.
 
-use super::{Action, ActionKind, Check, Input, Level, Measurement, asks_password, counted};
+use super::{Action, ActionKind, Check, Input, Level, Measurement, asks_password, counted, release};
 use crate::lang::Lang;
 use crate::model::{Release, Updates};
-use crate::update::RUNNING;
+use crate::update::{RUNNING, Version};
+
+/// Some updates always wait, so only a good many more than before are news.
+const MANY_MORE: f64 = 20.0;
 
 pub(super) fn updates(input: &Input) -> Option<Check> {
     let lang = input.lang;
     let updates = input.data.updates.as_ref()?;
-    let release = input.data.release.as_ref();
-    let newer = release.filter(|release| release.version > RUNNING);
+    let latest = input.data.release.as_ref();
+    let newer = latest.filter(|release| release.version > RUNNING);
+    let supported = release::supported(input);
+    let dead = supported.as_ref().is_some_and(|s| s.over());
     let total = match (updates.packages, updates.flatpak, newer) {
         (None, None, None) => return None,
         (packages, flatpak, newer) => {
@@ -27,6 +32,13 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
             "Pembaruan memperbaiki bug dan celah keamanan, jadi jangan ditunda terlalu lama.",
         );
         (Level::Suggestion, waiting(updates, lang), text)
+    } else if dead {
+        // Not good news, but the line about the Linux version already asks for attention.
+        let text = lang.t(
+            "There is nothing to install, because this version of Linux no longer gets security updates.",
+            "Tidak ada yang perlu dipasang, karena versi Linux ini sudah tidak dapat pembaruan keamanan.",
+        );
+        (Level::Suggestion, lang.t("The system gets no more", "Sistem sudah tidak dapat lagi"), text)
     } else if held_back > 0 {
         let text = lang.t(
             "Some packages have a newer version that the normal update doesn't install yet. Often it is \
@@ -43,9 +55,34 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
         (Level::Good, up_to_date(updates, lang), text)
     };
     let mut check = Check::new("updates", level, name, sentence, value);
+    let weight = Some((news(total, newer.map(|release| release.version)), MANY_MORE));
+    (check.reason, check.weight) = match newer {
+        _ if dead => ("no-more", weight),
+        Some(_) => ("sehatop", weight),
+        None if total > 0 => ("waiting", weight),
+        // GitHub may not have answered yet, so there may still be a new sehatop.
+        None if latest.is_none() => ("sehatop", None),
+        None => ("", None),
+    };
     check.detail.text = text.to_string();
+    if dead && (total > 0 || newer.is_some()) {
+        check.detail.text += lang.t(
+            " But this version of Linux itself no longer gets security updates.",
+            " Tapi versi Linux ini sendiri sudah tidak dapat pembaruan keamanan.",
+        );
+    } else if !dead && supported.as_ref().is_some_and(|s| s.extended) {
+        check.detail.text += lang.t(
+            " The normal support for this version of Linux is over. The extended one still brings security \
+             updates, but not for every package.",
+            " Dukungan biasa untuk versi Linux ini sudah berakhir. Dukungan perpanjangannya masih memberi \
+             pembaruan keamanan, tapi tidak untuk semua paket.",
+        );
+    }
     check.detail.actions.extend(install(updates, lang));
     check.detail.actions.extend(newer.map(|release| update_sehatop(release, lang)));
+    if dead {
+        check.detail.actions.push(release::move_on(input));
+    }
     let count = |n: Option<u32>| match n {
         Some(n) => lang.num(f64::from(n), 0),
         None => lang.t("not checked", "belum dicek").to_string(),
@@ -58,7 +95,8 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
         let name = lang.t("Held back", "Ditahan");
         check.detail.measurements.push(Measurement::new(name, count(Some(held_back)), ""));
     }
-    let note = match (newer, release) {
+    check.detail.measurements.extend(supported.map(|s| release::measurement(&s, lang)));
+    let note = match (newer, latest) {
         (Some(Release { version, .. }), _) => {
             lang.t(format!("{version} is out"), format!("sudah ada {version}"))
         }
@@ -67,6 +105,11 @@ pub(super) fn updates(input: &Input) -> Option<Check> {
     };
     check.detail.measurements.push(Measurement::new("sehatop", RUNNING.to_string(), note));
     Some(check)
+}
+
+/// A version of sehatop weighs more than any number of packages, so a newer one is always news.
+fn news(total: u32, newer: Option<Version>) -> f64 {
+    newer.map_or(0.0, Version::number) * 1e6 + f64::from(total)
 }
 
 /// System packages are more than apps, so "apps" is only right when they are all from Flatpak.
@@ -236,6 +279,50 @@ mod tests {
         // Like every line, this one waits for its collector.
         let pending = Data { updates: None, ..with_release(data, newer()) };
         assert_eq!(find(&pending, &[], En, "updates"), None);
+    }
+
+    /// The last security updates came in July.
+    fn on_a_dead_release(mut data: Data) -> Data {
+        data.system.as_mut().unwrap().support.as_mut().unwrap().until = "2026-07-09".into();
+        data
+    }
+
+    #[test]
+    fn nothing_is_up_to_date_on_a_dead_release() {
+        for (packages, flatpak) in [(Some(0), Some(0)), (Some(0), None), (None, Some(0))] {
+            for held_back in [None, Some(3)] {
+                let mut data = on_a_dead_release(waiting(packages, flatpak));
+                data.updates.as_mut().unwrap().held_back = held_back;
+                let check = line(&data, &[], "updates");
+                let result = (check.level, &*check.sentence, &*check.value);
+                assert_eq!(result, (Level::Suggestion, "The system gets no more", "0 updates"));
+                assert_eq!(check.detail.actions[0].label, "Move to a newer version");
+            }
+        }
+        // What waits can still be installed, and that is what the line is about then.
+        let check = line(&on_a_dead_release(waiting(Some(2), None)), &[], "updates");
+        assert_eq!((check.level, &*check.sentence), (Level::Suggestion, "Some packages can be updated"));
+        assert!(check.detail.text.ends_with("no longer gets security updates."), "{}", check.detail.text);
+        let row = measured(&check, "Linux support").unwrap();
+        assert_eq!((&*row.value, row.hot), ("ended in Jul 2026", true));
+        let mut data = on_a_dead_release(waiting(Some(0), None));
+        let version = Version::parse("999.0.0").unwrap();
+        data.release = Some(Release { version, file: "/usr/local/bin/sehatop".into() });
+        let text = line(&data, &[], "updates").detail.text;
+        assert!(text.ends_with("no longer gets security updates."), "{text}");
+        let id = find(&on_a_dead_release(waiting(Some(0), None)), &[], Id, "updates").unwrap();
+        assert_eq!(id.sentence, "Sistem sudah tidak dapat lagi");
+        assert_eq!(measured(&id, "Dukungan Linux").unwrap().value, "berakhir Jul 2026");
+    }
+
+    #[test]
+    fn a_living_release_only_has_a_row_with_its_last_month() {
+        let check = line(&waiting(Some(0), Some(0)), &[], "updates");
+        assert_eq!((check.level, &*check.sentence), (Level::Good, "Everything is up to date"));
+        let row = measured(&check, "Linux support").unwrap();
+        assert_eq!((&*row.value, row.hot), ("until May 2029", false));
+        let id = find(&waiting(Some(0), Some(0)), &[], Id, "updates").unwrap();
+        assert_eq!(measured(&id, "Dukungan Linux").unwrap().value, "sampai Mei 2029");
     }
 
     #[test]
