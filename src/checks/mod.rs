@@ -65,6 +65,7 @@ pub struct Check {
     pub findings: Vec<Finding>,
     /// Reasons of findings that may be there all the same, because a reading for them is missing or
     /// says too little yet. What the user knows about them is kept until they are really gone.
+    /// "failed" stands for the reasons of all the services that failed.
     pub not_ruled_out: Vec<&'static str>,
     /// Nothing is wrong and nobody needs a line that says so. It is not shown, and only lets go what
     /// the user knew about an earlier problem.
@@ -466,6 +467,11 @@ impl Action {
     }
 }
 
+/// In the place of a value, where the sentence speaks only for the smaller half.
+fn rest_not_read(lang: Lang) -> &'static str {
+    lang.t("rest not read", "sisanya belum")
+}
+
 /// The reasons for which this is true.
 fn reasons<const N: usize>(list: [(&'static str, bool); N]) -> Vec<&'static str> {
     list.into_iter().filter(|(_, is_true)| *is_true).map(|(reason, _)| reason).collect()
@@ -742,8 +748,38 @@ mod tests {
     fn a_note_waits_for_the_reading_it_is_about() {
         let forgets = |note, data: &Data| !testing::gone(data, &[], &Known::of(&[note])).is_empty();
         let ran_out = || testing::finding("memory", Level::Attention, "ran-out", None);
+        let failed = || testing::finding("system", Level::Attention, "failed/cups.service", None);
+        let waiting = || testing::finding("updates", Level::Suggestion, "waiting", None);
+        let updates = |packages, flatpak, has_flatpak| Data {
+            updates: Some(Updates { packages, flatpak, has_flatpak, ..Updates::default() }),
+            ..sample()
+        };
         assert!(forgets(ran_out(), &sample()));
         assert!(!forgets(ran_out(), &Data { logs: None, ..sample() }));
+
+        assert!(forgets(failed(), &sample()));
+        for unread in [
+            |logs: &mut Logs| logs.system_units_unread = true,
+            |logs: &mut Logs| logs.user_units_unread = true,
+            // With something else that is wrong, so the line is there as a finding.
+            |logs: &mut Logs| {
+                logs.system_units_unread = true;
+                logs.unclean_shutdowns = vec!["2026-12-20 01:02:03".into()];
+            },
+        ] {
+            let mut data = sample();
+            unread(data.logs.as_mut().unwrap());
+            assert!(!forgets(failed(), &data), "{:?}", data.logs);
+        }
+
+        assert!(forgets(waiting(), &updates(Some(0), Some(0), true)));
+        assert!(forgets(waiting(), &updates(Some(0), None, false)), "there is no Flatpak");
+        assert!(!forgets(waiting(), &updates(Some(0), None, true)));
+        assert!(!forgets(waiting(), &updates(None, Some(0), true)));
+        // A new sehatop is a finding, although the packages are still unread.
+        let mut data = updates(None, Some(0), true);
+        data.release = Some(Release { version: Version::parse("999.0.0").unwrap(), file: "/x".into() });
+        assert!(!forgets(waiting(), &data));
 
         let new_sehatop = || testing::finding("updates", Level::Suggestion, "sehatop", None);
         let mut data = sample();
@@ -1092,6 +1128,15 @@ mod tests {
                     (0..unclean).map(|i| format!("2026-12-{} 01:02:03", 10 + i)).collect();
             });
         }
+        for (system, user) in [(true, true), (true, false), (false, true)] {
+            for failed in [vec![], vec!["x@1-2.service".to_string(), "x@3-4.service".to_string()]] {
+                change(&|d| {
+                    let logs = d.logs.as_mut().unwrap();
+                    (logs.system_units_unread, logs.user_units_unread) = (system, user);
+                    logs.failed_units = failed.clone();
+                });
+            }
+        }
         change(&|d| d.logs = Some(Logs { has_wifi: true, ..Logs::default() }));
         for (packages, flatpak) in [
             (Some(0), Some(0)),
@@ -1103,7 +1148,9 @@ mod tests {
         ] {
             change(&|d| {
                 let packages_command = Some("sudo apt upgrade".into());
-                d.updates = Some(Updates { packages, packages_command, flatpak, held_back: Some(3) });
+                let has_flatpak = true;
+                let held_back = Some(3);
+                d.updates = Some(Updates { packages, packages_command, flatpak, has_flatpak, held_back });
             });
         }
         for (updates, version) in [
