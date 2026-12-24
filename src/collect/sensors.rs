@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use rustix::time::{ClockId, clock_gettime};
+
 use super::{entries, text};
 use crate::model::{Cpu, Sensors};
 use crate::util::read_num;
@@ -67,18 +69,24 @@ fn cpu_dirs(sys: &Path) -> Vec<PathBuf> {
 }
 
 fn read_sensors(paths: &Paths) -> Sensors {
-    let freqs: Vec<f64> = paths.freqs.iter().filter_map(read_num).filter(|f| *f > 0.0).collect();
     let fan = |file: &str| read_num(paths.fan.as_ref()?.join(file)).filter(|rpm| *rpm != NO_FAN_SPEED);
     Sensors {
         at: Instant::now(),
         temp_c: paths.temp.as_ref().and_then(read_num).map(|t| t / 1000.0),
-        mhz: (!freqs.is_empty()).then(|| freqs.iter().sum::<f64>() / freqs.len() as f64 / 1000.0),
+        mhz: average_mhz(paths, "scaling_cur_freq"),
         fan_cpu: fan("fan1_input"),
         fan_gpu: fan("fan2_input"),
         energy_uj: read_num(paths.rapl.join("energy_uj")),
         energy_max: read_num(paths.rapl.join("max_energy_range_uj")),
         pkg_throttle: read_num(paths.cpu0.join("thermal_throttle/package_throttle_count")),
     }
+}
+
+/// A speed file of `cpufreq`, averaged over all CPUs. In kHz there, so in MHz here.
+fn average_mhz(paths: &Paths, file: &str) -> Option<f64> {
+    let speeds = paths.freqs.iter().filter_map(|f| read_num(f.with_file_name(file))).filter(|f| *f > 0.0);
+    let (sum, count) = speeds.fold((0.0, 0_u32), |(sum, count), f| (sum + f, count + 1));
+    (count > 0).then(|| sum / f64::from(count) / 1000.0)
 }
 
 fn paths() -> &'static Paths {
@@ -89,6 +97,29 @@ fn paths() -> &'static Paths {
 /// Temperature, speed, fans and energy counter right now. Takes about a millisecond.
 pub fn sensors() -> Sensors {
     read_sensors(paths())
+}
+
+/// What the CPU can do by its own account, to compare with `Sensors::mhz`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Rated {
+    /// Guaranteed speed.
+    pub base_mhz: Option<f64>,
+    /// Highest speed.
+    pub top_mhz: Option<f64>,
+}
+
+/// Averages over all CPUs like `Sensors::mhz`, because fast and slow cores have different ones.
+pub fn rated() -> Rated {
+    rated_from(paths())
+}
+
+fn rated_from(paths: &Paths) -> Rated {
+    Rated {
+        // Everything above it is turbo. Only the `intel_pstate` driver has this file, and only on
+        // chips that choose their speed themselves (HWP, since 2015).
+        base_mhz: average_mhz(paths, "base_frequency"),
+        top_mhz: average_mhz(paths, "cpuinfo_max_freq"),
+    }
 }
 
 /// CPU package power between two readings.
@@ -125,12 +156,32 @@ fn cpu_from(paths: &Paths) -> Cpu {
         temp_max_c: limit("crit").or_else(|| limit("max")),
         mhz: s.mhz,
         max_mhz: (max_khz > 0.0).then_some(max_khz / 1000.0),
+        base_mhz: rated_from(paths).base_mhz,
         fan_cpu: s.fan_cpu,
         fan_gpu: s.fan_gpu,
         pkg_throttle: s.pkg_throttle,
+        pkg_throttle_ms: throttled_ms_from(paths),
+        awake_s: Some(awake_s()),
         governor: text(paths.cpu0.join("cpufreq/scaling_governor")),
         epp: text(paths.cpu0.join("cpufreq/energy_performance_preference")),
     }
+}
+
+/// How long heat has slowed the CPU down since the start, in milliseconds. The kernel adds up the
+/// time from each thermal interrupt to the one that ends it, and leaves out those that came more than
+/// 10°C below the limit. `package_throttle_count` counts these too.
+pub fn throttled_ms() -> Option<f64> {
+    throttled_ms_from(paths())
+}
+
+fn throttled_ms_from(paths: &Paths) -> Option<f64> {
+    read_num(paths.cpu0.join("thermal_throttle/package_throttle_total_time_ms"))
+}
+
+/// Seconds since the start without the time asleep. `/proc/uptime` counts sleep too, and the kernel's
+/// throttle time does not: it is measured in ticks, and those stop while the laptop sleeps.
+fn awake_s() -> f64 {
+    clock_gettime(ClockId::Monotonic).tv_sec as f64
 }
 
 /// Median CPU temperature over two seconds. The pause comes before each reading, because the
@@ -184,6 +235,7 @@ mod tests {
         ]);
         assert_eq!((s.temp_c, s.mhz, s.fan_cpu, s.energy_uj), (None, None, None, None));
         assert_eq!((cpu.temp_max_c, cpu.max_mhz, cpu.governor), (None, None, None));
+        assert_eq!((cpu.base_mhz, cpu.pkg_throttle_ms), (None, None));
     }
 
     #[test]
@@ -247,6 +299,43 @@ mod tests {
         ]);
         assert_eq!((s.mhz, s.fan_cpu), (Some(1500.0), Some(0.0)));
         assert_eq!((cpu.temp_max_c, cpu.max_mhz), (Some(100.0), Some(4500.0)));
+    }
+
+    #[test]
+    fn rated_speeds_are_averaged_like_the_speed_now() {
+        let rated = |files: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            write_tree(dir.path(), files);
+            rated_from(&find_paths(dir.path()))
+        };
+        // Two fast and two slow cores.
+        let intel = [
+            ("devices/system/cpu/cpu0/cpufreq/base_frequency", "2200000"),
+            ("devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "5000000"),
+            ("devices/system/cpu/cpu1/cpufreq/base_frequency", "2200000"),
+            ("devices/system/cpu/cpu1/cpufreq/cpuinfo_max_freq", "5000000"),
+            ("devices/system/cpu/cpu2/cpufreq/base_frequency", "1600000"),
+            ("devices/system/cpu/cpu2/cpufreq/cpuinfo_max_freq", "3700000"),
+            ("devices/system/cpu/cpu3/cpufreq/base_frequency", "1600000"),
+            ("devices/system/cpu/cpu3/cpufreq/cpuinfo_max_freq", "3700000"),
+        ];
+        assert_eq!(rated(&intel), Rated { base_mhz: Some(1900.0), top_mhz: Some(4350.0) });
+        assert_eq!(sensors_in(&intel).1.base_mhz, Some(1900.0));
+        // AMD and acpi-cpufreq have no guaranteed speed, and a zero is not one either.
+        let amd = [
+            ("devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "4400000"),
+            ("devices/system/cpu/cpu0/cpufreq/base_frequency", "0"),
+        ];
+        assert_eq!(rated(&amd), Rated { base_mhz: None, top_mhz: Some(4400.0) });
+        assert_eq!(rated(&[]), Rated::default());
+    }
+
+    #[test]
+    fn the_time_slowed_by_heat_comes_with_the_time_awake() {
+        let file = "devices/system/cpu/cpu0/thermal_throttle/package_throttle_total_time_ms";
+        let (_, cpu) = sensors_in(&[(file, "12120000")]);
+        assert_eq!(cpu.pkg_throttle_ms, Some(12_120_000.0));
+        assert!(cpu.awake_s.is_some_and(|s| s > 0.0));
     }
 
     #[test]

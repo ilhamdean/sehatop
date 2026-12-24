@@ -16,6 +16,8 @@ mod memory;
 mod power;
 mod updates;
 
+pub(crate) use cooling::too_slow;
+
 /// Column widths of the Health page and the report, in characters.
 pub(crate) const NAME_WIDTH: usize = 14;
 pub(crate) const SENTENCE_WIDTH: usize = 30;
@@ -438,6 +440,22 @@ mod tests {
             let data = json!({"max_temp_c": max, "start_mhz": start, "avg_mhz_late": late,
                 "throttle_events": events, "avg_w": 128.4});
             all.push((sample(), vec![entry("2026-12-20", "stress", data)]));
+        }
+        // Far too slow, with and without a reason for it.
+        for (on_ac, profile) in
+            [(true, "Balanced"), (false, "Balanced"), (true, "Battery"), (false, "Battery")]
+        {
+            let data = json!({"max_temp_c": 62, "start_mhz": 1400, "avg_mhz_late": 1400, "throttle_events": 0,
+                "base_mhz": 2700, "on_ac": on_ac, "profile": profile});
+            all.push((sample(), vec![entry("2026-12-20", "stress", data)]));
+        }
+        // Slowed down by heat in everyday use, alone and on top of what a test says.
+        for (minutes, awake) in [(0.1, 5.0), (59.0, 100.0), (202.0, 2009.0), (74_040.0, 74_040.0)] {
+            let mut data = sample();
+            let cpu = data.cpu.as_mut().unwrap();
+            (cpu.pkg_throttle_ms, cpu.awake_s) = (Some(minutes * 60_000.0), Some(awake * 60.0));
+            all.push((data.clone(), vec![]));
+            all.push((data, vec![old_stress()]));
         }
         // Without the key, as the older tool wrote it.
         let old = json!({"max_temp_c": 92, "avg_mhz_late": 3000, "avg_w": 80});

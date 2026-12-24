@@ -17,7 +17,8 @@ use std::time::Duration;
 use crate::model::{Cpu, Data, Reading};
 use crate::util;
 
-pub use sensors::{sensors, watts};
+pub use hardware::power;
+pub use sensors::{rated, sensors, throttled_ms, watts};
 pub use smart::parse_smart;
 
 /// How long the update checks may wait for the network while the app shows everything else.

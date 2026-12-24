@@ -1,11 +1,13 @@
-//! Does the laptop get rid of its heat? Judged from the last load test, and from the temperature
-//! while there is nothing to do.
+//! Does the laptop get rid of its heat? Judged from the last load test, from how long heat slowed
+//! the CPU down in everyday use, and from the temperature while there is nothing to do.
 
 use serde_json::Value;
 
 use super::{Action, ActionKind, Check, Input, Level, Measurement, degrees, filled, guides, power};
+use crate::bench::StressResult;
 use crate::history::{self, Entry};
-use crate::model::Cpu;
+use crate::lang::Lang;
+use crate::model::{Cpu, Power};
 
 /// CPUs start to protect themselves between 95 and 105°C. From 90°C on there is no room left for
 /// a warm day or a bit more dust.
@@ -19,6 +21,19 @@ const SLOWER: f64 = 0.9;
 /// Cooling that can't take away 60 W is weak for a laptop with fans. Above that it is the power
 /// that is high. Only for tests of the older tool, which did not store the speed at the start.
 const WEAK_BELOW_WATTS: f64 = 60.0;
+/// Below this share of its guaranteed speed something holds the CPU back. A thin laptop with a low
+/// power limit runs below that speed too, but not nearly so far. A bit more than half, because
+/// 1,600 MHz is a common guaranteed speed, and 800 MHz a common one to get stuck at.
+const FAR_BELOW_BASE: f64 = 0.55;
+/// The same as a share of the highest speed, for CPUs that don't tell the guaranteed one, such as
+/// AMD's. In most laptops that is 40 to 70% of the highest, so this is around half of it.
+const FAR_BELOW_TOP: f64 = 0.25;
+/// Minutes that heat slowed the CPU down since the start. One long build or a few load tests stay
+/// below this, and they say little about everyday use.
+const OFTEN_MINUTES: f64 = 10.0;
+/// The same as a share of the time awake: 5 minutes in a day of 8 hours. Nobody notices less, and a
+/// laptop that has been on for weeks is not judged by a single hot afternoon.
+const OFTEN_SHARE: f64 = 0.01;
 
 /// What a load test says about the cooling.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -32,6 +47,11 @@ enum Verdict {
     /// Hot, and nothing tells what that did to the speed.
     SpeedUnknown,
     SlowedByHeat,
+    /// Far too slow, and not because of heat.
+    HeldBack,
+    /// The same on battery or in a power saving profile, where it is meant to be slow. It makes too
+    /// little heat then to say anything about the cooling.
+    SlowOnPurpose,
 }
 
 /// The load test stores the speed at the start as `null` when it has none to trust: the CPU was hot
@@ -41,7 +61,53 @@ fn no_start_to_trust(test: &Entry) -> bool {
     test.data.get("start_mhz").is_some_and(Value::is_null)
 }
 
+/// The speed under load and the one it should at least reach, when it is far too slow. `None` too
+/// for tests of older versions, which did not store what the CPU can do.
+fn far_below(test: &Entry) -> Option<(f64, f64)> {
+    let known = |key| test.num(key).filter(|mhz| *mhz > 0.0);
+    let (expected, limit) = match known("base_mhz") {
+        Some(base) => (base, base * FAR_BELOW_BASE),
+        None => known("top_mhz").map(|top| (top * FAR_BELOW_TOP, top * FAR_BELOW_TOP))?,
+    };
+    known("avg_mhz_late").filter(|speed| *speed < limit).map(|speed| (speed, expected))
+}
+
+/// Nothing in the test points to heat as the reason for a low speed.
+fn heat_ruled_out(test: &Entry, max: f64) -> bool {
+    match (test.num("throttle_events"), test.num("throttle_ms")) {
+        // Events that took no time came far below the temperature limit; see `throttled_ms`.
+        (Some(0.0), _) | (_, Some(0.0)) => true,
+        (Some(_), _) => false,
+        // Without a counter, as on AMD, only the temperature is left.
+        (None, _) => max.max(test.num("start_temp_c").unwrap_or(0.0)) < HOT,
+    }
+}
+
+fn on_battery(test: &Entry) -> bool {
+    test.data.get("on_ac").and_then(Value::as_bool) == Some(false)
+}
+
+fn in_saving_profile(test: &Entry) -> bool {
+    test.data.get("profile").and_then(Value::as_str).is_some_and(saves_power)
+}
+
+/// The names in system76-power and powerprofilesctl.
+fn saves_power(profile: &str) -> bool {
+    ["battery", "power-saver"].contains(&profile.to_lowercase().as_str())
+}
+
 fn judge(test: &Entry, max: f64) -> Verdict {
+    if far_below(test).is_none() || !heat_ruled_out(test, max) {
+        judge_heat(test, max)
+    } else if on_battery(test) || in_saving_profile(test) {
+        Verdict::SlowOnPurpose
+    } else {
+        Verdict::HeldBack
+    }
+}
+
+/// Compares the CPU only with itself: how much of the speed at the start is left at the end.
+fn judge_heat(test: &Entry, max: f64) -> Verdict {
     let events = test.num("throttle_events");
     let slower = match (test.num("start_mhz"), test.num("avg_mhz_late")) {
         (Some(start), Some(late)) if start > 0.0 => Some(late <= start * SLOWER),
@@ -65,48 +131,108 @@ fn judge(test: &Entry, max: f64) -> Verdict {
     }
 }
 
+/// How long heat slowed the CPU down since the start, in minutes. No test is needed to know this.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Everyday {
+    slowed: f64,
+    /// Without the time asleep. The counter stands still then, so counting that time would make a
+    /// laptop that sleeps every night look cooler than it is.
+    awake: f64,
+}
+
+impl Everyday {
+    /// `None` without the counter, as on AMD, and when heat never slowed the CPU down.
+    fn of(cpu: &Cpu) -> Option<Everyday> {
+        let slowed = cpu.pkg_throttle_ms.filter(|ms| *ms > 0.0)? / 60_000.0;
+        Some(Everyday { slowed, awake: cpu.awake_s? / 60.0 })
+    }
+
+    fn often(&self) -> bool {
+        self.slowed >= OFTEN_MINUTES && self.slowed >= self.awake * OFTEN_SHARE
+    }
+}
+
+/// All that is known about the cooling.
+struct Facts<'a> {
+    /// The last load test and its highest temperature.
+    test: Option<(&'a Entry, f64)>,
+    verdict: Option<Verdict>,
+    everyday: Option<Everyday>,
+    /// Set only when that is too hot for a laptop that does nothing.
+    hot_idle: Option<f64>,
+}
+
+impl Facts<'_> {
+    /// Set only when it happens often enough to be a finding.
+    fn often_slowed(&self) -> Option<Everyday> {
+        self.everyday.filter(Everyday::often)
+    }
+}
+
 pub(super) fn cooling(input: &Input) -> Option<Check> {
     let lang = input.lang;
     let cpu = input.data.cpu.as_ref()?;
     // Without a sensor a load test can't answer the question either.
     cpu.temp_c.or(cpu.temp_idle_c)?;
     let test = history::load_tests(input.history).pop();
-    let verdict = test.map(|(entry, max)| judge(entry, max));
     let load = input.data.system.as_ref().and_then(|s| s.load).map(|l| l[0]);
-    let hot_idle = cpu.temp_idle_c.filter(|t| *t >= HOT_IDLE && load.is_some_and(|l| l < IDLE_LOAD));
+    let facts = Facts {
+        test,
+        verdict: test.map(|(entry, max)| judge(entry, max)),
+        everyday: Everyday::of(cpu),
+        hot_idle: cpu.temp_idle_c.filter(|t| *t >= HOT_IDLE && load.is_some_and(|l| l < IDLE_LOAD)),
+    };
+    let mut check = row(&facts, lang);
+    check.detail.temperature_limit = Some(HOT);
+    check.detail.text = text(&facts, lang);
+    check.detail.actions = actions(&facts, input);
+    check.detail.measurements = measurements(&facts, cpu, lang);
+    Some(check)
+}
 
-    let name = lang.t("Cooling", "Pendinginan");
-    let line = |level, sentence: &str, value: String| Check::new("cooling", level, name, sentence, value);
-    let mut check = match (verdict, test, hot_idle) {
-        (Some(verdict), Some((_, max)), None) => {
-            let level = if verdict == Verdict::SlowedByHeat { Level::Attention } else { Level::Good };
-            line(level, sentence(verdict, input), degrees(max, lang))
+/// The line on the Health page, without its details. A problem measured under full load comes first,
+/// then one from everyday use. The idle temperature is last, because it changes with whatever else
+/// runs at the moment, and the sentence should not.
+fn row(facts: &Facts, lang: Lang) -> Check {
+    let line = |level, sentence: &str, value: String| {
+        Check::new("cooling", level, lang.t("Cooling", "Pendinginan"), sentence, value)
+    };
+    let hot = |level, sentence: &str, temp: f64| {
+        let check = line(level, sentence, degrees(temp, lang));
+        Check { meter: filled(temp), ..check }
+    };
+    match (facts.verdict, facts.test) {
+        (Some(Verdict::SlowedByHeat), Some((_, max))) => {
+            return hot(Level::Attention, sentence(Verdict::SlowedByHeat, lang), max);
         }
-        (Some(Verdict::SlowedByHeat), Some((_, max)), _) => {
-            line(Level::Attention, sentence(Verdict::SlowedByHeat, input), degrees(max, lang))
+        (Some(Verdict::HeldBack), Some((test, _))) => {
+            let speed = far_below(test).map(|(speed, _)| mhz(speed, lang)).unwrap_or_default();
+            return line(Level::Attention, sentence(Verdict::HeldBack, lang), speed);
         }
-        (_, _, Some(idle)) => {
-            let text = lang.t("Runs hot even when idle", "Panas walau sedang santai");
-            line(Level::Attention, text, degrees(idle, lang))
+        _ => {}
+    }
+    if let Some(everyday) = facts.often_slowed() {
+        let text = lang.t("Slowed by heat in daily use", "Melambat karena kepanasan");
+        return line(Level::Attention, text, time(everyday.slowed, lang));
+    }
+    if let Some(idle) = facts.hot_idle {
+        return hot(Level::Attention, lang.t("Runs hot even when idle", "Panas walau sedang santai"), idle);
+    }
+    match (facts.verdict, facts.test) {
+        (Some(Verdict::SlowOnPurpose), _) => {
+            let again = lang.t("test again", "tes ulang").to_string();
+            line(Level::NotChecked, sentence(Verdict::SlowOnPurpose, lang), again)
         }
+        (Some(verdict), Some((_, max))) => hot(Level::Good, sentence(verdict, lang), max),
         _ => line(
             Level::NotChecked,
             lang.t("Needs a 30-second test", "Perlu tes 30 detik"),
             lang.t("start test", "mulai tes").to_string(),
         ),
-    };
-    let slowed = verdict == Some(Verdict::SlowedByHeat);
-    let shown = if slowed { test.map(|(_, max)| max) } else { hot_idle.or(test.map(|(_, max)| max)) };
-    check.meter = shown.and_then(filled);
-    check.detail.temperature_limit = Some(HOT);
-    check.detail.text = text(test, verdict, hot_idle, input);
-    check.detail.actions = actions(check.level, test.is_some(), input);
-    check.detail.measurements = measurements(test, verdict, hot_idle, cpu, input);
-    Some(check)
+    }
 }
 
-fn sentence(verdict: Verdict, input: &Input) -> &'static str {
-    let lang = input.lang;
+fn sentence(verdict: Verdict, lang: Lang) -> &'static str {
     match verdict {
         Verdict::Cool => lang.t("Stays cool under heavy work", "Tetap adem saat kerja berat"),
         Verdict::SlowsToStayCool => lang.t("Slows down to stay cool", "Melambat supaya tidak panas"),
@@ -114,21 +240,46 @@ fn sentence(verdict: Verdict, input: &Input) -> &'static str {
         Verdict::HeatIsNoLimit => lang.t("Warm, but not slowed by heat", "Panas tidak membuatnya lambat"),
         Verdict::SpeedUnknown => lang.t("Hot, unclear if it gets slower", "Panas, belum tentu melambat"),
         Verdict::SlowedByHeat => lang.t("Gets hot under heavy work", "Cepat panas saat kerja berat"),
+        Verdict::HeldBack => lang.t("Held back, but not by heat", "Lambat, bukan karena panas"),
+        Verdict::SlowOnPurpose => lang.t("Needs a test at full speed", "Perlu tes dengan daya penuh"),
     }
 }
 
-fn text(
-    test: Option<(&Entry, f64)>,
-    verdict: Option<Verdict>,
-    hot_idle: Option<f64>,
-    input: &Input,
-) -> String {
-    let lang = input.lang;
+fn text(facts: &Facts, lang: Lang) -> String {
     let mut parts = Vec::new();
-    if let (Some((entry, max)), Some(verdict)) = (test, verdict) {
-        parts.push(explain(entry, &degrees(max, lang), verdict, input));
+    let tested = facts.verdict.zip(facts.test);
+    if let Some((verdict, (entry, max))) = tested {
+        parts.push(explain(entry, &degrees(max, lang), verdict, lang));
     }
-    if let Some(idle) = hot_idle.map(|t| degrees(t, lang)) {
+    if let Some(everyday) = facts.often_slowed() {
+        let time = time(everyday.slowed, lang);
+        // Behind a test that found a problem it is one more fact. Otherwise it is the finding.
+        if matches!(facts.verdict, Some(Verdict::SlowedByHeat | Verdict::HeldBack)) {
+            parts.push(lang.t(
+                format!(
+                    "In everyday use, heat slowed the CPU down too: for {time} since the laptop was started."
+                ),
+                format!(
+                    "Dalam pemakaian sehari-hari, CPU juga melambat karena panas: selama {time} sejak \
+                     laptop dinyalakan."
+                ),
+            ));
+        } else {
+            let finding = lang.t(
+                format!(
+                    "In everyday use, heat slowed the CPU down for {time} since the laptop was started. \
+                     Everything runs slower during that time. The count begins again at every restart."
+                ),
+                format!(
+                    "Dalam pemakaian sehari-hari, CPU melambat karena panas selama {time} sejak laptop \
+                     dinyalakan. Selama itu semuanya jadi lebih pelan. Hitungannya mulai lagi dari nol \
+                     setiap laptop di-restart."
+                ),
+            );
+            parts.insert(0, finding);
+        }
+    }
+    if let Some(idle) = facts.hot_idle.map(|t| degrees(t, lang)) {
         parts.push(lang.t(
             format!(
                 "The CPU is at {idle} with almost nothing to do. Dust in the fans or a power profile \
@@ -140,7 +291,8 @@ fn text(
             ),
         ));
     }
-    if test.is_none() {
+    // Everyday use has answered the question already.
+    if facts.test.is_none() && facts.often_slowed().is_none() {
         parts.push(
             lang.t(
                 "Needs a 30-second test, the laptop will get hot. After that you know if heat slows it down.",
@@ -153,8 +305,7 @@ fn text(
     parts.join(" ")
 }
 
-fn explain(test: &Entry, max: &str, verdict: Verdict, input: &Input) -> String {
-    let lang = input.lang;
+fn explain(test: &Entry, max: &str, verdict: Verdict, lang: Lang) -> String {
     match verdict {
         Verdict::Cool => lang.t(
             format!("The CPU got no hotter than {max} in the last test."),
@@ -223,18 +374,80 @@ fn explain(test: &Entry, max: &str, verdict: Verdict, input: &Input) -> String {
                  seperti build jadi lebih lama."
             ),
         ),
+        Verdict::HeldBack => held_back(test, lang),
+        Verdict::SlowOnPurpose => slow_on_purpose(test, lang),
     }
 }
 
-fn actions(level: Level, tested: bool, input: &Input) -> Vec<Action> {
+/// Only root can read the exact reason, so none is named as certain.
+fn held_back(test: &Entry, lang: Lang) -> String {
+    let Some((speed, expected)) = far_below(test) else { return String::new() };
+    let (speed, expected) = (mhz(speed, lang), mhz(expected, lang));
+    lang.t(
+        format!(
+            "The CPU ran at only {speed} under load, although it should reach at least {expected}. Heat \
+             was not the reason in this test. Something else holds it back, for example a charger that \
+             is too weak."
+        ),
+        format!(
+            "CPU cuma jalan di {speed} saat kerja berat, padahal seharusnya minimal {expected}. Di tes \
+             ini penyebabnya bukan panas. Ada hal lain yang menahannya, misalnya charger yang dayanya \
+             kurang."
+        ),
+    )
+}
+
+fn slow_on_purpose(test: &Entry, lang: Lang) -> String {
+    let when = match (on_battery(test), in_saving_profile(test)) {
+        (true, true) => {
+            lang.t("on battery and in a power saving profile", "pakai baterai dan profil hemat daya")
+        }
+        (true, false) => lang.t("on battery", "pakai baterai"),
+        (false, _) => lang.t("in a power saving profile", "pakai profil hemat daya"),
+    };
+    lang.t(
+        format!(
+            "The test ran {when}, where the CPU is slower on purpose. That says nothing about the \
+             cooling. Plug in the charger, choose the Balanced power profile, then test again."
+        ),
+        format!(
+            "Tesnya jalan {when}, dan di situ CPU memang sengaja dibuat lebih pelan. Jadi pendinginannya \
+             belum bisa dinilai. Colok charger, pilih profil daya Balanced, lalu tes ulang."
+        ),
+    )
+}
+
+/// For the load test, which tells its result before it is in the history: the explanation of the
+/// Health page when the CPU was far too slow and heat was not the reason, otherwise `None`.
+pub(crate) fn too_slow(result: &StressResult, lang: Lang) -> Option<String> {
+    let data = serde_json::to_value(result).ok()?;
+    let test = Entry { ts: String::new(), kind: "stress".into(), data, source: None };
+    match judge(&test, result.max_temp_c?) {
+        Verdict::HeldBack => Some(held_back(&test, lang)),
+        Verdict::SlowOnPurpose => Some(slow_on_purpose(&test, lang)),
+        _ => None,
+    }
+}
+
+fn actions(facts: &Facts, input: &Input) -> Vec<Action> {
     let lang = input.lang;
+    let power = input.data.power.as_ref();
+    let too_hot = facts.verdict == Some(Verdict::SlowedByHeat)
+        || facts.often_slowed().is_some()
+        || facts.hot_idle.is_some();
     let mut actions = Vec::new();
-    if level == Level::Attention {
-        actions.extend(input.data.power.as_ref().and_then(|p| power::cooler_profile(p, lang)));
+    if facts.verdict == Some(Verdict::HeldBack) {
+        actions.push(guides::free_the_cpu(lang));
+    }
+    if too_hot {
+        actions.extend(power.and_then(|p| power::cooler_profile(p, lang)));
         actions.push(guides::clean_dust(lang));
         actions.push(guides::thermal_paste(lang));
     }
-    let label = if tested {
+    if facts.verdict == Some(Verdict::SlowOnPurpose) {
+        actions.extend(power.and_then(|p| leave_saving_profile(p, lang)));
+    }
+    let label = if facts.test.is_some() {
         lang.t("Test again", "Tes ulang")
     } else {
         lang.t("Start the load test", "Mulai tes beban")
@@ -247,17 +460,17 @@ fn actions(level: Level, tested: bool, input: &Input) -> Vec<Action> {
     actions
 }
 
-fn measurements(
-    test: Option<(&Entry, f64)>,
-    verdict: Option<Verdict>,
-    hot_idle: Option<f64>,
-    cpu: &Cpu,
-    input: &Input,
-) -> Vec<Measurement> {
-    let lang = input.lang;
-    let mhz = |v: f64| format!("{} MHz", lang.num(v, 0));
+/// Balanced for the next test, if a power saving profile is still on.
+fn leave_saving_profile(power: &Power, lang: Lang) -> Option<Action> {
+    power.profile.as_deref().filter(|name| saves_power(name))?;
+    // `cooler_profile` offers nothing in such a profile, because Balanced makes more heat. Here that
+    // is wanted, so it doesn't get to see the profile.
+    power::cooler_profile(&Power { profile: None, ..power.clone() }, lang)
+}
+
+fn measurements(facts: &Facts, cpu: &Cpu, lang: Lang) -> Vec<Measurement> {
     let mut all = Vec::new();
-    if let Some((entry, max)) = test {
+    if let Some((entry, max)) = facts.test {
         let limit = degrees(HOT, lang);
         all.push(
             Measurement::new(
@@ -267,25 +480,24 @@ fn measurements(
             )
             .hot(max >= HOT),
         );
-        if let Some(speed) = entry.num("avg_mhz_late").or(entry.num("avg_mhz")) {
-            let note = entry
-                .num("start_mhz")
-                .map(|start| lang.t(format!("started at {}", mhz(start)), format!("awalnya {}", mhz(start))));
-            all.push(
-                Measurement::new(
-                    lang.t("CPU speed under load", "Kecepatan CPU saat itu"),
-                    mhz(speed),
-                    note.unwrap_or_default(),
-                )
-                .hot(verdict == Some(Verdict::SlowedByHeat)),
-            );
-        }
+        all.extend(speed(entry, facts.verdict, lang));
         if let Some(watts) = entry.num("avg_w") {
             let name = lang.t("Power under load", "Daya saat kerja berat");
             all.push(Measurement::new(name, format!("{} W", lang.num(watts, 0)), ""));
         }
     }
-    if let Some(idle) = hot_idle {
+    if let Some(everyday) = facts.everyday {
+        let awake = time(everyday.awake, lang);
+        all.push(
+            Measurement::new(
+                lang.t("Slowed by heat", "Melambat karena panas"),
+                time(everyday.slowed, lang),
+                lang.t(format!("of {awake} switched on"), format!("dari {awake} menyala")),
+            )
+            .hot(everyday.often()),
+        );
+    }
+    if let Some(idle) = facts.hot_idle {
         let limit = degrees(HOT_IDLE, lang);
         let note = lang.t(format!("should stay below {limit}"), format!("sebaiknya di bawah {limit}"));
         let name = lang.t("Temperature when idle", "Suhu saat santai");
@@ -300,10 +512,50 @@ fn measurements(
         let name = lang.t("Fan speed", "Kecepatan kipas");
         all.push(Measurement::new(name, format!("{} rpm", lang.num(fan, 0)), ""));
     }
-    if let Some((entry, _)) = test {
+    if let Some((entry, _)) = facts.test {
         all.push(Measurement::new(lang.t("Last tested", "Terakhir dites"), lang.day(&entry.ts), ""));
     }
     all
+}
+
+/// The speed under load, next to the one it should be compared with.
+fn speed(test: &Entry, verdict: Option<Verdict>, lang: Lang) -> Option<Measurement> {
+    let speed = test.num("avg_mhz_late").or(test.num("avg_mhz"))?;
+    let held_back = verdict == Some(Verdict::HeldBack);
+    let note = match (far_below(test), test.num("start_mhz")) {
+        (Some((_, expected)), _) if held_back => {
+            let expected = mhz(expected, lang);
+            lang.t(format!("should be at least {expected}"), format!("seharusnya minimal {expected}"))
+        }
+        (_, Some(start)) => {
+            let start = mhz(start, lang);
+            lang.t(format!("started at {start}"), format!("awalnya {start}"))
+        }
+        _ => String::new(),
+    };
+    let name = lang.t("CPU speed under load", "Kecepatan CPU saat itu");
+    let hot = held_back || verdict == Some(Verdict::SlowedByHeat);
+    Some(Measurement::new(name, mhz(speed, lang), note).hot(hot))
+}
+
+fn mhz(speed: f64, lang: Lang) -> String {
+    format!("{} MHz", lang.num(speed, 0))
+}
+
+/// "< 1 min", "42 min", "3.4 hours" or "33 hours". Fits the last column of the Health page.
+fn time(minutes: f64, lang: Lang) -> String {
+    let unit = lang.t("min", "menit");
+    if minutes < 1.0 {
+        return format!("< 1 {unit}");
+    }
+    if minutes.round() < 60.0 {
+        return format!("{} {unit}", lang.num(minutes, 0));
+    }
+    // One decimal below 10 hours, but not "2.0 hours".
+    let tenths = (minutes / 6.0).round();
+    let digits = usize::from(tenths < 100.0 && tenths % 10.0 != 0.0);
+    let unit = lang.t(if tenths == 10.0 { "hour" } else { "hours" }, "jam");
+    format!("{} {unit}", lang.num(minutes / 60.0, digits))
 }
 
 #[cfg(test)]
@@ -399,6 +651,248 @@ mod tests {
         // The counter rose at once, so it is the braking that keeps it below 90°C.
         assert_eq!(test(85.0, Some(900.0), 25.0).sentence, "Slows down to stay cool");
         assert_eq!(test(85.0, None, 25.0).sentence, "Stays cool under heavy work");
+    }
+
+    /// A test of 0.4, which stores what the CPU can do. An Intel CPU with a guaranteed 2,700 MHz,
+    /// plugged in, that runs at the same low speed from start to end and stays cool.
+    fn stuck(changes: Value) -> Value {
+        let mut test = json!({"seconds": 30, "max_temp_c": 62, "start_mhz": 400, "avg_mhz_late": 400,
+            "throttle_events": 0, "throttle_ms": 0, "base_mhz": 2700, "top_mhz": 4500, "on_ac": true,
+            "profile": "Balanced"});
+        test.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
+        test
+    }
+
+    const HELD_BACK: (Level, &str) = (Level::Attention, "Held back, but not by heat");
+    const NEEDS_POWER: (Level, &str) = (Level::NotChecked, "Needs a test at full speed");
+    const COOL: (Level, &str) = (Level::Good, "Stays cool under heavy work");
+    const HOT_AT_WORK: (Level, &str) = (Level::Attention, "Gets hot under heavy work");
+    const DAILY: (Level, &str) = (Level::Attention, "Slowed by heat in daily use");
+
+    #[test]
+    fn a_cool_cpu_that_is_far_too_slow_is_held_back() {
+        let cases = [
+            (json!({}), HELD_BACK),
+            // The limit is 55% of the guaranteed speed, 1,485 MHz.
+            (json!({"start_mhz": 1484, "avg_mhz_late": 1484}), HELD_BACK),
+            (json!({"start_mhz": 1486, "avg_mhz_late": 1486}), COOL),
+            // Stuck at 800 MHz, which is exactly half.
+            (json!({"base_mhz": 1600, "start_mhz": 800.4, "avg_mhz_late": 800.4}), HELD_BACK),
+            // It began fast, and then something else took over.
+            (json!({"start_mhz": 4000}), HELD_BACK),
+            // A thin laptop at its power limit.
+            (json!({"base_mhz": 1800, "start_mhz": 2600, "avg_mhz_late": 1500}), COOL),
+            // No guaranteed speed, as on AMD: below a quarter of the highest one, 1,125 MHz.
+            (json!({"base_mhz": null, "start_mhz": 1124, "avg_mhz_late": 1124}), HELD_BACK),
+            (json!({"base_mhz": null, "start_mhz": 1125, "avg_mhz_late": 1125}), COOL),
+            // Nothing to compare with, as in every test of an older version.
+            (json!({"base_mhz": null, "top_mhz": null}), COOL),
+            (json!({"base_mhz": 0, "top_mhz": 0}), COOL),
+            (json!({"avg_mhz_late": null}), COOL),
+            // A desktop has no charger, and not every laptop has a tool for the profile.
+            (json!({"on_ac": null, "profile": null}), HELD_BACK),
+            (json!({"profile": "Performance"}), HELD_BACK),
+        ];
+        for (changes, expected) in cases {
+            let check = after_test(stuck(changes.clone()));
+            assert_eq!((check.level, check.sentence.as_str()), expected, "{changes}");
+        }
+    }
+
+    #[test]
+    fn heat_must_be_ruled_out_as_the_reason() {
+        let cases = [
+            // Hot, but the counter says that heat did nothing.
+            (json!({"max_temp_c": 92}), HELD_BACK),
+            // Events that took no time came far below the limit.
+            (json!({"throttle_events": 9, "start_mhz": null}), HELD_BACK),
+            (
+                json!({"throttle_events": 900, "throttle_ms": 9000, "start_mhz": 4000, "max_temp_c": 95}),
+                HOT_AT_WORK,
+            ),
+            (
+                json!({"throttle_events": 900, "throttle_ms": 9000, "start_mhz": null, "max_temp_c": 95}),
+                HOT_AT_WORK,
+            ),
+            (
+                json!({"throttle_events": 900, "throttle_ms": 9000, "start_mhz": 4000, "max_temp_c": 80}),
+                (Level::Good, "Slows down to stay cool"),
+            ),
+            // Without a counter the temperature decides.
+            (json!({"throttle_events": null, "throttle_ms": null}), HELD_BACK),
+            (
+                json!({"throttle_events": null, "throttle_ms": null, "max_temp_c": 90, "start_mhz": 4000}),
+                HOT_AT_WORK,
+            ),
+            (json!({"throttle_events": null, "throttle_ms": null, "start_temp_c": 92}), COOL),
+        ];
+        for (changes, expected) in cases {
+            let check = after_test(stuck(changes.clone()));
+            assert_eq!((check.level, check.sentence.as_str()), expected, "{changes}");
+        }
+    }
+
+    #[test]
+    fn slow_on_battery_or_to_save_power_is_no_finding() {
+        for (changes, when) in [
+            (json!({"on_ac": false}), "The test ran on battery, where"),
+            (json!({"profile": "power-saver"}), "The test ran in a power saving profile, where"),
+            (json!({"on_ac": false, "profile": "Battery"}), "ran on battery and in a power saving profile,"),
+        ] {
+            let check = after_test(stuck(changes.clone()));
+            assert_eq!((check.level, check.sentence.as_str()), NEEDS_POWER, "{changes}");
+            assert_eq!((check.value.as_str(), check.meter), ("test again", None));
+            assert!(check.detail.text.contains(when), "{}", check.detail.text);
+            assert_eq!(labels(&check), ["Test again"]);
+            assert!(check.detail.measurements.iter().all(|m| !m.hot), "{:?}", check.detail.measurements);
+        }
+        // Fast enough or hot, so the test counts all the same.
+        let fast = stuck(json!({"on_ac": false, "start_mhz": 3000, "avg_mhz_late": 2900}));
+        assert_eq!(after_test(fast).sentence, COOL.1);
+        let hot = stuck(json!({"on_ac": false, "profile": "Battery", "start_mhz": 3000, "max_temp_c": 95,
+            "throttle_events": 900, "throttle_ms": 9000}));
+        assert_eq!(after_test(hot).sentence, HOT_AT_WORK.1);
+        // The profile is still on, so the next test would end the same way.
+        let mut data = sample();
+        data.power.as_mut().unwrap().profile = Some("Battery".into());
+        let check =
+            line(&data, &[entry("2026-12-20", "stress", stuck(json!({"profile": "Battery"})))], "cooling");
+        assert_eq!(labels(&check), ["Use the Balanced power profile", "Test again"]);
+    }
+
+    fn labels(check: &Check) -> Vec<&str> {
+        check.detail.actions.iter().map(|a| a.label.as_str()).collect()
+    }
+
+    #[test]
+    fn a_held_back_cpu_is_explained_with_both_speeds() {
+        let check = after_test(stuck(json!({})));
+        assert_eq!((check.value.as_str(), check.meter), ("400 MHz", None));
+        let text = "The CPU ran at only 400 MHz under load, although it should reach at least 2,700 MHz.";
+        assert!(check.detail.text.starts_with(text), "{}", check.detail.text);
+        assert_eq!(labels(&check), ["Find out what holds the CPU back", "Test again"]);
+        let speed = measured(&check, "CPU speed under load").unwrap();
+        assert_eq!((speed.value.as_str(), speed.note.as_str()), ("400 MHz", "should be at least 2,700 MHz"));
+        assert!(speed.hot && !measured(&check, "Temperature under load").unwrap().hot);
+        // Without a guaranteed speed it promises only what it judges by.
+        let amd = after_test(stuck(json!({"base_mhz": null})));
+        assert!(amd.detail.text.contains("at least 1,125 MHz"), "{}", amd.detail.text);
+    }
+
+    /// The sample laptop, slowed down by heat for this long.
+    fn slowed_for(minutes: f64, awake_minutes: f64) -> Data {
+        let mut data = sample();
+        let cpu = data.cpu.as_mut().unwrap();
+        (cpu.pkg_throttle_ms, cpu.awake_s) = (Some(minutes * 60_000.0), Some(awake_minutes * 60.0));
+        data
+    }
+
+    #[test]
+    fn heat_in_everyday_use_needs_no_test() {
+        let sentence = |data: &Data| line(data, &[], "cooling").sentence;
+        let nothing = "Needs a 30-second test";
+        assert_eq!(sentence(&slowed_for(10.0, 1000.0)), DAILY.1);
+        assert_eq!(sentence(&slowed_for(9.9, 60.0)), nothing, "too short");
+        assert_eq!(sentence(&slowed_for(10.0, 1001.0)), nothing, "too seldom");
+        let check = line(&slowed_for(202.0, 2009.0), &[], "cooling");
+        assert_eq!((check.level, check.value.as_str(), check.meter), (Level::Attention, "3.4 hours", None));
+        assert!(check.detail.text.contains("for 3.4 hours since the laptop was started"));
+        assert!(!check.detail.text.contains("test"), "{}", check.detail.text);
+        let actions = [
+            "Use the Balanced power profile",
+            "Clean the dust from the fans",
+            "Replace the thermal paste",
+            "Start the load test",
+        ];
+        assert_eq!(labels(&check), actions);
+        let heat = measured(&check, "Slowed by heat").unwrap();
+        assert_eq!(
+            (heat.value.as_str(), heat.note.as_str(), heat.hot),
+            ("3.4 hours", "of 33 hours switched on", true)
+        );
+        // Too little for a finding is still worth a line, and nothing at all is not.
+        let check = line(&slowed_for(0.2, 2009.0), &[], "cooling");
+        let heat = measured(&check, "Slowed by heat").unwrap();
+        assert_eq!((heat.value.as_str(), heat.hot), ("< 1 min", false));
+        assert_eq!(measured(&line(&slowed_for(0.0, 2009.0), &[], "cooling"), "Slowed by heat"), None);
+        assert_eq!(measured(&line(&sample(), &[], "cooling"), "Slowed by heat"), None);
+    }
+
+    /// Every finding of a load test with and without heat in everyday use and while idle.
+    #[test]
+    fn one_verdict_wins_and_the_others_are_told() {
+        let heat = json!({"max_temp_c": 95, "start_mhz": 4000, "avg_mhz_late": 3000, "throttle_events": 900,
+            "throttle_ms": 9000});
+        let warm = json!({"max_temp_c": 95, "start_mhz": 4000, "avg_mhz_late": 3900, "throttle_events": 9,
+            "throttle_ms": 90});
+        let limit = json!({"max_temp_c": 95, "start_mhz": 4000, "avg_mhz_late": 3000});
+        let brakes = json!({"max_temp_c": 85, "start_mhz": 4000, "avg_mhz_late": 3000, "throttle_events": 900,
+            "throttle_ms": 9000});
+        let unknown = json!({"max_temp_c": 95, "start_mhz": null, "avg_mhz_late": 3000,
+            "throttle_events": null, "throttle_ms": null});
+        let cool = json!({"start_mhz": 4000, "avg_mhz_late": 4000});
+        let idle = (Level::Attention, "Runs hot even when idle");
+        let good = |sentence| (Level::Good, sentence);
+        // The test, then the line alone, with heat in everyday use, and hot while idle.
+        let cases = [
+            (None, (Level::NotChecked, "Needs a 30-second test"), DAILY, idle),
+            (Some(cool), COOL, DAILY, idle),
+            (Some(brakes), good("Slows down to stay cool"), DAILY, idle),
+            (Some(warm), good("Warm, but keeps its speed"), DAILY, idle),
+            (Some(limit), good("Warm, but not slowed by heat"), DAILY, idle),
+            (Some(unknown), good("Hot, unclear if it gets slower"), DAILY, idle),
+            (Some(heat), HOT_AT_WORK, HOT_AT_WORK, HOT_AT_WORK),
+            (Some(json!({})), HELD_BACK, HELD_BACK, HELD_BACK),
+            (Some(json!({"on_ac": false})), NEEDS_POWER, DAILY, idle),
+        ];
+        for (changes, alone, daily, hot_idle) in cases {
+            let history: Vec<Entry> =
+                changes.iter().map(|c| entry("2026-12-20", "stress", stuck(c.clone()))).collect();
+            let mut both = slowed_for(202.0, 2009.0);
+            both.cpu.as_mut().unwrap().temp_idle_c = Some(75.0);
+            for (data, expected) in [
+                (sample(), alone),
+                (slowed_for(9.0, 60.0), alone),
+                (slowed_for(202.0, 2009.0), daily),
+                (idle_at(75.0, 0.1), hot_idle),
+                (both.clone(), daily),
+            ] {
+                let check = line(&data, &history, "cooling");
+                assert_eq!((check.level, check.sentence.as_str()), expected, "{changes:?}");
+                // Whichever wins, the page tells each fact once and offers the remedies once.
+                let (cpu, text) = (data.cpu.as_ref().unwrap(), &check.detail.text);
+                let slowed = cpu.pkg_throttle_ms == Some(202.0 * 60_000.0);
+                assert_eq!(text.matches("3.4 hours").count(), usize::from(slowed), "{text}");
+                let idle = cpu.temp_idle_c == Some(75.0);
+                assert_eq!(text.matches("75°C").count(), usize::from(idle), "{text}");
+                let labels = labels(&check);
+                let hot = slowed || idle || alone == HOT_AT_WORK;
+                assert_eq!(labels.contains(&"Clean the dust from the fans"), hot, "{labels:?}");
+                let held_back = labels.first() == Some(&"Find out what holds the CPU back");
+                assert_eq!(held_back, alone == HELD_BACK, "{labels:?}");
+                assert_eq!(check.detail.actions.last().unwrap().kind, ActionKind::StressTest);
+            }
+        }
+    }
+
+    #[test]
+    fn times_are_short_and_never_round_to_something_odd() {
+        let cases = [
+            (0.4, "< 1 min"),
+            (1.0, "1 min"),
+            (59.4, "59 min"),
+            (59.6, "1 hour"),
+            (66.0, "1.1 hours"),
+            (120.0, "2 hours"),
+            (202.0, "3.4 hours"),
+            (597.5, "10 hours"),
+            (2009.0, "33 hours"),
+            (74_040.0, "1,234 hours"),
+        ];
+        for (minutes, text) in cases {
+            assert_eq!(time(minutes, Lang::En), text);
+        }
+        assert_eq!((time(202.0, Id), time(42.0, Id)), ("3,4 jam".into(), "42 menit".into()));
     }
 
     #[test]

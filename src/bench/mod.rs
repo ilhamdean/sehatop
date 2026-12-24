@@ -46,6 +46,17 @@ pub struct StressResult {
     /// Times the CPU slowed itself down because of heat (Intel only).
     pub throttle_events: Option<f64>,
     pub temp_after_cooldown: Option<f64>,
+    /// The rest is new in 0.4. It tells whether the CPU was far too slow, and whether heat, the
+    /// battery or the power profile explains that, also long after the test.
+    ///
+    /// How long heat slowed the CPU down (Intel only).
+    pub throttle_ms: Option<f64>,
+    /// Guaranteed and highest speed, averaged over all CPUs like the speeds above.
+    pub base_mhz: Option<f64>,
+    pub top_mhz: Option<f64>,
+    /// Charger and power profile at the start.
+    pub on_ac: Option<bool>,
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]

@@ -85,7 +85,7 @@ fn parse_psi(pressure: &str) -> Option<f64> {
     some.split_whitespace().find_map(|f| f.strip_prefix("avg300="))?.parse().ok()
 }
 
-pub(super) fn power() -> Power {
+pub fn power() -> Power {
     let (tool, profile) = profile();
     Power {
         on_ac: on_ac_from(Path::new("/sys")),
