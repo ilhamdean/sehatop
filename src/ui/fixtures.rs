@@ -11,7 +11,7 @@ use super::drawn::Click;
 use super::frame::draw;
 use super::layout::{Focus, Layout};
 use super::theme::Theme;
-use crate::checks::{Action, ActionKind, Check, Detail, Level, Measurement};
+use crate::checks::{Action, ActionKind, Change, Check, Detail, Level, Measurement};
 use crate::clean::{Item, Job, Work};
 use crate::history::Trend;
 use crate::lang::Lang;
@@ -115,7 +115,19 @@ pub fn screen(mut app: App, width: u16, height: u16) -> String {
 fn check(id: &'static str, level: Level, texts: [&str; 3], meter: Option<f64>) -> Check {
     let [name, sentence, value] = texts.map(String::from);
     let detail = Detail { title: format!("{name}: {sentence}"), ..Detail::default() };
-    Check { id, level, urgent: false, name, sentence, value, meter, detail }
+    Check {
+        id,
+        level,
+        urgent: false,
+        name,
+        sentence,
+        value,
+        meter,
+        reason: "",
+        not_ruled_out: vec![],
+        weight: None,
+        detail,
+    }
 }
 
 fn action(label: &str, hint: &str, kind: ActionKind) -> Action {
@@ -183,14 +195,18 @@ fn cooling_detail() -> Detail {
             "Start the laptop and test again.".into(),
         ],
     };
-    let command = ["system76-power", "profile", "balanced"].map(String::from).to_vec();
+    let change = Change {
+        commands: vec![["system76-power", "profile", "balanced"].map(String::from).to_vec()],
+        done: "The power profile changed from Performance to Balanced.".into(),
+        undo: None,
+    };
     Detail {
         title: "Cooling: gets hot under heavy work".into(),
         text: "The CPU reaches 95°C, then slows itself down so it won't get hotter. \
                Heavy work such as builds takes longer."
             .into(),
         actions: vec![
-            action("Use the Balanced power profile", "applies right away", ActionKind::Apply(vec![command])),
+            action("Use the Balanced power profile", "applies right away", ActionKind::Apply(change)),
             action("Clean the dust from the fans", "open guide", guide("Clean the dust from the fans")),
             action("Replace the thermal paste", "open guide", guide("Replace the thermal paste")),
             action("Test again", "30 seconds", ActionKind::StressTest),
@@ -208,7 +224,16 @@ fn cooling_detail() -> Detail {
 /// A line that `true` would clean, named after its key.
 pub fn item(key: &'static str, size: Option<u64>, ticked: bool) -> Item {
     let job = Job { shown: "true".into(), work: Work::Command(vec!["true".into()]) };
-    Item { key, name: key.into(), note: "Rebuilt automatically".into(), size, job: Some(job), ticked }
+    Item {
+        key,
+        name: key.into(),
+        note: "Rebuilt automatically".into(),
+        about: "Made again when it is needed.".into(),
+        size,
+        job: Some(job),
+        ticked,
+        folders: Vec::new(),
+    }
 }
 
 pub fn items() -> Vec<Item> {
@@ -219,15 +244,13 @@ pub fn items() -> Vec<Item> {
             false => Work::Command(vec!["true".into()]),
         };
         let job = Some(Job { shown: shown.into(), work });
-        Item { key, name: name.into(), note: note.into(), size, job, ticked }
+        Item { name: name.into(), note: note.into(), job, ..item(key, size, ticked) }
     };
     let look = |key, name: &str, note: &str, size| Item {
-        key,
         name: name.into(),
         note: note.into(),
-        size,
         job: None,
-        ticked: false,
+        ..item(key, size, false)
     };
     let rebuilt = "Rebuilt on the next build";
     vec![

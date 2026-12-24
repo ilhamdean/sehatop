@@ -16,7 +16,7 @@ use super::scroll::{At, List};
 use super::sheet::Sheet;
 use super::table::{self, Columns};
 use super::text::{sentences, width, wrap};
-use crate::checks::{Check, Measurement};
+use crate::checks::{ActionKind, Check, Measurement};
 use crate::lang::Lang;
 
 /// First row under the title.
@@ -133,7 +133,9 @@ fn draw_check(app: &App, check: &Check, c: &mut Canvas) {
             Row::Action { index, first, label } => {
                 let selected = selected && *index == app.pane.at.line;
                 let hint = if *first { &check.detail.actions[*index].hint } else { "" };
-                action(c, y, (*index, *first), label, hint, selected);
+                let kind = &check.detail.actions[*index].kind;
+                let quiet = matches!(kind, ActionKind::PutAside(_) | ActionKind::BringBack(_));
+                action(c, y, (*index, *first), label, hint, (selected, quiet));
                 if selected {
                     c.select(y, 1, app.focus == Focus::Pane);
                 }
@@ -163,14 +165,26 @@ fn title(c: &mut Canvas, check: &Check, beside_the_list: bool) {
     c.put(0, 0, sign, strong);
 }
 
-fn action(c: &mut Canvas, y: u16, (index, first): (usize, bool), label: &str, hint: &str, selected: bool) {
+/// `quiet` is for what only sorts the list. It solves nothing, so it steps back behind the others.
+fn action(
+    c: &mut Canvas,
+    y: u16,
+    (index, first): (usize, bool),
+    label: &str,
+    hint: &str,
+    (selected, quiet): (bool, bool),
+) {
     // The number is the key that runs it, so there is none after 9.
     if first && index < 9 {
-        let key = (index + 1).to_string();
-        c.put(0, y, &key, c.theme.blue().add_modifier(Modifier::BOLD));
+        let weight = if quiet && !selected { Modifier::empty() } else { Modifier::BOLD };
+        c.put(0, y, &(index + 1).to_string(), c.theme.blue().add_modifier(weight));
     }
     let end = c.put_right(c.width(), y, hint, c.theme.muted());
-    let style = if selected { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() };
+    let style = match (selected, quiet) {
+        (true, _) => Style::new().add_modifier(Modifier::BOLD),
+        (false, true) => c.theme.muted(),
+        (false, false) => Style::new(),
+    };
     c.put_fit(LABEL, y, label, end, style);
     c.click_lines(y, 1, Click::Action(index));
 }
@@ -208,7 +222,7 @@ mod tests {
     };
     use super::super::theme::Theme;
     use super::*;
-    use crate::checks::{Action, ActionKind};
+    use crate::checks::Action;
     use crate::clean::ScanEvent;
     use crate::lang::Lang::{En, Id};
 

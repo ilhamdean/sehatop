@@ -74,6 +74,7 @@ fn group_name(level: Level, lang: Lang) -> &'static str {
         Level::Suggestion => lang.t("Suggestions", "Saran"),
         Level::NotChecked => lang.t("Not checked yet", "Belum diperiksa"),
         Level::Good => lang.t("Good", "Baik"),
+        Level::Known => lang.t("Known", "Sudah tahu"),
     }
 }
 
@@ -84,6 +85,7 @@ pub fn mark(level: Level, urgent: bool, theme: Theme) -> (&'static str, Style) {
         Level::Suggestion => ("●", theme.blue()),
         Level::NotChecked => ("○", theme.muted()),
         Level::Good => ("✓", theme.green()),
+        Level::Known => ("–", theme.muted()),
     };
     (mark, if urgent { theme.red() } else { style })
 }
@@ -92,7 +94,7 @@ pub fn draw(app: &App, c: &mut Canvas) {
     c.wheel(View::List);
     let nothing_to_do = !app.checking()
         && app.checks.iter().any(|check| check.level == Level::Good)
-        && app.checks.iter().all(|check| check.level >= Level::NotChecked);
+        && app.checks.iter().all(|check| matches!(check.level, Level::NotChecked | Level::Good));
     let style = if nothing_to_do { c.theme.green() } else { Style::new() };
     c.headline(app.headline(), style, "", Style::new());
 
@@ -118,9 +120,11 @@ fn draw_line(c: &mut Canvas, y: u16, check: &Check, selected: bool, beside_a_pan
     let theme = c.theme;
     let weight = |on: bool| if on { Modifier::BOLD } else { Modifier::empty() };
     let (sign, accent) = mark(check.level, check.urgent, theme);
-    // An open question is not a finding, so its mark stays quiet.
-    c.put(0, y, sign, accent.add_modifier(weight(check.level != Level::NotChecked)));
-    c.put_fit(NAME, y, &check.name, SENTENCE - 1, Style::new().add_modifier(weight(selected)));
+    // An open question is not a finding, and what the user knows is no news, so these stay quiet.
+    let quiet = matches!(check.level, Level::NotChecked | Level::Known);
+    c.put(0, y, sign, accent.add_modifier(weight(!quiet)));
+    let name = if check.level == Level::Known && !selected { theme.muted() } else { Style::new() };
+    c.put_fit(NAME, y, &check.name, SENTENCE - 1, name.add_modifier(weight(selected)));
 
     let value = match check.level {
         _ if check.urgent || check.level == Level::Attention => accent,
@@ -254,6 +258,28 @@ mod tests {
         assert_eq!(headline(good.clone()), Color::Green);
         assert_eq!(headline([vec![open.clone()], good].concat()), Color::Green);
         assert_eq!(headline(vec![open]), Color::Reset, "nothing has been checked yet");
+    }
+
+    #[test]
+    fn what_the_user_knows_is_the_last_group_and_quiet() {
+        let mut list: Vec<Check> = checks().into_iter().filter(|c| c.level == Level::Good).collect();
+        let mut battery = checks().remove(1);
+        battery.level = Level::Known;
+        list.push(battery);
+        let mut a = with_checks(app(En), list);
+        for (w, h) in [(80, 24), (113, 33)] {
+            let buffer = render(&mut a, w, h);
+            let shown = page(&mut a, w, h);
+            let row = shown.iter().position(|l| l.starts_with("– Battery")).expect("a line with its mark");
+            assert_eq!(shown[row - 1], "Known");
+            assert!(shown[row + 1..].iter().all(String::is_empty), "{shown:#?}");
+            let area = a.layout().list();
+            let style = |x: u16| buffer[(area.x + x, area.y + row as u16)].style();
+            // Neither the mark nor the name stands out.
+            assert_eq!((style(0), style(NAME)), (style(area.width - 1), style(area.width - 1)));
+            let headline = buffer[(area.x, area.y)].fg;
+            assert_eq!(headline, Color::Reset, "not healthy only because the user knows about it");
+        }
     }
 
     #[test]

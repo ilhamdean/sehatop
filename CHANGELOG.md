@@ -2,6 +2,25 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - UNRELEASED
+
+The list stays on the left and the details open next to it, and there are five new things it can tell or do.
+
+### Added
+- In a window of 100 columns or more, the details of the selected line are shown on the right. In a smaller one, Enter opens them as a page, as before.
+- `?` shows all keys. The mouse works too: click a line, a page or an action, and scroll.
+- After an action, a line at the bottom says what changed. Where it can be changed back, `u` does that.
+- The load test finds a CPU that is held back although it is cool, for example by a weak charger. Until now this was called "Stays cool under heavy work".
+- On Intel CPUs, the Cooling line needs no test any more to find heat problems: the CPU counts how long heat has slowed it down since the last start.
+- A line for a Linux version that gets no more security updates, or soon won't, with the steps to move to a newer one.
+- Clean up finds `node_modules` and the build folders of Next.js and Nuxt in projects that nobody has touched for 30 days.
+- "I know about this" puts a problem aside until it gets worse.
+
+### Changed
+- The right and left arrow keys go into the details and back. Tab and the number keys change the page.
+- Clean up leaves a project alone when a running program or container uses anything in it, and not only its build folder.
+- `sehatop json` also has the end of support, the base speed of the CPU and how long heat slowed it down.
+
 ## [0.3.0] - 2026-12-24
 
 sehatop no longer asks you to install other programs, and it can update itself.
@@ -50,6 +69,7 @@ Rilis pertama.
 - Riwayat JSONL untuk tren baterai, umur SSD, dan hasil tes.
 - Dukungan suhu CPU Intel (`coretemp`) dan AMD (`k10temp`, `zenpower`), serta kipas dari driver asus, thinkpad, dell_smm, hp, dan applesmc.
 
+[0.4.0]: https://github.com/ilhamdean/sehatop/releases/tag/v0.4.0
 [0.3.0]: https://github.com/ilhamdean/sehatop/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ilhamdean/sehatop/releases/tag/v0.2.0
 [0.1.0]: https://github.com/ilhamdean/sehatop/releases/tag/v0.1.0

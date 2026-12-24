@@ -130,10 +130,11 @@ mod tests {
     use super::super::fixtures::{
         app, bar, checks, click, footer, items, key, lines, notes, open, render, trends, with_checks,
     };
-    use super::super::message::Tone;
+    use super::super::message::{Tone, Undo};
     use super::*;
     use crate::clean::ScanEvent;
     use crate::history::Entry;
+    use crate::known::Known;
     use crate::lang::Lang::{self, En, Id};
     use crate::model::{self, Disk, Smart};
 
@@ -218,7 +219,8 @@ mod tests {
         let view = |(edit, history): Laptop, asks: bool| {
             let mut data = model::sample();
             edit(data.disk.as_mut().unwrap());
-            let mut a = with_checks(app(lang), crate::checks::evaluate(&data, history, lang));
+            let mut a =
+                with_checks(app(lang), crate::checks::evaluate(&data, history, &Known::default(), lang));
             open(&mut a, "ssd");
             if asks {
                 key(&mut a, KeyCode::Enter);
@@ -291,6 +293,23 @@ mod tests {
     }
 
     #[test]
+    fn a_short_result_moves_nothing_on_any_page() {
+        for mut a in views(En).into_iter().filter(|a| a.dialog.is_none() && !a.help) {
+            a.temperatures = std::iter::repeat_n(Some(63.0), 120).collect();
+            for (w, h) in WINDOWS {
+                a.message = None;
+                let mut before = lines(&render(&mut a, w, h));
+                a.say(Tone::Good, "The charge limit is 80% now.");
+                let after = lines(&render(&mut a, w, h));
+                let row = usize::from(a.layout().bar.y);
+                assert_eq!(before[row], "", "{w}x{h}");
+                before[row] = "    ✓ The charge limit is 80% now.".into();
+                assert_eq!(after, before, "{w}x{h}");
+            }
+        }
+    }
+
+    #[test]
     fn a_long_message_can_be_read_completely_in_every_window() {
         for lang in [En, Id] {
             for trouble in crate::update::troubles() {
@@ -315,13 +334,13 @@ mod tests {
                 a.say(Tone::Good, "The Balanced profile is on. ".repeat(4).trim());
                 let without = bar(&mut a, w, h);
                 assert!(!without.contains(label), "{without}");
-                a.message.as_mut().unwrap().undo = Some(Effect::Apply(Vec::new()));
+                a.message.as_mut().unwrap().undo = Some(Undo::BringBack("battery"));
                 let page = lines(&render(&mut a, w, h));
                 let first = &page[usize::from(a.layout().bar.y)];
                 assert!(first.ends_with(&format!("  {label}")), "{first}");
                 assert_eq!(first.chars().count(), usize::from(w.min(150)) - 3, "{first}");
                 let effects = click(&mut a, Click::Key(KeyCode::Char('u')));
-                assert_eq!((effects, a.message()), (vec![Effect::Apply(Vec::new())], None));
+                assert_eq!((effects, a.message()), (vec![Effect::PutAside("battery")], None));
             }
         }
     }
@@ -348,7 +367,7 @@ mod tests {
     #[test]
     fn a_message_without_end_leaves_the_rest_of_the_window_alone() {
         let mut a = with_checks(app(En), checks());
-        a.on_event(Event::Applied(Err("much too long ".repeat(200))));
+        a.on_event(Event::TerminalDone(Err("much too long ".repeat(200))));
         let page = lines(&render(&mut a, 60, 16));
         assert!(page[0].contains("Health") && page[2].contains("things need"), "{page:#?}");
         assert!(page[15].ends_with("q quit"), "{page:#?}");

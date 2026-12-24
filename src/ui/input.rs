@@ -86,14 +86,6 @@ impl App {
         }
     }
 
-    fn undo(&mut self) -> Vec<Effect> {
-        let undo = self.message.as_mut().and_then(|message| message.undo.take());
-        if undo.is_some() {
-            self.message = None;
-        }
-        undo.into_iter().collect()
-    }
-
     fn quit(&mut self) -> Vec<Effect> {
         // What still waits for a password simply doesn't run then.
         if self.cleanup.cleaning() && !self.cleanup.waiting() {
@@ -334,6 +326,7 @@ mod tests {
         app, bar, checks, click, item, items, key, keys, lines, mouse, notes, open, page, pane, render,
         trends, with_checks,
     };
+    use super::super::message::Undo;
     use super::*;
     use crate::checks::Check;
     use crate::clean::ScanEvent;
@@ -405,10 +398,12 @@ mod tests {
 
     #[test]
     fn enter_runs_nothing_that_a_long_message_hides() {
-        let mut a = with_checks(app(En), checks());
+        let mut list = checks();
+        list[4].detail.text = "This is the first sentence. This is the second one.".into();
+        let mut a = with_checks(app(En), list);
         a.resize(60, 16);
         open(&mut a, "updates");
-        a.on_event(Event::Applied(Err("word ".repeat(100))));
+        a.on_event(Event::TerminalDone(Err("word ".repeat(100))));
         let hidden = lines(&render(&mut a, 60, 16)).join("\n");
         assert!(!hidden.contains("Update sehatop"), "{hidden}");
         assert!(key(&mut a, KeyCode::Enter).is_empty() && a.dialog.is_none(), "now it is in view");
@@ -420,7 +415,7 @@ mod tests {
     #[test]
     fn a_result_stays_until_it_is_put_away() {
         let done = |a: &mut App| {
-            a.on_event(Event::Applied(Ok(())));
+            a.on_event(Event::TerminalDone(Ok(())));
             assert_eq!(bar(a, 113, 33), "✓ Done");
         };
         let mut a = with_checks(app(En), checks());
@@ -449,8 +444,8 @@ mod tests {
         a.say(Tone::Good, "The profile is Balanced");
         assert!(key(&mut a, KeyCode::Char('u')).is_empty());
         assert!(a.message().is_some(), "nothing to undo, so the result stays");
-        a.message.as_mut().unwrap().undo = Some(Effect::Apply(Vec::new()));
-        assert_eq!(key(&mut a, KeyCode::Char('u')), [Effect::Apply(Vec::new())]);
+        a.message.as_mut().unwrap().undo = Some(Undo::BringBack("battery"));
+        assert_eq!(key(&mut a, KeyCode::Char('u')), [Effect::PutAside("battery")]);
         assert!(key(&mut a, KeyCode::Char('u')).is_empty());
     }
 

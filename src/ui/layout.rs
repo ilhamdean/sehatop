@@ -69,10 +69,11 @@ impl Layout {
         let footer = height.saturating_sub(1 + blank);
         let top = blank + 2;
         // The names of the pages and some of the page always stay in view.
-        let bar = bar.min(footer.saturating_sub(blank + top + 4));
-        let bar_top = footer.saturating_sub(blank + bar);
-        let end = if bar > 0 { bar_top } else { footer }.saturating_sub(1).max(top);
-        let split = (width >= WIDE).then(|| Split::new(right_edge(width), top, end - top));
+        let bar = bar.min(footer.saturating_sub(top + 4));
+        // A message of one line fits into the blank row above the footer, so nothing moves for it.
+        let bar_top = footer.saturating_sub(bar.max(1));
+        let end = bar_top.max(top);
+        let split = (width >= WIDE).then(|| Split::new(right_edge(width), top, end - top, bar > 0));
         // The first line stands on the same row on every page, with a pane beside it or without.
         let page = top + u16::from(split.is_some());
         Layout {
@@ -96,11 +97,12 @@ impl Layout {
 }
 
 impl Split {
-    fn new(right: u16, top: u16, height: u16) -> Split {
+    fn new(right: u16, top: u16, height: u16, bar_below: bool) -> Split {
         let room = right - EDGE - GAP;
         // The list needs less: a name, a meter and a value.
         let list = (room * 2).div_ceil(5).clamp(38, 50);
-        let surface = Rect::new(EDGE + list + GAP, top, room - list, height);
+        // The surface has blank rows of its own. The last one keeps it apart from a message below.
+        let surface = Rect::new(EDGE + list + GAP, top, room - list, height - u16::from(bar_below));
         Split {
             list: Rect::new(EDGE + INDENT, top + 1, list - INDENT - 1, height.saturating_sub(1)),
             surface,
@@ -141,12 +143,21 @@ mod tests {
     }
 
     #[test]
-    fn the_result_bar_takes_its_rows_from_the_page() {
-        let bar = Layout::new(110, 32, 1);
-        assert_eq!((bar.bar.y, bar.bar.height), (28, 1));
-        assert_eq!(bar.split.unwrap().surface.bottom(), 27);
-        let short = Layout::new(60, 16, 2);
-        assert_eq!((short.bar.y, short.bar.height, short.page.bottom()), (13, 2, 12));
+    fn a_message_of_one_line_moves_nothing() {
+        for (w, h) in [(60, 16), (80, 24), (113, 33), (200, 50)] {
+            let (without, with) = (Layout::new(w, h, 0), Layout::new(w, h, 1));
+            assert_eq!((with.bar.y, with.bar.height), (with.footer.y - 1, 1));
+            assert_eq!((with.page, with.footer, with.header), (without.page, without.footer, without.header));
+            let texts = |layout: &Layout| layout.split.map(|split| (split.list, split.pane));
+            assert_eq!(texts(&with), texts(&without));
+            assert!(with.split.is_none_or(|split| split.surface.bottom() < with.bar.y));
+        }
+    }
+
+    #[test]
+    fn a_longer_message_takes_rows_from_the_page() {
+        let short = Layout::new(60, 16, 3);
+        assert_eq!((short.bar.y, short.bar.height, short.page.bottom()), (12, 3, 12));
         // However long it is, there is something left above it.
         for (w, h) in [(60, 16), (100, 24), (200, 50)] {
             let layout = Layout::new(w, h, 99);

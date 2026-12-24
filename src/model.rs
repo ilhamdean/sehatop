@@ -22,6 +22,28 @@ pub struct System {
     pub uptime_s: Option<f64>,
     /// 1, 5 and 15 minute load averages.
     pub load: Option<[f64; 3]>,
+    /// `None` when nobody says how long, and on distributions without versions.
+    pub support: Option<Support>,
+}
+
+/// How long this version of Linux gets security updates, as days like "2029-05-31".
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Support {
+    /// The last day with security updates.
+    pub until: String,
+    /// The last day of the normal support, where an extended one follows: Debian LTS, or Ubuntu Pro
+    /// when this laptop has it.
+    pub normal_until: Option<String>,
+    /// `None` when sehatop doesn't know how this distribution moves to its next version.
+    pub upgrade_tool: Option<UpgradeTool>,
+}
+
+/// The program that moves this Linux to a newer version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpgradeTool {
+    DoReleaseUpgrade,
+    DnfSystemUpgrade,
 }
 
 /// One cheap reading of the sensors, taken every second.
@@ -46,10 +68,18 @@ pub struct Cpu {
     /// Temperature at which the CPU protects itself, when the driver reports it.
     pub temp_max_c: Option<f64>,
     pub mhz: Option<f64>,
+    /// Highest speed of the fastest core.
     pub max_mhz: Option<f64>,
+    /// Guaranteed speed, averaged over all CPUs like `mhz`. Only with the `intel_pstate` driver.
+    pub base_mhz: Option<f64>,
     pub fan_cpu: Option<f64>,
     pub fan_gpu: Option<f64>,
+    /// Times the CPU was slowed down by heat since the start (Intel only).
     pub pkg_throttle: Option<f64>,
+    /// How long that was in all, in milliseconds (Intel only, since Linux 5.5).
+    pub pkg_throttle_ms: Option<f64>,
+    /// Seconds since the start without the time asleep, the clock that `pkg_throttle_ms` runs on.
+    pub awake_s: Option<f64>,
     pub governor: Option<String>,
     pub epp: Option<String>,
 }
@@ -68,6 +98,9 @@ pub struct Power {
     pub tool: Option<ProfileTool>,
     /// As the tool reports it: "Balanced" (system76-power) or "balanced" (powerprofilesctl).
     pub profile: Option<String>,
+    /// What the kernel reports: "quiet", "balanced", "performance". Other programs than the tool
+    /// above can set it too, such as asusd.
+    pub platform_profile: Option<String>,
     /// system76-power graphics mode: integrated, hybrid, nvidia, compute.
     pub graphics: Option<String>,
     pub asusd: Option<Asusd>,
@@ -298,6 +331,7 @@ pub fn sample() -> Data {
             os: some("Pop!_OS 24.04 LTS"),
             uptime_s: Some(36_000.0),
             load: Some([0.3, 0.3, 0.2]),
+            support: Some(Support { until: "2029-05-31".into(), ..Support::default() }),
         }),
         cpu: Some(Cpu {
             temp_c: Some(63.0),
@@ -305,9 +339,12 @@ pub fn sample() -> Data {
             temp_max_c: Some(100.0),
             mhz: Some(1993.5),
             max_mhz: Some(4500.0),
+            base_mhz: Some(2700.0),
             fan_cpu: Some(2300.0),
             fan_gpu: Some(2400.0),
             pkg_throttle: Some(268.0),
+            pkg_throttle_ms: None,
+            awake_s: Some(36_000.0),
             governor: some("powersave"),
             epp: some("balance_performance"),
         }),
@@ -315,6 +352,7 @@ pub fn sample() -> Data {
             on_ac: Some(true),
             tool: Some(ProfileTool::System76Power),
             profile: some("Performance"),
+            platform_profile: some("performance"),
             graphics: some("hybrid"),
             asusd: Some(Asusd {
                 on_ac: some("Balanced"),

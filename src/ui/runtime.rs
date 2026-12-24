@@ -16,7 +16,9 @@ use super::frame::draw;
 use super::terminal::{Screen, read_visibly, restore, run_visibly, say, wait_for_enter};
 use super::test_run::STRESS_SECONDS;
 use super::theme::Theme;
+use crate::checks::Check;
 use crate::clean::{CleanEvent, Item, ScanEvent};
+use crate::known::{self, Known};
 use crate::lang::Lang;
 use crate::model::Release;
 use crate::{bench, checks, clean, collect, history, update, util};
@@ -47,7 +49,8 @@ pub fn run(lang: Lang) -> io::Result<()> {
     watch_signals(jobs.clone(), screen.lent.clone())?;
     let (tx, rx) = channel();
     let app = App::new(lang, theme, Vec::new());
-    let mut runtime = Runtime { app, screen, jobs: jobs.clone(), lang, tx, rx, test: Arc::default() };
+    let (known, test) = (Known::default(), Arc::default());
+    let mut runtime = Runtime { app, screen, jobs: jobs.clone(), lang, tx, rx, test, known };
     let result = runtime.run();
     let Runtime { app, screen, rx, .. } = runtime;
     drop(screen);
@@ -165,6 +168,8 @@ struct Runtime {
     rx: Receiver<Event>,
     /// Stops the running test.
     test: Arc<AtomicBool>,
+    /// What the user has put aside.
+    known: Known,
 }
 
 impl Runtime {
@@ -173,6 +178,7 @@ impl Runtime {
         self.watch_sensors();
         self.look_for_release();
         self.app.entries = history::load();
+        self.known = known::load();
         let mut effects = self.app.start();
         while !self.perform(effects)? {
             if self.app.dirty {
@@ -235,6 +241,12 @@ impl Runtime {
                     history::snapshot_due(entries).then(|| saved("snapshot", history::snapshot(data)))
                 }
                 Effect::Save { kind, data } => Some(saved(kind, data)),
+                Effect::PutAside(id) => {
+                    self.keep_known(id, known::put_aside).map(|name| Event::PutAside(id, name))
+                }
+                Effect::BringBack(id) => self
+                    .keep_known(id, |check| known::forget(&[known::note_name(check)]))
+                    .map(|name| Event::BroughtBack(id, name)),
                 effect => {
                     self.start(effect);
                     None
@@ -251,9 +263,32 @@ impl Runtime {
         Ok(false)
     }
 
+    /// Change the notes about this check. `None` when its line is gone in the meantime.
+    fn keep_known(
+        &mut self,
+        id: &str,
+        change: impl FnOnce(&Check) -> io::Result<Known>,
+    ) -> Option<Result<String, String>> {
+        let check = self.app.checks.iter().find(|check| check.id == id)?;
+        Some(match change(check) {
+            Ok(known) => {
+                self.known = known;
+                Ok(check.name.clone())
+            }
+            Err(why) => Err(why.to_string()),
+        })
+    }
+
     fn refresh(&mut self) {
         let (data, entries, lang) = (&self.app.data, &self.app.entries, self.lang);
-        let checks = checks::evaluate(data, entries, lang);
+        let checks = checks::evaluate(data, entries, &self.known, lang);
+        let solved = self.known.solved(&checks);
+        // Nobody asked for this, so nobody waits for an answer. It is tried again the next time.
+        if !solved.is_empty()
+            && let Ok(known) = known::forget(&solved)
+        {
+            self.known = known;
+        }
         let headline = checks::headline(&checks, lang);
         let trends = history::trends(entries, data, lang);
         let change = history::headline(&trends, lang);
@@ -271,8 +306,11 @@ impl Runtime {
             Effect::Apply(commands) => {
                 let lang = self.lang;
                 let failed = lang.t("This did not work, please try again", "Ini tidak berhasil, coba lagi");
-                let reply = Reply::new(&self.tx, Event::Applied(Err(failed.into())));
-                thread::spawn(move || reply.send(Event::Applied(apply(&commands, lang))));
+                let reply = Reply::new(&self.tx, Event::Applied(0, Err(failed.into())));
+                thread::spawn(move || {
+                    let (worked, result) = apply(&commands, lang);
+                    reply.send(Event::Applied(worked, result));
+                });
             }
             Effect::StressTest => self.stress_test(),
             Effect::DiskTest => self.disk_test(),
@@ -447,30 +485,29 @@ fn saved(kind: &str, data: Value) -> Event {
     Event::Saved(history::append(kind, data).map_err(|e| e.to_string()))
 }
 
-/// Run these one after another. The first that fails ends it, with a sentence for the user.
-fn apply(commands: &[Vec<String>], lang: Lang) -> Result<(), String> {
-    for command in commands {
-        let words: Vec<&str> = command.iter().map(String::as_str).collect();
-        let program = words.first().copied().unwrap_or_default();
-        match util::run(&words, APPLY_TIMEOUT).code {
-            0 => {}
-            127 => {
-                return Err(
-                    lang.t(format!("{program} is not installed"), format!("{program} belum terpasang"))
-                );
-            }
-            124 => {
-                return Err(lang.t(format!("{program} did not answer"), format!("{program} tidak merespons")));
-            }
-            _ => {
-                let command = words.join(" ");
-                return Err(
-                    lang.t(format!("This did not work: {command}"), format!("Ini tidak berhasil: {command}"))
-                );
-            }
+/// Run these one after another. The first that fails ends it, with a sentence for the user. Also
+/// returns how many have worked, because those did change something.
+fn apply(commands: &[Vec<String>], lang: Lang) -> (usize, Result<(), String>) {
+    for (worked, command) in commands.iter().enumerate() {
+        if let Err(why) = apply_one(command, lang) {
+            return (worked, Err(why));
         }
     }
-    Ok(())
+    (commands.len(), Ok(()))
+}
+
+fn apply_one(command: &[String], lang: Lang) -> Result<(), String> {
+    let words: Vec<&str> = command.iter().map(String::as_str).collect();
+    let program = words.first().copied().unwrap_or_default();
+    match util::run(&words, APPLY_TIMEOUT).code {
+        0 => Ok(()),
+        127 => Err(lang.t(format!("{program} is not installed"), format!("{program} belum terpasang"))),
+        124 => Err(lang.t(format!("{program} did not answer"), format!("{program} tidak merespons"))),
+        _ => {
+            let command = words.join(" ");
+            Err(lang.t(format!("This did not work: {command}"), format!("Ini tidak berhasil: {command}")))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -484,14 +521,14 @@ mod tests {
 
     #[test]
     fn applying_stops_at_the_first_command_that_fails() {
-        assert_eq!(apply(&commands(&[&["true"], &["true"]]), En), Ok(()));
+        assert_eq!(apply(&commands(&[&["true"], &["true"]]), En), (2, Ok(())));
         assert_eq!(
             apply(&commands(&[&["true"], &["false", "x"], &["definitely-not-a-command"]]), En),
-            Err("This did not work: false x".into())
+            (1, Err("This did not work: false x".into()))
         );
         assert_eq!(
             apply(&commands(&[&["definitely-not-a-command"]]), En),
-            Err("definitely-not-a-command is not installed".into())
+            (0, Err("definitely-not-a-command is not installed".into()))
         );
     }
 
@@ -522,7 +559,7 @@ mod tests {
     #[test]
     fn a_page_that_waits_gets_an_answer_even_after_a_panic() {
         let (tx, rx) = channel();
-        let failed = || Event::Applied(Err("failed".into()));
+        let failed = || Event::Applied(0, Err("failed".into()));
         let reply = Reply::new(&tx, failed());
         let thread = thread::spawn(move || {
             let _reply = reply;
@@ -531,7 +568,7 @@ mod tests {
         assert!(thread.join().is_err());
         assert_eq!(rx.try_recv(), Ok(failed()));
 
-        Reply::new(&tx, failed()).send(Event::Applied(Ok(())));
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Event::Applied(Ok(()))], "exactly one");
+        Reply::new(&tx, failed()).send(Event::Applied(1, Ok(())));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Event::Applied(1, Ok(()))], "exactly one");
     }
 }

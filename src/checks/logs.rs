@@ -70,6 +70,7 @@ pub(super) fn wifi(input: &Input) -> Option<Check> {
              dinyalakan ulang.",
         )
         .to_string();
+    (check.reason, check.weight) = ("crashes", Some((f64::from(crashes), 1.0)));
     check.detail.actions.push(guides::steady_wifi(lang));
     check.detail.measurements = days
         .iter()
@@ -107,27 +108,31 @@ pub(super) fn system(input: &Input) -> Option<Check> {
     let unclean = u32::try_from(logs.unclean_shutdowns.len()).unwrap_or(u32::MAX);
 
     let failed_value = counted(failed, lang.t("failed", "gagal"), lang);
-    let (level, sentence, value) = if disk_errors > 0 {
+    let one_more = |n: u32| Some((f64::from(n), 1.0));
+    let (reason, weight, level, sentence, value) = if disk_errors > 0 {
         let word = if disk_errors == 1 { "error" } else { "errors" };
         let sentence = lang.t("The disk reports errors", "Disk melaporkan error").to_string();
-        (Level::Attention, sentence, counted(disk_errors, lang.t(word, "error"), lang))
+        let value = counted(disk_errors, lang.t(word, "error"), lang);
+        ("disk-errors", one_more(disk_errors), Level::Attention, sentence, value)
     } else if failed > 0 {
         let sentence = if failed == 1 {
             lang.t("A service has failed", "Ada 1 layanan gagal").to_string()
         } else {
             lang.t(format!("{failed} services have failed"), format!("Ada {failed} layanan gagal"))
         };
-        (Level::Attention, sentence, failed_value)
+        ("failed-services", one_more(failed), Level::Attention, sentence, failed_value)
     } else if unclean > 0 {
         let sentence = lang.t("Was not shut down properly", "Pernah mati tidak normal").to_string();
         let word = if unclean == 1 { "time" } else { "times" };
-        (Level::Attention, sentence, counted(unclean, lang.t(word, "kali"), lang))
+        let value = counted(unclean, lang.t(word, "kali"), lang);
+        ("unclean-shutdowns", one_more(unclean), Level::Attention, sentence, value)
     } else {
         let sentence = lang.t("All services are running", "Semua layanan berjalan").to_string();
-        (Level::Good, sentence, failed_value)
+        ("", None, Level::Good, sentence, failed_value)
     };
     let mut check = Check::new("system", level, name, sentence, value);
     check.urgent = disk_errors > 0;
+    (check.reason, check.weight) = (reason, weight);
     check.detail.text = system_text(logs, disk_errors, input);
     if disk_errors > 0 {
         check.detail.actions.push(guides::save_data(lang));
@@ -302,6 +307,7 @@ pub(super) fn boot_partition(input: &Input) -> Option<Check> {
     let sentence = lang.t("Needs a one-time repair", "Perlu diperbaiki sekali");
     let value = lang.t("not clean", "kotor");
     let mut check = Check::new("boot-partition", Level::Suggestion, name, sentence, value);
+    check.reason = "dirty";
     // The message stays in the log of this boot, so the line can't know about the repair.
     check.detail.text = lang
         .t(

@@ -12,12 +12,12 @@ use super::drawn::Drawn;
 use super::health;
 use super::history::HistoryPage;
 use super::layout::{Focus, Layout, MIN_SIZE, text_width};
-use super::message::{Message, Tone};
+use super::message::{Message, Tone, Undo};
 use super::selection::Selection;
 use super::test_run::TestRun;
 use super::theme::Theme;
 use crate::bench::{self, Sample, Speed, StressResult};
-use crate::checks::{Action, Check};
+use crate::checks::{Action, Change, Check};
 use crate::clean::{CleanEvent, Item, ScanEvent};
 use crate::history::{Entry, Trend};
 use crate::lang::Lang;
@@ -46,6 +46,13 @@ impl Page {
     }
 }
 
+/// A setting that is being changed.
+pub struct Applying {
+    pub change: Change,
+    /// It puts back an earlier change.
+    pub is_undo: bool,
+}
+
 /// Something the runtime has to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -70,6 +77,9 @@ pub enum Effect {
     CleanInTerminal(Vec<(&'static str, String)>),
     /// Run these in the background, one after another, until one fails.
     Apply(Vec<Vec<String>>),
+    /// Hide the finding of this check until it gets worse, and show it again.
+    PutAside(&'static str),
+    BringBack(&'static str),
     /// Run this in the real terminal.
     Terminal(String),
     ReadSmart(String),
@@ -92,7 +102,11 @@ pub enum Event {
     Clean(CleanEvent),
     /// `Err` holds a sentence for the user, also below.
     CleanedInTerminal(Vec<(&'static str, Result<(), String>)>),
-    Applied(Result<(), String>),
+    /// How many commands of a change worked, and whether that was all of them.
+    Applied(usize, Result<(), String>),
+    /// The id and name of the check that is under Known now, or no longer.
+    PutAside(&'static str, Result<String, String>),
+    BroughtBack(&'static str, Result<String, String>),
     /// A command in the real terminal ended.
     TerminalDone(Result<(), String>),
     SmartRead(Result<Smart, String>),
@@ -142,7 +156,7 @@ pub struct App {
     /// The list of all keys lies on top of everything.
     pub help: bool,
     pub(super) message: Option<Message>,
-    pub(super) applying: bool,
+    pub(super) applying: Option<Applying>,
     /// The new sehatop that is being downloaded.
     pub(super) updating: Option<Version>,
     reading: bool,
@@ -182,7 +196,7 @@ impl App {
             dialog: None,
             help: false,
             message: None,
-            applying: false,
+            applying: None,
             updating: None,
             reading: false,
             read_again: false,
@@ -318,7 +332,7 @@ impl App {
 
     /// Something is going on, so the runtime should look for news more often.
     pub fn busy(&self) -> bool {
-        self.reading || self.applying || self.updating.is_some() || self.working()
+        self.reading || self.applying.is_some() || self.updating.is_some() || self.working()
     }
 
     pub fn go(&mut self, page: Page) -> Vec<Effect> {
@@ -415,11 +429,36 @@ impl App {
                 self.cleanup.on_terminal(results, lang);
                 self.after_cleaning()
             }
-            Event::Applied(result) => {
-                self.applying = false;
-                self.finished(result)
+            Event::Applied(worked, result) => self.after_change(worked, result),
+            Event::TerminalDone(result) => {
+                match result {
+                    Ok(()) => self.say(Tone::Good, lang.t("Done", "Selesai")),
+                    Err(why) => self.say(Tone::Bad, why),
+                }
+                self.read()
             }
-            Event::TerminalDone(result) => self.finished(result),
+            Event::PutAside(id, Ok(name)) => {
+                let text = lang.t(
+                    format!("{name} is under Known now. It comes back when it gets worse."),
+                    format!("{name} sekarang ada di Sudah tahu. Nanti muncul lagi kalau memburuk."),
+                );
+                self.tell(Tone::Good, text, Some(Undo::PutAside(id)));
+                vec![Effect::Refresh]
+            }
+            Event::BroughtBack(id, Ok(name)) => {
+                let text = lang.t(
+                    format!("{name} is shown as a finding again."),
+                    format!("{name} ditampilkan lagi seperti semula."),
+                );
+                self.tell(Tone::Good, text, Some(Undo::BringBack(id)));
+                vec![Effect::Refresh]
+            }
+            Event::PutAside(_, Err(why)) | Event::BroughtBack(_, Err(why)) => {
+                let text =
+                    lang.t(format!("Could not save this: {why}"), format!("Ini tidak bisa disimpan: {why}"));
+                self.say(Tone::Bad, text);
+                Vec::new()
+            }
             Event::SmartRead(Ok(smart)) => {
                 self.say(Tone::Good, lang.t("Done", "Selesai"));
                 save("smart", &smart)
@@ -521,10 +560,16 @@ impl App {
         effects
     }
 
-    fn finished(&mut self, result: Result<(), String>) -> Vec<Effect> {
+    /// Say what changed, and offer the way back where there is something to put back.
+    fn after_change(&mut self, worked: usize, result: Result<(), String>) -> Vec<Effect> {
+        let Some(Applying { change, is_undo }) = self.applying.take() else { return self.read() };
         match result {
-            Ok(()) => self.say(Tone::Good, self.lang.t("Done", "Selesai")),
-            Err(why) => self.say(Tone::Bad, why),
+            Ok(()) => self.tell(Tone::Good, change.done, change.undo.map(|undo| Undo::Change(*undo))),
+            Err(why) => {
+                // Without this a way back that failed once would be gone for good.
+                let undo = if is_undo { Some(change) } else { change.undo.map(|undo| *undo) };
+                self.tell(Tone::Bad, why, undo.filter(|_| is_undo || worked > 0).map(Undo::Change));
+            }
         }
         self.read()
     }
@@ -552,7 +597,12 @@ impl App {
     }
 
     pub fn say(&mut self, tone: Tone, text: impl Into<String>) {
-        self.message = Some(Message::new(tone, text));
+        self.tell(tone, text, None);
+    }
+
+    /// The same with a way back.
+    pub fn tell(&mut self, tone: Tone, text: impl Into<String>, undo: Option<Undo>) {
+        self.message = Some(Message { undo, ..Message::new(tone, text) });
     }
 
     /// The last words in the terminal when the user has left during an update, which stops it.
@@ -588,7 +638,7 @@ impl App {
             })
         } else if self.page == Page::CleanUp && self.cleanup.asks_password() {
             plain(self.lang.t("It asks for your password at the end", "Di akhir nanti diminta kata sandi"))
-        } else if self.applying {
+        } else if self.applying.is_some() {
             plain(self.lang.t("Working…", "Sedang dikerjakan…"))
         } else if let Some(version) = self.updating {
             plain(
@@ -614,7 +664,7 @@ fn save(kind: &'static str, value: &impl serde::Serialize) -> Vec<Effect> {
 mod tests {
     use ratatui::crossterm::event::KeyCode;
 
-    use super::super::fixtures::{app, checks, items, key, keys, lines, open, release, render, with_checks};
+    use super::super::fixtures::{app, bar, checks, items, key, keys, open, release, with_checks};
     use super::*;
     use crate::clean::ScanEvent;
     use crate::lang::Lang::{En, Id};
@@ -699,8 +749,8 @@ mod tests {
         assert_eq!((cpu.temp_c, cpu.temp_idle_c), (Some(70.0), Some(55.0)));
 
         // A change while the collectors run needs one more round, and only one.
-        assert!(a.on_event(Event::Applied(Ok(()))).is_empty());
-        assert!(a.on_event(Event::Applied(Ok(()))).is_empty());
+        assert!(a.on_event(Event::TerminalDone(Ok(()))).is_empty());
+        assert!(a.on_event(Event::TerminalDone(Ok(()))).is_empty());
         assert!(a.on_event(Event::ReadingsDone).contains(&Effect::Read));
         assert!(!a.on_event(Event::ReadingsDone).contains(&Effect::Read));
         key(&mut a, KeyCode::Esc);
@@ -746,7 +796,7 @@ mod tests {
             assert_eq!(idle(&a), None);
             // The next round waits for the end of the test, also when something else asks for it.
             assert_eq!(a.on_event(Event::ReadingsDone), [Effect::Refresh]);
-            assert!(a.on_event(Event::Applied(Ok(()))).is_empty());
+            assert!(a.on_event(Event::TerminalDone(Ok(()))).is_empty());
             let effects = a.on_event(over);
             assert_eq!(effects.last(), Some(&Effect::Read));
             assert_eq!(effects.len(), 1 + usize::from(saved), "{effects:?}");
@@ -789,9 +839,8 @@ mod tests {
     #[test]
     fn results_of_actions_are_shown_and_read_again() {
         let mut a = with_checks(app(En), checks());
-        assert_eq!(a.on_event(Event::Applied(Err("asusctl did not answer".into()))), [Effect::Read]);
-        let page = lines(&render(&mut a, 80, 24));
-        assert_eq!(page[20], "    ✗ asusctl did not answer");
+        assert_eq!(a.on_event(Event::TerminalDone(Err("asusctl did not answer".into()))), [Effect::Read]);
+        assert_eq!(bar(&mut a, 80, 24), "✗ asusctl did not answer");
         a.on_event(Event::ReadingsDone);
         assert_eq!(a.on_event(Event::TerminalDone(Ok(()))), [Effect::Read]);
         assert_eq!(told(&a), Some((Tone::Good, "Done".into())));
@@ -831,12 +880,11 @@ mod tests {
             let version = release().version;
             assert_eq!(a.on_event(Event::Updated(Ok(version))), [Effect::Refresh]);
             assert_eq!((a.data.release.is_none(), a.busy()), (true, false));
-            let page = lines(&render(&mut a, 80, 24));
             let text = lang.t(
-                "    ✓ sehatop 0.3.1 is installed. Close and open it to use it.",
-                "    ✓ sehatop 0.3.1 sudah terpasang. Tutup lalu buka lagi untuk memakainya.",
+                "✓ sehatop 0.3.1 is installed. Close and open it to use it.",
+                "✓ sehatop 0.3.1 sudah terpasang. Tutup lalu buka lagi untuk memakainya.",
             );
-            assert_eq!(page[20], text);
+            assert_eq!(bar(&mut a, 80, 24), text);
         }
     }
 

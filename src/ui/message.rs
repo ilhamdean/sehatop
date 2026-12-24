@@ -3,10 +3,10 @@
 use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Modifier, Style};
 
-use super::app::Effect;
 use super::canvas::Canvas;
 use super::drawn::Click;
 use super::text::{sentences, width};
+use crate::checks::Change;
 use crate::lang::Lang;
 
 /// Text after the mark.
@@ -20,12 +20,22 @@ pub enum Tone {
     Bad,
 }
 
+/// What was done, with everything that is needed to put it back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Undo {
+    /// The change that puts back an earlier one.
+    Change(Change),
+    /// This check was put aside, or brought back.
+    PutAside(&'static str),
+    BringBack(&'static str),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {
     pub tone: Tone,
     pub text: String,
-    /// What puts everything back the way it was, if that is possible.
-    pub undo: Option<Effect>,
+    /// The way back, if there is one.
+    pub undo: Option<Undo>,
 }
 
 impl Message {

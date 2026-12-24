@@ -99,6 +99,51 @@ pub(super) fn thermal_paste(lang: Lang) -> Action {
     Action::guide(lang.t("Replace the thermal paste", "Ganti pasta termal"), lang, steps)
 }
 
+/// For a CPU that is held back by something other than heat. The likeliest and easiest step first.
+pub(super) fn free_the_cpu(lang: Lang) -> Action {
+    let steps = steps(
+        lang,
+        [
+            (
+                "Use the charger that came with the laptop, or one with at least as many watts. The \
+                 number is printed on it. Most phone chargers are too weak.",
+                "Pakai charger bawaan laptop, atau yang watt-nya minimal sama. Angkanya tertulis di \
+                 chargernya. Charger HP biasanya kurang kuat.",
+            ),
+            (
+                "Plug it straight into the laptop, not through a dock, a monitor or an adapter.",
+                "Colok langsung ke laptop, jangan lewat dock, monitor, atau adapter.",
+            ),
+            (
+                "Still slow? Unplug the charger, shut the laptop down, and hold the power button for 30 \
+                 seconds. This resets the power control. Your files stay as they are.",
+                "Masih lambat? Cabut charger, matikan laptop, lalu tahan tombol power selama 30 detik. \
+                 Ini me-reset pengatur dayanya. File-filemu tetap aman.",
+            ),
+            (
+                "Plug the charger in again and start the laptop.",
+                "Colok lagi chargernya, lalu nyalakan laptop.",
+            ),
+            (
+                "Look for a BIOS update on the support page of the maker, under the exact model name. \
+                 Leave the charger plugged in while it installs.",
+                "Cari pembaruan BIOS di halaman dukungan pembuat laptop, sesuai nama modelnya persis. \
+                 Biarkan charger tetap tercolok selama pemasangan.",
+            ),
+            (
+                "Run the test in sehatop again, best after each step, so you see which one helped.",
+                "Tes ulang di sehatop, sebaiknya setelah tiap langkah, supaya tahu mana yang berhasil.",
+            ),
+            (
+                "Nothing helped? Let a repair shop check the charger, its port and the battery.",
+                "Tetap lambat? Minta tukang servis memeriksa charger, colokannya, dan baterainya.",
+            ),
+        ],
+    );
+    let label = lang.t("Find out what holds the CPU back", "Cari tahu apa yang menahan CPU");
+    Action::guide(label, lang, steps)
+}
+
 pub(super) fn replace_battery(model: Option<&str>, lang: Lang) -> Action {
     let which = match model {
         Some(model) => lang.t(

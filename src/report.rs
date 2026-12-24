@@ -26,6 +26,7 @@ pub fn render(data: &Data, checks: &[Check], lang: Lang, color: bool) -> String 
         (Level::Suggestion, lang.t("Suggestions", "Saran")),
         (Level::NotChecked, lang.t("Not checked yet", "Belum diperiksa")),
         (Level::Good, lang.t("Good", "Baik")),
+        (Level::Known, lang.t("Known", "Sudah tahu")),
     ] {
         let group: Vec<&Check> = checks.iter().filter(|c| c.level == level).collect();
         if !group.is_empty() {
@@ -48,6 +49,7 @@ fn row(check: &Check, color: bool) -> Vec<String> {
         (Level::Suggestion, _) => ("●", BLUE),
         (Level::NotChecked, _) => ("○", DIM),
         (Level::Good, _) => ("✓", GREEN),
+        (Level::Known, _) => ("–", DIM),
     };
     // Padded before colouring: the colour codes would count as characters.
     let name = format!("{:<NAME_WIDTH$}", check.name);
@@ -57,7 +59,9 @@ fn row(check: &Check, color: bool) -> Vec<String> {
     let mark = paint(code, mark, color);
     let mut lines = vec![format!("{mark} {name}  {sentence}  {value}").trim_end().to_string()];
     let wants_action = matches!(check.level, Level::Attention | Level::Suggestion);
-    if let Some(action) = check.detail.actions.first().filter(|_| wants_action) {
+    // Putting it aside does nothing about it, and only the app can do that.
+    let is_step = |action: &&Action| !matches!(action.kind, ActionKind::PutAside(_));
+    if let Some(action) = check.detail.actions.first().filter(is_step).filter(|_| wants_action) {
         // Under the sentence: after the mark, the name and the gaps between them.
         let indent = " ".repeat(NAME_WIDTH + 4);
         lines.push(indent + &paint(DIM, &first_step(action), color));
@@ -112,11 +116,12 @@ fn duration(seconds: f64, lang: Lang) -> String {
 mod tests {
     use super::*;
     use crate::checks::evaluate;
+    use crate::known::Known;
     use crate::lang::Lang::{En, Id};
     use crate::model::{Smart, sample};
 
     fn report(data: &Data, lang: Lang, color: bool) -> String {
-        render(data, &evaluate(data, &[], lang), lang, color)
+        render(data, &evaluate(data, &[], &Known::default(), lang), lang, color)
     }
 
     #[test]
@@ -156,6 +161,28 @@ mod tests {
         let text = report(&data, En, false);
         assert!(text.contains("▲ SSD             Much of its life is used up             75%"), "{text}");
         assert!(!text.contains("Test the disk speed"), "{text}");
+    }
+
+    #[test]
+    fn what_the_user_knows_comes_last_and_without_a_step() {
+        let data = sample();
+        let known = Known::of(&evaluate(&data, &[], &Known::default(), En));
+        let text = |lang| render(&data, &evaluate(&data, &[], &known, lang), lang, false);
+        let last = |text: String| text.split("\n\n").last().unwrap().to_string();
+        let group = last(text(En));
+        assert!(text(En).contains("\nNothing new, 4 things you know about\n"), "{}", text(En));
+        assert!(group.starts_with("Known\n– Battery         Holds much less than when new           56%\n"));
+        assert_eq!(group.lines().count(), 5, "a line for each and no steps: {group}");
+        assert!(last(text(Id)).starts_with("Sudah tahu\n– Baterai"));
+        assert!(!text(En).contains("I know about this"));
+    }
+
+    #[test]
+    fn i_know_about_this_is_no_step() {
+        let mut check = crate::checks::testing::finding("x", Level::Attention, "x", None);
+        let kind = ActionKind::PutAside("x");
+        check.detail.actions = vec![Action { label: "I know about this".into(), hint: String::new(), kind }];
+        assert!(!render(&Data::default(), &[check], En, false).contains("I know about this"));
     }
 
     #[test]
