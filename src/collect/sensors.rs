@@ -141,7 +141,7 @@ pub fn watts(before: &Sensors, after: &Sensors) -> Option<f64> {
     if used < 0.0 {
         used += before.energy_max?;
     }
-    (seconds > 0.0 && used > 0.0).then(|| used / seconds / 1e6)
+    (seconds > 0.0 && used > 0.0).then_some(used / seconds / 1e6)
 }
 
 /// Everything about the CPU except the idle temperature.
