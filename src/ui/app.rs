@@ -19,7 +19,7 @@ use super::test_run::{STRESS_SECONDS, TestRun};
 use super::text::{fit, sentences, width};
 use super::theme::Theme;
 use crate::bench::{self, DISK_TEST_WRITES_GB, Sample, Speed, StressResult};
-use crate::checks::{Action, ActionKind, Check};
+use crate::checks::{Action, ActionKind, Change, Check};
 use crate::clean::{CleanEvent, Item, ScanEvent};
 use crate::history::{Entry, Trend};
 use crate::lang::Lang;
@@ -73,6 +73,9 @@ pub enum Effect {
     CleanInTerminal(Vec<(&'static str, String)>),
     /// Run these in the background, one after another, until one fails.
     Apply(Vec<Vec<String>>),
+    /// Hide the finding of this check until it gets worse, and show it again.
+    PutAside(&'static str),
+    BringBack(&'static str),
     /// Run this in the real terminal.
     Terminal(String),
     ReadSmart(String),
@@ -96,6 +99,9 @@ pub enum Event {
     /// `Err` holds a sentence for the user, also below.
     CleanedInTerminal(Vec<(&'static str, Result<(), String>)>),
     Applied(Result<(), String>),
+    /// The name of the check that is under Known now, or no longer.
+    PutAside(Result<String, String>),
+    BroughtBack(Result<String, String>),
     /// A command in the real terminal ended.
     TerminalDone(Result<(), String>),
     SmartRead(Result<Smart, String>),
@@ -173,7 +179,8 @@ pub struct App {
 
     pub dialog: Option<Dialog>,
     message: Option<(Tone, String)>,
-    applying: bool,
+    /// The setting that is being changed.
+    applying: Option<Change>,
     /// The new sehatop that is being downloaded.
     updating: Option<Version>,
     reading: bool,
@@ -210,7 +217,7 @@ impl App {
             history: HistoryPage::default(),
             dialog: None,
             message: None,
-            applying: false,
+            applying: None,
             updating: None,
             reading: false,
             read_again: false,
@@ -305,7 +312,7 @@ impl App {
 
     /// Something is going on, so the runtime should look for news more often.
     pub fn busy(&self) -> bool {
-        self.reading || self.applying || self.updating.is_some() || self.working()
+        self.reading || self.applying.is_some() || self.updating.is_some() || self.working()
     }
 
     /// Is the live chart, or anything else that follows the sensors, on the screen?
@@ -483,13 +490,17 @@ impl App {
         let run = lang.t("Run", "Jalankan");
         let start = lang.t("Start", "Mulai");
         self.dialog = Some(match action.kind {
-            ActionKind::Apply(commands) => {
+            ActionKind::Apply(change) => {
                 // One at a time: two changes to the same setting would race each other.
-                if std::mem::replace(&mut self.applying, true) {
+                if self.applying.is_some() {
                     return Vec::new();
                 }
+                let commands = change.commands.clone();
+                self.applying = Some(change);
                 return vec![Effect::Apply(commands)];
             }
+            ActionKind::PutAside(id) => return vec![Effect::PutAside(id)],
+            ActionKind::BringBack(id) => return vec![Effect::BringBack(id)],
             ActionKind::Guide { title, steps } => {
                 if let Some(open) = &mut self.open {
                     open.guide = Some(Sheet::steps(title, &steps));
@@ -670,10 +681,33 @@ impl App {
                 self.after_cleaning()
             }
             Event::Applied(result) => {
-                self.applying = false;
-                self.finished(result)
+                // Its `undo` is at hand here for a key that puts it back.
+                let done = self.applying.take().map(|change| change.done);
+                self.finished(result, done)
             }
-            Event::TerminalDone(result) => self.finished(result),
+            Event::TerminalDone(result) => self.finished(result, None),
+            Event::PutAside(Ok(name)) => {
+                let text = lang.t(
+                    format!("{name} is under Known now. It comes back when it gets worse."),
+                    format!("{name} sekarang ada di Sudah tahu. Nanti muncul lagi kalau memburuk."),
+                );
+                self.say(Tone::Good, text);
+                vec![Effect::Refresh]
+            }
+            Event::BroughtBack(Ok(name)) => {
+                let text = lang.t(
+                    format!("{name} is shown as a finding again."),
+                    format!("{name} ditampilkan lagi seperti semula."),
+                );
+                self.say(Tone::Good, text);
+                vec![Effect::Refresh]
+            }
+            Event::PutAside(Err(why)) | Event::BroughtBack(Err(why)) => {
+                let text =
+                    lang.t(format!("Could not save this: {why}"), format!("Ini tidak bisa disimpan: {why}"));
+                self.say(Tone::Bad, text);
+                Vec::new()
+            }
             Event::SmartRead(Ok(smart)) => {
                 self.say(Tone::Good, lang.t("Done", "Selesai"));
                 save("smart", &smart)
@@ -775,9 +809,13 @@ impl App {
         effects
     }
 
-    fn finished(&mut self, result: Result<(), String>) -> Vec<Effect> {
+    /// `done` says what changed, where that is known.
+    fn finished(&mut self, result: Result<(), String>, done: Option<String>) -> Vec<Effect> {
         match result {
-            Ok(()) => self.say(Tone::Good, self.lang.t("Done", "Selesai")),
+            Ok(()) => {
+                let done = done.unwrap_or_else(|| self.lang.t("Done", "Selesai").to_string());
+                self.say(Tone::Good, done);
+            }
             Err(why) => self.say(Tone::Bad, why),
         }
         self.read()
@@ -838,7 +876,7 @@ impl App {
             })
         } else if self.page == Page::CleanUp && self.cleanup.asks_password() {
             plain(self.lang.t("It asks for your password at the end", "Di akhir nanti diminta kata sandi"))
-        } else if self.applying {
+        } else if self.applying.is_some() {
             plain(self.lang.t("Working…", "Sedang dikerjakan…"))
         } else if let Some(version) = self.updating {
             plain(
@@ -940,6 +978,7 @@ mod tests {
     };
     use super::*;
     use crate::clean::ScanEvent;
+    use crate::known::Known;
     use crate::lang::Lang::{En, Id};
     use crate::model::{self, Cpu, Disk, Updates};
 
@@ -1158,6 +1197,51 @@ mod tests {
         a.resize(100, 28);
         assert!(press(&mut a, KeyCode::Enter, KeyModifiers::ALT).is_empty());
         assert!(a.dialog.is_some());
+    }
+
+    #[test]
+    fn after_a_change_the_app_says_what_changed() {
+        let mut a = with_checks(app(En), checks());
+        open(&mut a, "cooling");
+        let effects = key(&mut a, KeyCode::Enter);
+        assert!(matches!(effects[..], [Effect::Apply(_)]), "{effects:?}");
+        assert!(key(&mut a, KeyCode::Enter).is_empty(), "one change at a time");
+        assert_eq!(a.on_event(Event::Applied(Ok(()))), [Effect::Read]);
+        let done = "The power profile changed from Performance to Balanced.";
+        assert_eq!(a.message(), Some((Tone::Good, done.into())));
+        a.on_event(Event::ReadingsDone);
+        // It is over, so the next one can start, and a failed one doesn't claim to be done.
+        assert!(matches!(key(&mut a, KeyCode::Enter)[..], [Effect::Apply(_)]));
+        a.on_event(Event::Applied(Err("system76-power did not answer".into())));
+        assert_eq!(a.message(), Some((Tone::Bad, "system76-power did not answer".into())));
+    }
+
+    #[test]
+    fn what_was_put_aside_or_brought_back_is_said() {
+        let mut data = model::sample();
+        data.cpu = None;
+        let evaluate = |known: &Known| crate::checks::evaluate(&data, &[], known, En);
+        let mut a = with_checks(app(En), evaluate(&Known::default()));
+        open(&mut a, "battery");
+        key(&mut a, KeyCode::End);
+        assert_eq!(key(&mut a, KeyCode::Enter), [Effect::PutAside("battery")]);
+        assert_eq!(a.on_event(Event::PutAside(Ok("Battery".into()))), [Effect::Refresh]);
+        let text = "Battery is under Known now. It comes back when it gets worse.";
+        assert_eq!(a.message(), Some((Tone::Good, text.into())));
+
+        let known = Known::of(&a.checks[..1]);
+        let mut a = with_checks(app(En), evaluate(&known));
+        open(&mut a, "battery");
+        key(&mut a, KeyCode::End);
+        assert_eq!(key(&mut a, KeyCode::Enter), [Effect::BringBack("battery")]);
+        assert_eq!(a.on_event(Event::BroughtBack(Ok("Battery".into()))), [Effect::Refresh]);
+        assert_eq!(a.message(), Some((Tone::Good, "Battery is shown as a finding again.".into())));
+
+        for failed in [Event::PutAside(Err("disk full".into())), Event::BroughtBack(Err("disk full".into()))]
+        {
+            assert!(a.on_event(failed).is_empty());
+            assert_eq!(a.message(), Some((Tone::Bad, "Could not save this: disk full".into())));
+        }
     }
 
     #[test]
@@ -1398,7 +1482,8 @@ mod tests {
         let view = |(edit, history): Laptop, asks: bool| {
             let mut data = model::sample();
             edit(data.disk.as_mut().unwrap());
-            let mut a = with_checks(app(lang), crate::checks::evaluate(&data, history, lang));
+            let mut a =
+                with_checks(app(lang), crate::checks::evaluate(&data, history, &Known::default(), lang));
             open(&mut a, "ssd");
             if asks {
                 key(&mut a, KeyCode::Enter);

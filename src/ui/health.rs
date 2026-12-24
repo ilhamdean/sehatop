@@ -62,14 +62,16 @@ fn group_name(level: Level, lang: Lang) -> &'static str {
         Level::Suggestion => lang.t("Suggestions", "Saran"),
         Level::NotChecked => lang.t("Not checked yet", "Belum diperiksa"),
         Level::Good => lang.t("Good", "Baik"),
+        Level::Known => lang.t("Known", "Sudah tahu"),
     }
 }
 
 /// Draw the mark in front of a check. Returns its colour for the rest of the line.
 pub fn draw_mark(c: &mut Canvas, y: u16, level: Level, urgent: bool) -> Style {
     let (mark, accent) = mark(level, urgent, c.theme);
-    // An open question is not a finding, so its mark stays quiet.
-    let weight = if level == Level::NotChecked { Modifier::empty() } else { Modifier::BOLD };
+    // An open question is not a finding, and what the user knows is no news, so these stay quiet.
+    let quiet = matches!(level, Level::NotChecked | Level::Known);
+    let weight = if quiet { Modifier::empty() } else { Modifier::BOLD };
     c.put(LEFT, y, mark, accent.add_modifier(weight));
     accent
 }
@@ -80,6 +82,7 @@ fn mark(level: Level, urgent: bool, theme: Theme) -> (&'static str, Style) {
         Level::Suggestion => ("●", theme.blue()),
         Level::NotChecked => ("○", theme.muted()),
         Level::Good => ("✓", theme.green()),
+        Level::Known => ("–", theme.muted()),
     };
     (mark, if urgent { theme.red() } else { style })
 }
@@ -87,7 +90,7 @@ fn mark(level: Level, urgent: bool, theme: Theme) -> (&'static str, Style) {
 pub fn draw(app: &App, c: &mut Canvas) {
     let nothing_to_do = !app.checking()
         && app.checks.iter().any(|check| check.level == Level::Good)
-        && app.checks.iter().all(|check| check.level >= Level::NotChecked);
+        && app.checks.iter().all(|check| matches!(check.level, Level::NotChecked | Level::Good));
     let style = if nothing_to_do { c.theme.green() } else { Style::new() };
     c.headline(3, app.headline(), "", style);
 
@@ -259,6 +262,22 @@ mod tests {
         assert_eq!(headline(good.clone()), Color::Green);
         assert_eq!(headline([vec![open.clone()], good].concat()), Color::Green);
         assert_eq!(headline(vec![open]), Color::Reset, "nothing has been checked yet");
+    }
+
+    #[test]
+    fn what_the_user_knows_is_the_last_group_and_quiet() {
+        let mut list: Vec<Check> = checks().into_iter().filter(|c| c.level == Level::Good).collect();
+        let mut battery = checks().remove(1);
+        battery.level = Level::Known;
+        list.push(battery);
+        let mut a = with_checks(app(En), list);
+        let buffer = render(&mut a, 100, 28);
+        let page = super::super::fixtures::lines(&buffer);
+        let row = page.iter().position(|l| l.starts_with("   – Battery")).expect("a line with its mark");
+        assert_eq!(page[row - 1], "   Known");
+        assert!(page[row + 1..].iter().all(|l| !l.contains(" ✓ ")), "{page:#?}");
+        assert_eq!(buffer[(3, row as u16)].style().add_modifier, Modifier::empty());
+        assert_eq!(buffer[(3, 3)].fg, Color::Reset, "the laptop is not healthy only because it is known");
     }
 
     #[test]

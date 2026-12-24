@@ -5,6 +5,7 @@ mod disk;
 mod hardware;
 mod journal;
 mod packages;
+mod release;
 mod sensors;
 mod smart;
 mod udisks;

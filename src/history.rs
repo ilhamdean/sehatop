@@ -75,6 +75,11 @@ fn my_place() -> Place {
     place(std::env::var_os("SEHATOP_HOME").as_deref(), &util::home())
 }
 
+/// Everything sehatop remembers is in this folder. It may not exist yet.
+pub(crate) fn folder() -> PathBuf {
+    my_place().file.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
 /// Start with a copy of the older tool's history when there is none yet.
 fn adopt(place: &Place) -> std::io::Result<()> {
     let Some(older) = place.older.as_ref().filter(|p| p.is_file()) else { return Ok(()) };

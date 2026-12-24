@@ -7,7 +7,7 @@ use super::{Action, ActionKind, Check, Input, Level, Measurement, degrees, fille
 use crate::bench::StressResult;
 use crate::history::{self, Entry};
 use crate::lang::Lang;
-use crate::model::{Cpu, Power};
+use crate::model::Cpu;
 
 /// CPUs start to protect themselves between 95 and 105°C. From 90°C on there is no room left for
 /// a warm day or a bit more dust.
@@ -34,6 +34,14 @@ const OFTEN_MINUTES: f64 = 10.0;
 /// The same as a share of the time awake: 5 minutes in a day of 8 hours. Nobody notices less, and a
 /// laptop that has been on for weeks is not judged by a single hot afternoon.
 const OFTEN_SHARE: f64 = 0.01;
+/// Minutes awake, about 17 hours, after which heat that comes often enough has also lasted the
+/// `OFTEN_MINUTES`. Before that, a count that is still low says nothing: it began at the last start.
+const LONG_ENOUGH: f64 = OFTEN_MINUTES / OFTEN_SHARE;
+/// Points of that share. Some weeks bring more heavy work than others, but this is three quarters of
+/// an hour more in a day of 8 hours.
+const MUCH_MORE: f64 = 10.0;
+/// A warmer room alone moves the temperature by a degree or two.
+const HOTTER: f64 = 3.0;
 
 /// What a load test says about the cooling.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,12 +96,7 @@ fn on_battery(test: &Entry) -> bool {
 }
 
 fn in_saving_profile(test: &Entry) -> bool {
-    test.data.get("profile").and_then(Value::as_str).is_some_and(saves_power)
-}
-
-/// The names in system76-power and powerprofilesctl.
-fn saves_power(profile: &str) -> bool {
-    ["battery", "power-saver"].contains(&profile.to_lowercase().as_str())
+    test.data.get("profile").and_then(Value::as_str).is_some_and(power::saves_power)
 }
 
 fn judge(test: &Entry, max: f64) -> Verdict {
@@ -141,14 +144,19 @@ struct Everyday {
 }
 
 impl Everyday {
-    /// `None` without the counter, as on AMD, and when heat never slowed the CPU down.
+    /// `None` without the counter, as on AMD.
     fn of(cpu: &Cpu) -> Option<Everyday> {
-        let slowed = cpu.pkg_throttle_ms.filter(|ms| *ms > 0.0)? / 60_000.0;
-        Some(Everyday { slowed, awake: cpu.awake_s? / 60.0 })
+        Some(Everyday { slowed: cpu.pkg_throttle_ms? / 60_000.0, awake: cpu.awake_s? / 60.0 })
     }
 
     fn often(&self) -> bool {
         self.slowed >= OFTEN_MINUTES && self.slowed >= self.awake * OFTEN_SHARE
+    }
+
+    /// In percent of the time awake. Of `LONG_ENOUGH` at least, or one hot hour after a restart
+    /// would look worse than weeks of the same.
+    fn share(&self) -> f64 {
+        self.slowed / self.awake.max(LONG_ENOUGH) * 100.0
     }
 }
 
@@ -183,6 +191,7 @@ pub(super) fn cooling(input: &Input) -> Option<Check> {
         hot_idle: cpu.temp_idle_c.filter(|t| *t >= HOT_IDLE && load.is_some_and(|l| l < IDLE_LOAD)),
     };
     let mut check = row(&facts, lang);
+    check.not_ruled_out = not_ruled_out(&facts, cpu);
     check.detail.temperature_limit = Some(HOT);
     check.detail.text = text(&facts, lang);
     check.detail.actions = actions(&facts, input);
@@ -203,20 +212,25 @@ fn row(facts: &Facts, lang: Lang) -> Check {
     };
     match (facts.verdict, facts.test) {
         (Some(Verdict::SlowedByHeat), Some((_, max))) => {
-            return hot(Level::Attention, sentence(Verdict::SlowedByHeat, lang), max);
+            let check = hot(Level::Attention, sentence(Verdict::SlowedByHeat, lang), max);
+            return Check { reason: "slowed-by-heat", weight: Some((max, HOTTER)), ..check };
         }
         (Some(Verdict::HeldBack), Some((test, _))) => {
             let speed = far_below(test).map(|(speed, _)| mhz(speed, lang)).unwrap_or_default();
-            return line(Level::Attention, sentence(Verdict::HeldBack, lang), speed);
+            let check = line(Level::Attention, sentence(Verdict::HeldBack, lang), speed);
+            return Check { reason: "held-back", ..check };
         }
         _ => {}
     }
     if let Some(everyday) = facts.often_slowed() {
         let text = lang.t("Slowed by heat in daily use", "Melambat karena kepanasan");
-        return line(Level::Attention, text, time(everyday.slowed, lang));
+        let check = line(Level::Attention, text, time(everyday.slowed, lang));
+        return Check { reason: "slowed-daily", weight: Some((everyday.share(), MUCH_MORE)), ..check };
     }
     if let Some(idle) = facts.hot_idle {
-        return hot(Level::Attention, lang.t("Runs hot even when idle", "Panas walau sedang santai"), idle);
+        let text = lang.t("Runs hot even when idle", "Panas walau sedang santai");
+        let check = hot(Level::Attention, text, idle);
+        return Check { reason: "hot-when-idle", weight: Some((idle, HOTTER)), ..check };
     }
     match (facts.verdict, facts.test) {
         (Some(Verdict::SlowOnPurpose), _) => {
@@ -230,6 +244,23 @@ fn row(facts: &Facts, lang: Lang) -> Check {
             lang.t("start test", "mulai tes").to_string(),
         ),
     }
+}
+
+/// The findings that may still be there although nothing shows them right now.
+fn not_ruled_out(facts: &Facts, cpu: &Cpu) -> Vec<&'static str> {
+    let still_slow = facts.test.is_some_and(|(test, _)| far_below(test).is_some());
+    let too_early = facts.everyday.is_none_or(|everyday| everyday.awake < LONG_ENOUGH);
+    // It is measured last, and a high one counts only while the laptop has nothing to do. Just below
+    // the limit it is the same laptop in a cooler room.
+    let idle_unclear = cpu.temp_idle_c.is_none_or(|temp| temp > HOT_IDLE - HOTTER);
+    let findings = [
+        ("slowed-by-heat", facts.verdict == Some(Verdict::SpeedUnknown)),
+        // The last test was as slow, only this time heat may have been the reason.
+        ("held-back", still_slow),
+        ("slowed-daily", too_early),
+        ("hot-when-idle", idle_unclear),
+    ];
+    findings.into_iter().filter(|(_, unclear)| *unclear).map(|(reason, _)| reason).collect()
 }
 
 fn sentence(verdict: Verdict, lang: Lang) -> &'static str {
@@ -460,7 +491,7 @@ fn actions(facts: &Facts, input: &Input) -> Vec<Action> {
         actions.push(guides::thermal_paste(lang));
     }
     if facts.verdict == Some(Verdict::SlowOnPurpose) {
-        actions.extend(power.and_then(|p| leave_saving_profile(p, lang)));
+        actions.extend(power.and_then(|p| power::faster_profile(p, lang)));
     }
     let label = if facts.test.is_some() {
         lang.t("Test again", "Tes ulang")
@@ -473,14 +504,6 @@ fn actions(facts: &Facts, input: &Input) -> Vec<Action> {
         kind: ActionKind::StressTest,
     });
     actions
-}
-
-/// Balanced for the next test, if a power saving profile is still on.
-fn leave_saving_profile(power: &Power, lang: Lang) -> Option<Action> {
-    power.profile.as_deref().filter(|name| saves_power(name))?;
-    // `cooler_profile` offers nothing in such a profile, because Balanced makes more heat. Here that
-    // is wanted, so it doesn't get to see the profile.
-    power::cooler_profile(&Power { profile: None, ..power.clone() }, lang)
 }
 
 fn measurements(facts: &Facts, cpu: &Cpu, lang: Lang) -> Vec<Measurement> {
@@ -501,7 +524,7 @@ fn measurements(facts: &Facts, cpu: &Cpu, lang: Lang) -> Vec<Measurement> {
             all.push(Measurement::new(name, format!("{} W", lang.num(watts, 0)), ""));
         }
     }
-    if let Some(everyday) = facts.everyday {
+    if let Some(everyday) = facts.everyday.filter(|everyday| everyday.slowed > 0.0) {
         let awake = time(everyday.awake, lang);
         all.push(
             Measurement::new(
@@ -577,8 +600,10 @@ fn time(minutes: f64, lang: Lang) -> String {
 mod tests {
     use serde_json::json;
 
-    use super::super::testing::{entry, find, line, measured};
+    use super::super::evaluate_at;
+    use super::super::testing::{entry, find, line, measured, now};
     use super::*;
+    use crate::known::Known;
     use crate::lang::Lang::Id;
     use crate::model::{Data, ProfileTool, sample};
 
@@ -973,6 +998,114 @@ mod tests {
         let cool = [entry("2026-12-09", "stress", json!({"max_temp_c": 80}))];
         let check = line(&idle_at(75.0, 0.1), &cool, "cooling");
         assert_eq!((check.level, check.value.as_str(), check.meter), (Level::Attention, "75°C", Some(0.75)));
+    }
+
+    /// The level of the line for a user who knows about something, and what is forgotten now.
+    fn seen(known: &Known, data: &Data, test: Option<Value>) -> (Level, Vec<String>) {
+        let history: Vec<Entry> = test.into_iter().map(|t| entry("2026-12-20", "stress", t)).collect();
+        let checks = evaluate_at(data, &history, known, Lang::En, now());
+        (checks.iter().find(|c| c.id == "cooling").unwrap().level, known.solved(&checks))
+    }
+
+    fn cool() -> Value {
+        stuck(json!({"start_mhz": 4000, "avg_mhz_late": 4000}))
+    }
+
+    #[test]
+    fn everyday_heat_stays_known_after_a_restart() {
+        // 10% of the time, over some days.
+        let known = Known::of(&[line(&slowed_for(202.0, 2009.0), &[], "cooling")]);
+        let after_restart = |slowed, awake| seen(&known, &slowed_for(slowed, awake), Some(cool()));
+        for (slowed, awake, level) in [
+            // The count begins again, and it takes a while until it tells something.
+            (0.0, 1.0, Level::Good),
+            (9.9, 60.0, Level::Good),
+            (0.0, 999.0, Level::Good),
+            // Back again. Half of the time since the start, but that was only a short while.
+            (10.0, 20.0, Level::Known),
+            (180.0, 200.0, Level::Known),
+            (200.0, 1000.0, Level::Known),
+            // Much more than the user knows about.
+            (202.0, 1000.0, Level::Attention),
+        ] {
+            assert_eq!(after_restart(slowed, awake), (level, vec![]), "{slowed} of {awake} minutes");
+        }
+        // Without a reading nobody knows either.
+        assert_eq!(seen(&known, &sample(), Some(cool())), (Level::Good, vec![]));
+        // It would have come back by now.
+        for (slowed, awake) in [(0.0, 1000.0), (9.9, 1000.0), (19.0, 2000.0)] {
+            assert_eq!(after_restart(slowed, awake).1, ["cooling/slowed-daily"], "{slowed} of {awake}");
+        }
+        // The line that asks for a test makes no promise about the cooling.
+        let no_test = seen(&known, &slowed_for(0.0, 1000.0), None);
+        assert_eq!(no_test, (Level::NotChecked, vec![]));
+    }
+
+    #[test]
+    fn heat_while_idle_stays_known_until_it_is_really_gone() {
+        let known = Known::of(&[line(&idle_at(75.0, 0.1), &[], "cooling")]);
+        let mut pending = idle_at(75.0, 0.1);
+        pending.cpu.as_mut().unwrap().temp_idle_c = None;
+        assert_eq!(seen(&known, &pending, Some(cool())), (Level::Good, vec![]));
+        for (temp, load, level) in [
+            (75.0, 0.1, Level::Known),
+            (77.9, 0.1, Level::Known),
+            (78.0, 0.1, Level::Attention),
+            // Too busy to tell.
+            (75.0, 3.0, Level::Good),
+            // A cooler room, not a better cooling.
+            (67.1, 0.1, Level::Good),
+        ] {
+            assert_eq!(seen(&known, &idle_at(temp, load), Some(cool())), (level, vec![]), "{temp}°C");
+        }
+        assert_eq!(seen(&known, &idle_at(67.0, 0.1), Some(cool())).1, ["cooling/hot-when-idle"]);
+        // Cool enough even with something to do.
+        assert_eq!(seen(&known, &idle_at(60.0, 3.0), Some(cool())).1, ["cooling/hot-when-idle"]);
+    }
+
+    #[test]
+    fn what_a_load_test_found_stays_known_until_one_finds_it_gone() {
+        let hot = |max: f64| {
+            json!({"seconds": 30, "max_temp_c": max, "start_mhz": 4000, "avg_mhz_late": 3000,
+            "throttle_events": 900, "throttle_ms": 9000})
+        };
+        let on_battery = || stuck(json!({"on_ac": false}));
+        let known = |test| Known::of(&[after_test(test)]);
+        let check = |known: &Known, test| seen(known, &sample(), test);
+
+        let heat = known(hot(92.0));
+        assert_eq!(check(&heat, Some(hot(94.9))), (Level::Known, vec![]));
+        assert_eq!(check(&heat, Some(hot(95.0))), (Level::Attention, vec![]));
+        assert_eq!(check(&heat, Some(json!({"max_temp_c": 95}))), (Level::Good, vec![]), "speed unknown");
+        assert_eq!(check(&heat, Some(on_battery())), (Level::NotChecked, vec![]));
+        assert_eq!(check(&heat, None), (Level::NotChecked, vec![]));
+        assert_eq!(check(&heat, Some(cool())).1, ["cooling/slowed-by-heat"]);
+        // Slow for another reason, which is news.
+        assert_eq!(check(&heat, Some(stuck(json!({})))), (Level::Attention, vec![]));
+
+        let slow = known(stuck(json!({})));
+        assert_eq!(check(&slow, Some(stuck(json!({"avg_mhz_late": 800})))), (Level::Known, vec![]));
+        assert_eq!(check(&slow, Some(on_battery())), (Level::NotChecked, vec![]));
+        let as_slow = stuck(json!({"start_mhz": 4000, "throttle_events": 900, "throttle_ms": 9000}));
+        assert_eq!(check(&slow, Some(as_slow)), (Level::Good, vec![]), "maybe heat this time");
+        assert_eq!(check(&slow, Some(cool())).1, ["cooling/held-back"]);
+    }
+
+    /// After a restart the everyday heat needs a while to show, and the other problem is on the line
+    /// until then.
+    #[test]
+    fn two_known_problems_take_turns_without_becoming_news() {
+        let both = |slowed, awake| {
+            let mut data = idle_at(75.0, 0.1);
+            let cpu = data.cpu.as_mut().unwrap();
+            (cpu.pkg_throttle_ms, cpu.awake_s) = (Some(slowed * 60_000.0), Some(awake * 60.0));
+            data
+        };
+        let (idle, daily) = (both(1.0, 60.0), both(202.0, 2009.0));
+        let known = Known::of(&[line(&idle, &[], "cooling"), line(&daily, &[], "cooling")]);
+        for data in [idle, daily] {
+            assert_eq!(seen(&known, &data, Some(cool())), (Level::Known, vec![]));
+        }
     }
 
     #[test]

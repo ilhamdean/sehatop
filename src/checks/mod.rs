@@ -2,8 +2,10 @@
 //! so every rule can be tested without hardware. No rule lives in the UI.
 
 use chrono::{Local, NaiveDateTime};
+use serde::{Deserialize, Serialize};
 
 use crate::history::Entry;
+use crate::known::{Known, Note};
 use crate::lang::Lang;
 use crate::model::{Data, Release};
 
@@ -14,6 +16,7 @@ mod guides;
 mod logs;
 mod memory;
 mod power;
+mod release;
 mod updates;
 
 pub(crate) use cooling::{slow_test, too_slow};
@@ -23,14 +26,17 @@ pub(crate) const NAME_WIDTH: usize = 14;
 pub(crate) const SENTENCE_WIDTH: usize = 30;
 pub(crate) const VALUE_WIDTH: usize = 11;
 
-/// The four groups of the Health page, in the order they are shown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// The groups of the Health page, in the order they are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Level {
     Attention,
     Suggestion,
     /// Needs something from the user first, such as a load test.
     NotChecked,
     Good,
+    /// A finding that the user has put aside. It is no worse than it was then.
+    Known,
 }
 
 /// One line of the Health page and the page behind it.
@@ -49,6 +55,14 @@ pub struct Check {
     pub value: String,
     /// 0.0 to 1.0 when a thin meter helps.
     pub meter: Option<f64>,
+    /// What kind of finding this is, the same in every language: "worn". It changes when the problem
+    /// becomes another one. Empty when there is none.
+    pub reason: &'static str,
+    /// On a good line: the findings that may still be there, because a reading for them is missing or
+    /// says too little yet. What the user knows about them is kept until they are really gone.
+    pub not_ruled_out: Vec<&'static str>,
+    /// How bad it is, where more is worse, and by how much it has to grow to be news again.
+    pub weight: Option<(f64, f64)>,
     pub detail: Detail,
 }
 
@@ -85,8 +99,8 @@ pub struct Action {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActionKind {
-    /// Runs at once without root. Only for settings that the same key can put back.
-    Apply(Vec<Vec<String>>),
+    /// Runs at once without root. Only for settings that can be put back.
+    Apply(Change),
     /// Shown in a dialog first, then run with `sh -c` in the real terminal, where `sudo` can
     /// ask for the password itself. `note` says what it does.
     Terminal { command: String, note: String },
@@ -102,13 +116,29 @@ pub enum ActionKind {
     OpenCleanUp,
     /// Replace sehatop with this release. Asks first.
     UpdateSehatop(Release),
+    /// "I know about this": hide the finding of this check until it gets worse.
+    PutAside(&'static str),
+    /// Show the finding of this check again.
+    BringBack(&'static str),
+}
+
+/// Commands that change a setting, and what they did in words.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Change {
+    /// Run one after another until one fails.
+    pub commands: Vec<Vec<String>>,
+    /// "The power profile changed from Performance to Balanced."
+    pub done: String,
+    /// Puts back everything that the commands changed. `None` when an earlier value isn't known, and
+    /// in an undo itself.
+    pub undo: Option<Box<Change>>,
 }
 
 /// Every line that applies to this laptop, sorted by level, urgent ones first. Lines whose
 /// readings have not arrived yet are left out, and so is hardware that isn't there.
-/// `history` is oldest first.
-pub fn evaluate(data: &Data, history: &[Entry], lang: Lang) -> Vec<Check> {
-    evaluate_at(data, history, lang, Local::now().naive_local())
+/// `history` is oldest first. `known` is what the user has put aside.
+pub fn evaluate(data: &Data, history: &[Entry], known: &Known, lang: Lang) -> Vec<Check> {
+    evaluate_at(data, history, known, lang, Local::now().naive_local())
 }
 
 /// What every rule gets to see.
@@ -120,15 +150,28 @@ struct Input<'a> {
     now: NaiveDateTime,
 }
 
-fn evaluate_at(data: &Data, history: &[Entry], lang: Lang, now: NaiveDateTime) -> Vec<Check> {
-    let input = Input { data, history, lang, now };
+fn evaluate_at(data: &Data, history: &[Entry], known: &Known, lang: Lang, now: NaiveDateTime) -> Vec<Check> {
+    let mut checks = apply_rules(&Input { data, history, lang, now });
+    for check in checks.iter_mut().filter(|check| check.can_be_put_aside()) {
+        match known.note(check) {
+            Some(note) => check.hide(note, lang),
+            None => check.offer_to_hide(lang),
+        }
+    }
+    checks.sort_by_key(|c| (c.level, !c.urgent));
+    checks
+}
+
+/// What the readings say, whatever the user has put aside.
+fn apply_rules(input: &Input) -> Vec<Check> {
     // Also the order of the lines within a level.
-    let rules: [fn(&Input) -> Option<Check>; 14] = [
+    let rules: [fn(&Input) -> Option<Check>; 15] = [
         cooling::cooling,
         battery::battery,
         memory::memory,
         disk::disk,
         disk::ssd,
+        release::release,
         logs::wifi,
         logs::system,
         power::profile,
@@ -139,15 +182,28 @@ fn evaluate_at(data: &Data, history: &[Entry], lang: Lang, now: NaiveDateTime) -
         logs::boot_partition,
         updates::updates,
     ];
-    let mut checks: Vec<Check> = rules.iter().filter_map(|rule| rule(&input)).collect();
-    checks.sort_by_key(|c| (c.level, !c.urgent));
-    checks
+    rules.iter().filter_map(|rule| rule(input)).collect()
 }
 
-/// "2 things need attention", or that nothing does.
+/// "2 things need attention", or that nothing does. What the user has put aside is no news, but it
+/// is no reason to call the laptop healthy either.
 pub fn headline(checks: &[Check], lang: Lang) -> String {
     let count = |level| checks.iter().filter(|c| c.level == level).count();
+    let known = count(Level::Known);
+    let known_things = match known {
+        1 => lang.t("1 thing you know about", "1 hal yang sudah kamu tahu").to_string(),
+        n => lang.t(format!("{n} things you know about"), format!("{n} hal yang sudah kamu tahu")),
+    };
     match (count(Level::Attention), count(Level::Suggestion), count(Level::Good)) {
+        (0, 0, _) if known > 0 => {
+            lang.t(format!("Nothing new, {known_things}"), format!("Tidak ada yang baru, {known_things}"))
+        }
+        (0, 1, _) if known > 0 => {
+            lang.t(format!("1 suggestion, {known_things}"), format!("Ada 1 saran, {known_things}"))
+        }
+        (0, n, _) if known > 0 => {
+            lang.t(format!("{n} suggestions, {known_things}"), format!("Ada {n} saran, {known_things}"))
+        }
         (0, 0, 0) => {
             // Without a single result nobody can say that the laptop is healthy.
             lang.t("Nothing has been checked yet", "Belum ada yang diperiksa").to_string()
@@ -186,8 +242,38 @@ impl Check {
             sentence,
             value: fit(&value.into(), VALUE_WIDTH),
             meter: None,
+            reason: "",
+            not_ruled_out: Vec::new(),
+            weight: None,
             detail: Detail { title, ..Detail::default() },
         }
+    }
+
+    /// Findings that can wait. A disk that fails or is full can't.
+    pub(crate) fn can_be_put_aside(&self) -> bool {
+        matches!(self.level, Level::Attention | Level::Suggestion) && !self.urgent
+    }
+
+    fn offer_to_hide(&mut self, lang: Lang) {
+        self.detail.actions.push(Action {
+            label: lang.t("I know about this", "Aku sudah tahu").to_string(),
+            hint: lang.t("hides it until it gets worse", "disembunyikan sampai memburuk").to_string(),
+            kind: ActionKind::PutAside(self.id),
+        });
+    }
+
+    fn hide(&mut self, note: &Note, lang: Lang) {
+        self.level = Level::Known;
+        let day = lang.day(&note.day);
+        self.detail.text += &lang.t(
+            format!(" You put this aside on {day}. It comes back when it gets worse."),
+            format!(" Kamu sudah tahu soal ini sejak {day}. Nanti muncul lagi kalau memburuk."),
+        );
+        self.detail.actions.push(Action {
+            label: lang.t("Show it as a finding again", "Tampilkan lagi seperti semula").to_string(),
+            hint: lang.t("applies right away", "langsung berlaku").to_string(),
+            kind: ActionKind::BringBack(self.id),
+        });
     }
 }
 
@@ -261,7 +347,7 @@ fn counted(n: u32, word: &str, lang: Lang) -> String {
 }
 
 #[cfg(test)]
-mod testing {
+pub(crate) mod testing {
     use chrono::NaiveDate;
     use serde_json::Value;
 
@@ -275,8 +361,19 @@ mod testing {
         Entry { ts: format!("{day}T09:30:00+08:00"), kind: kind.to_string(), data, source: None }
     }
 
+    /// A line of which only this matters.
+    pub(crate) fn finding(
+        id: &'static str,
+        level: Level,
+        reason: &'static str,
+        weight: Option<(f64, f64)>,
+    ) -> Check {
+        Check { reason, weight, ..Check::new(id, level, "Name", "Sentence", "") }
+    }
+
+    /// The line as its rule made it, without the action to put it aside.
     pub(super) fn find(data: &Data, history: &[Entry], lang: Lang, id: &str) -> Option<Check> {
-        evaluate_at(data, history, lang, now()).into_iter().find(|c| c.id == id)
+        apply_rules(&Input { data, history, lang, now: now() }).into_iter().find(|c| c.id == id)
     }
 
     /// The English line with this id, which must be there.
@@ -306,7 +403,9 @@ mod tests {
     use super::testing::{entry, find, measured, now};
     use super::*;
     use crate::lang::Lang::{En, Id};
-    use crate::model::{Asusd, Cpu, Disk, Logs, ProfileTool, Smart, Trim, Updates, sample};
+    use crate::model::{
+        Asusd, Cpu, Disk, Logs, ProfileTool, Smart, Support, Trim, Updates, UpgradeTool, sample,
+    };
     use crate::update::Version;
 
     type Situation = (Data, Vec<Entry>);
@@ -318,7 +417,7 @@ mod tests {
 
     #[test]
     fn a_laptop_with_some_problems() {
-        let checks = evaluate_at(&sample(), &[old_stress()], En, now());
+        let checks = evaluate_at(&sample(), &[old_stress()], &Known::default(), En, now());
         let lines: Vec<_> = checks.iter().map(|c| (c.level, c.id, c.sentence.as_str(), &*c.value)).collect();
         use Level::{Attention, Good, NotChecked, Suggestion};
         assert_eq!(
@@ -345,14 +444,14 @@ mod tests {
     fn urgent_lines_come_first_in_their_group() {
         let mut data = sample();
         data.disk.as_mut().unwrap().root.as_mut().unwrap().pct = 95.0;
-        let checks = evaluate_at(&data, &[old_stress()], En, now());
+        let checks = evaluate_at(&data, &[old_stress()], &Known::default(), En, now());
         let ids: Vec<_> = checks.iter().take(3).map(|c| c.id).collect();
         assert_eq!(ids, ["disk", "cooling", "battery"]);
     }
 
     #[test]
     fn nothing_is_said_about_what_was_not_read() {
-        assert_eq!(evaluate_at(&Data::default(), &[old_stress()], En, now()), []);
+        assert_eq!(evaluate_at(&Data::default(), &[old_stress()], &Known::default(), En, now()), []);
         // Everything has reported, but this machine has none of the hardware.
         let empty = Data {
             system: Some(Default::default()),
@@ -366,7 +465,8 @@ mod tests {
             updates: Some(Default::default()),
             release: None,
         };
-        let ids: Vec<_> = evaluate_at(&empty, &[old_stress()], En, now()).iter().map(|c| c.id).collect();
+        let ids: Vec<_> =
+            evaluate_at(&empty, &[old_stress()], &Known::default(), En, now()).iter().map(|c| c.id).collect();
         assert_eq!(ids, ["system"]);
     }
 
@@ -389,6 +489,136 @@ mod tests {
     }
 
     #[test]
+    fn what_the_user_knows_is_not_counted_but_not_healthy_either() {
+        let check = |level| Check::new("x", level, "X", "Y", "");
+        let (known, good) = (check(Level::Known), check(Level::Good));
+        let one = [good.clone(), known.clone()];
+        assert_eq!(headline(&one, En), "Nothing new, 1 thing you know about");
+        assert_eq!(headline(&one, Id), "Tidak ada yang baru, 1 hal yang sudah kamu tahu");
+        assert_eq!(headline(&[known.clone(), known.clone()], En), "Nothing new, 2 things you know about");
+        let tip = [check(Level::Suggestion), good.clone(), known.clone()];
+        assert_eq!(headline(&tip, En), "1 suggestion, 1 thing you know about");
+        assert_eq!(headline(&tip, Id), "Ada 1 saran, 1 hal yang sudah kamu tahu");
+        let open = [check(Level::Attention), good, known];
+        assert_eq!(headline(&open, En), "1 thing needs attention");
+    }
+
+    #[test]
+    fn a_finding_is_put_aside_and_comes_back() {
+        let data = sample();
+        let checks = |known: &Known, data: &Data| evaluate_at(data, &[], known, En, now());
+        let battery = |checks: &[Check]| checks.iter().find(|c| c.id == "battery").cloned().unwrap();
+        let open = battery(&checks(&Known::default(), &data));
+        let last = open.detail.actions.last().unwrap();
+        assert_eq!((&*last.label, &last.kind), ("I know about this", &ActionKind::PutAside("battery")));
+
+        let known = Known::of(std::slice::from_ref(&open));
+        let all = checks(&known, &data);
+        let aside = battery(&all);
+        assert_eq!(all.last(), Some(&aside), "the last line of all");
+        assert_eq!((aside.level, &aside.sentence, &aside.value), (Level::Known, &open.sentence, &open.value));
+        assert!(aside.detail.text.contains("You put this aside on 24 Dec."), "{}", aside.detail.text);
+        let last = aside.detail.actions.last().unwrap();
+        assert_eq!(last.kind, ActionKind::BringBack("battery"));
+        // Everything else that can be done about it stays.
+        let others = |check: &Check| check.detail.actions[..check.detail.actions.len() - 1].to_vec();
+        assert_eq!(others(&aside), others(&open));
+
+        let with_health = |health| {
+            let mut data = sample();
+            data.battery.as_mut().unwrap().health_pct = Some(health);
+            battery(&checks(&known, &data)).level
+        };
+        let now = data.battery.as_ref().unwrap().health_pct.unwrap();
+        assert_eq!(with_health(now - 4.9), Level::Known);
+        assert_eq!(with_health(now - 5.0), Level::Attention);
+        assert_eq!(with_health(85.0), Level::Good);
+    }
+
+    /// The log and the answer from GitHub come after the rest. Until then nobody can say that the
+    /// problem is gone.
+    #[test]
+    fn a_note_waits_for_the_reading_it_is_about() {
+        let forgets = |note, data: &Data| {
+            let known = Known::of(&[note]);
+            !known.solved(&evaluate_at(data, &[], &known, En, now())).is_empty()
+        };
+        let ran_out = || testing::finding("memory", Level::Attention, "ran-out", None);
+        assert!(forgets(ran_out(), &sample()));
+        assert!(!forgets(ran_out(), &Data { logs: None, ..sample() }));
+
+        let new_sehatop = || testing::finding("updates", Level::Suggestion, "sehatop", None);
+        let mut data = sample();
+        data.updates = Some(Updates { packages: Some(0), ..Updates::default() });
+        assert!(!forgets(new_sehatop(), &data));
+        data.release = Some(Release { version: Version::parse("0.0.1").unwrap(), file: "/x".into() });
+        assert!(forgets(new_sehatop(), &data));
+    }
+
+    #[test]
+    fn something_urgent_can_not_be_put_aside() {
+        let mut data = sample();
+        let mut pct = |pct| {
+            data.disk.as_mut().unwrap().root.as_mut().unwrap().pct = pct;
+            find(&data, &[], En, "disk").unwrap()
+        };
+        let known = Known::of(&[pct(94.0), pct(96.0)]);
+        let checks = evaluate_at(&data, &[], &known, En, now());
+        assert_eq!((checks[0].id, checks[0].level, checks[0].urgent), ("disk", Level::Attention, true));
+        let is_note = |a: &Action| matches!(a.kind, ActionKind::PutAside(_) | ActionKind::BringBack(_));
+        assert!(!checks[0].detail.actions.iter().any(is_note));
+    }
+
+    /// Only a finding can be put aside, so only a finding offers it.
+    #[test]
+    fn lines_without_a_finding_have_nothing_to_put_aside() {
+        for check in evaluate_at(&sample(), &[], &Known::default(), En, now()) {
+            let offers = check.detail.actions.iter().any(|a| a.kind == ActionKind::PutAside(check.id));
+            assert_eq!(offers, check.level <= Level::Suggestion, "{}", check.id);
+        }
+    }
+
+    #[test]
+    fn a_new_sehatop_and_the_end_of_support_are_never_hidden() {
+        let with = |packages, version: Option<&str>, until: &str| {
+            let mut data = sample();
+            data.system.as_mut().unwrap().support.as_mut().unwrap().until = until.into();
+            data.updates = Some(Updates { packages: Some(packages), ..Updates::default() });
+            let file = "/usr/local/bin/sehatop".into();
+            data.release = version.map(|v| Release { version: Version::parse(v).unwrap(), file });
+            data
+        };
+        let hidden = |then: &Data, now_: &Data| {
+            let known = Known::of(&evaluate_at(then, &[], &Known::default(), En, now()));
+            let checks = evaluate_at(now_, &[], &known, En, now());
+            checks.iter().find(|c| c.id == "updates").unwrap().level == Level::Known
+        };
+        let (alive, dead) = ("2029-05-31", "2026-12-23");
+        let few = with(5, None, alive);
+        assert!(hidden(&few, &with(24, None, alive)));
+        assert!(!hidden(&few, &with(25, None, alive)));
+        assert!(!hidden(&few, &with(5, Some("999.0.0"), alive)));
+        assert!(!hidden(&few, &with(5, None, dead)));
+        let newer = with(5, Some("999.0.0"), alive);
+        assert!(hidden(&newer, &with(9, Some("999.0.0"), alive)));
+        assert!(!hidden(&newer, &with(5, Some("999.0.1"), alive)));
+        assert!(!hidden(&newer, &with(5, Some("999.0.0"), dead)));
+        assert!(!hidden(&with(0, None, dead), &with(0, Some("999.0.0"), dead)));
+        assert!(hidden(&with(0, None, dead), &with(5, None, dead)));
+
+        // The line about the version itself: a note about one version says nothing about the next.
+        let release = |then: &str, today: &str| {
+            let known = Known::of(&evaluate_at(&with(0, None, then), &[], &Known::default(), En, now()));
+            let checks = evaluate_at(&with(0, None, today), &[], &known, En, now());
+            checks.iter().find(|c| c.id == "release").unwrap().level
+        };
+        assert_eq!(release("2026-07-09", "2026-07-09"), Level::Known);
+        assert_eq!(release("2026-07-09", "2026-12-01"), Level::Attention);
+        assert_eq!(release("2027-01-15", "2026-12-23"), Level::Attention);
+        assert_eq!(release("2027-01-15", "2027-01-15"), Level::Known);
+    }
+
+    #[test]
     fn texts_are_shaped_for_their_columns() {
         assert_eq!(lower_first("Gets hot"), "gets hot");
         assert_eq!(lower_first("NVIDIA GPU is on"), "NVIDIA GPU is on");
@@ -407,7 +637,7 @@ mod tests {
     fn what_was_not_read_is_left_out() {
         for (lang, closed) in [(En, "Programs closed"), (Id, "Program yang ditutup")] {
             let ids = |data: &Data| -> Vec<&str> {
-                evaluate_at(data, &[], lang, now()).iter().map(|c| c.id).collect()
+                evaluate_at(data, &[], &Known::default(), lang, now()).iter().map(|c| c.id).collect()
             };
             let all = ids(&sample());
             let without = |gone: &[&str]| -> Vec<&str> {
@@ -589,6 +819,27 @@ mod tests {
                 d.release = Some(Release { version, file: "/usr/local/bin/sehatop".into() });
             });
         }
+        // The day of the last security updates, and the one of the normal support.
+        for (until, normal) in [
+            ("2026-07-09", None),
+            ("2026-12-24", None),
+            ("2026-12-25", None),
+            ("2027-02-20", Some("2026-01-31")),
+            ("2028-06-30", Some("2026-07-11")),
+        ] {
+            let tools = [None, Some(UpgradeTool::DoReleaseUpgrade), Some(UpgradeTool::DnfSystemUpgrade)];
+            for (upgrade_tool, waiting) in tools.into_iter().zip([0, 0, 12]) {
+                change(&|d| {
+                    let (until, normal_until) = (until.to_string(), normal.map(str::to_string));
+                    let system = d.system.as_mut().unwrap();
+                    system.support = Some(Support { until, normal_until, upgrade_tool });
+                    // The other one has the exclamation mark that no text of sehatop may have.
+                    system.os = Some("Ubuntu 24.04 LTS".into());
+                    d.updates.as_mut().unwrap().packages = Some(waiting);
+                    d.updates.as_mut().unwrap().flatpak = None;
+                });
+            }
+        }
         all
     }
 
@@ -598,8 +849,15 @@ mod tests {
         let mut seen = BTreeSet::new();
         for (data, history) in situations() {
             for lang in [En, Id] {
-                for check in evaluate_at(&data, &history, lang, now()) {
+                let checks = evaluate_at(&data, &history, &Known::default(), lang, now());
+                let put_aside = evaluate_at(&data, &history, &Known::of(&checks), lang, now());
+                assert!(put_aside.iter().all(|check| !check.can_be_put_aside()));
+                for check in checks.into_iter().chain(put_aside) {
                     seen.insert(check.id);
+                    // Without a reason one note would hide every kind of finding.
+                    let is_finding = !matches!(check.level, Level::NotChecked | Level::Good);
+                    assert_eq!(is_finding, !check.reason.is_empty(), "reason: {check:?}");
+                    assert!(check.weight.is_none_or(|(_, step)| step > 0.0), "step {check:?}");
                     assert!(width(&check.name) <= NAME_WIDTH, "name {:?}", check.name);
                     assert!(width(&check.sentence) <= SENTENCE_WIDTH, "sentence {:?}", check.sentence);
                     assert!(!check.sentence.ends_with('.'), "full stop {:?}", check.sentence);
@@ -609,7 +867,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 14, "a rule without a situation: {seen:?}");
+        assert_eq!(seen.len(), 15, "a rule without a situation: {seen:?}");
     }
 
     /// The detail page in 80 columns: 26 for the name, 13 for the value and 31 for the note.

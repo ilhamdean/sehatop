@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use super::{entries, round, text};
+use super::{entries, release, round, text};
 use crate::model::{Asusd, Battery, Gpu, Memory, Power, ProfileTool, System};
 use crate::util::{self, read_num, run};
 
@@ -27,9 +27,10 @@ fn system_from(root: &Path) -> System {
         cpu: parse_cpu_name(&cpuinfo),
         threads: thread_count(&cpuinfo),
         kernel: text(root.join("proc/sys/kernel/osrelease")),
-        os: parse_os_name(&os_release),
+        os: release::field(&os_release, "PRETTY_NAME"),
         uptime_s: text(root.join("proc/uptime")).and_then(|t| t.split_whitespace().next()?.parse().ok()),
         load: text(root.join("proc/loadavg")).and_then(|t| parse_load(&t)),
+        support: release::support(root, &os_release),
     }
 }
 
@@ -44,12 +45,6 @@ fn thread_count(cpuinfo: &str) -> usize {
         0 => std::thread::available_parallelism().map_or(0, |n| n.get()),
         n => n,
     }
-}
-
-fn parse_os_name(os_release: &str) -> Option<String> {
-    let value = os_release.lines().find_map(|l| l.strip_prefix("PRETTY_NAME="))?;
-    let value = value.trim_matches(['"', '\'']);
-    (!value.is_empty()).then(|| value.to_string())
 }
 
 fn parse_load(loadavg: &str) -> Option<[f64; 3]> {
@@ -91,6 +86,7 @@ pub fn power() -> Power {
         on_ac: on_ac_from(Path::new("/sys")),
         tool,
         profile,
+        platform_profile: text("/sys/firmware/acpi/platform_profile"),
         graphics: graphics(),
         asusd: util::read("/etc/asusd/asusd.ron").and_then(|t| parse_asusd(&t)),
         has_asusctl: util::has("asusctl"),
@@ -337,6 +333,7 @@ mod tests {
         assert_eq!(memory_from(dir.path()), Memory::default());
         let system = system_from(dir.path());
         assert_eq!((system.vendor, system.cpu, system.load), (None, None, None));
+        assert_eq!((system.os, system.support), (None, None));
     }
 
     #[test]
@@ -371,7 +368,6 @@ mod tests {
         let psi = "some avg10=5.65 avg60=1.87 avg300=0.89 total=1\nfull avg10=0 avg60=0 avg300=0 total=0";
         assert_eq!(parse_psi(psi), Some(0.89));
         assert_eq!(parse_psi(""), None);
-        assert_eq!(parse_os_name("NAME=x\nPRETTY_NAME=\"Some Linux 1\"").as_deref(), Some("Some Linux 1"));
         assert_eq!(parse_load("0.30 0.40 0.20 1/900 123"), Some([0.3, 0.4, 0.2]));
         assert_eq!(parse_load("0.30"), None);
         assert_eq!(parse_cpu_name("processor\t: 0\nmodel name\t: Some CPU\n").as_deref(), Some("Some CPU"));

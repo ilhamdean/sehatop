@@ -15,7 +15,9 @@ use super::app::{App, Effect, Event, draw};
 use super::terminal::{Screen, read_visibly, restore, run_visibly, say, wait_for_enter};
 use super::test_run::STRESS_SECONDS;
 use super::theme::Theme;
+use crate::checks::Check;
 use crate::clean::{CleanEvent, Item, ScanEvent};
+use crate::known::{self, Known};
 use crate::lang::Lang;
 use crate::model::Release;
 use crate::{bench, checks, clean, collect, history, update, util};
@@ -46,7 +48,8 @@ pub fn run(lang: Lang) -> io::Result<()> {
     watch_signals(jobs.clone(), screen.lent.clone())?;
     let (tx, rx) = channel();
     let app = App::new(lang, theme, Vec::new());
-    let mut runtime = Runtime { app, screen, jobs: jobs.clone(), lang, tx, rx, test: Arc::default() };
+    let (known, test) = (Known::default(), Arc::default());
+    let mut runtime = Runtime { app, screen, jobs: jobs.clone(), lang, tx, rx, test, known };
     let result = runtime.run();
     let Runtime { app, screen, rx, .. } = runtime;
     drop(screen);
@@ -164,6 +167,8 @@ struct Runtime {
     rx: Receiver<Event>,
     /// Stops the running test.
     test: Arc<AtomicBool>,
+    /// What the user has put aside.
+    known: Known,
 }
 
 impl Runtime {
@@ -172,6 +177,7 @@ impl Runtime {
         self.watch_sensors();
         self.look_for_release();
         self.app.entries = history::load();
+        self.known = known::load();
         let mut effects = self.app.start();
         while !self.perform(effects)? {
             if self.app.dirty {
@@ -233,6 +239,10 @@ impl Runtime {
                     history::snapshot_due(entries).then(|| saved("snapshot", history::snapshot(data)))
                 }
                 Effect::Save { kind, data } => Some(saved(kind, data)),
+                Effect::PutAside(id) => self.keep_known(id, known::put_aside).map(Event::PutAside),
+                Effect::BringBack(id) => self
+                    .keep_known(id, |check| known::forget(&[known::note_name(check)]))
+                    .map(Event::BroughtBack),
                 effect => {
                     self.start(effect);
                     None
@@ -249,9 +259,32 @@ impl Runtime {
         Ok(false)
     }
 
+    /// Change the notes about this check. `None` when its line is gone in the meantime.
+    fn keep_known(
+        &mut self,
+        id: &str,
+        change: impl FnOnce(&Check) -> io::Result<Known>,
+    ) -> Option<Result<String, String>> {
+        let check = self.app.checks.iter().find(|check| check.id == id)?;
+        Some(match change(check) {
+            Ok(known) => {
+                self.known = known;
+                Ok(check.name.clone())
+            }
+            Err(why) => Err(why.to_string()),
+        })
+    }
+
     fn refresh(&mut self) {
         let (data, entries, lang) = (&self.app.data, &self.app.entries, self.lang);
-        let checks = checks::evaluate(data, entries, lang);
+        let checks = checks::evaluate(data, entries, &self.known, lang);
+        let solved = self.known.solved(&checks);
+        // Nobody asked for this, so nobody waits for an answer. It is tried again the next time.
+        if !solved.is_empty()
+            && let Ok(known) = known::forget(&solved)
+        {
+            self.known = known;
+        }
         let headline = checks::headline(&checks, lang);
         let trends = history::trends(entries, data, lang);
         let change = history::headline(&trends, lang);
