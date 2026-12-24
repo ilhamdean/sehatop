@@ -1,6 +1,11 @@
-# sehatop
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.png">
+    <img src="docs/banner-light.png" width="100%" alt="sehatop checks the health of a Linux laptop. The curve is the CPU temperature during a load test: it jumps from 60°C to 95°C, above the limit of 90°C">
+  </picture>
+</p>
 
-Checks the health of a Linux laptop from the terminal. The name comes from *sehat*, Indonesian for healthy.
+Runs in the terminal. The name comes from *sehat*, Indonesian for healthy.
 
 English · [Bahasa Indonesia](README.id.md)
 

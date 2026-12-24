@@ -1,4 +1,9 @@
-# sehatop
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.png">
+    <img src="docs/banner-light.png" width="100%" alt="sehatop mengecek kesehatan laptop Linux. Kurvanya suhu CPU saat tes beban: melonjak dari 60°C ke 95°C, di atas batas 90°C">
+  </picture>
+</p>
 
 Mengecek kesehatan laptop Linux dari terminal.
 
