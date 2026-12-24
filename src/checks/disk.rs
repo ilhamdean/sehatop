@@ -200,12 +200,7 @@ fn ssd_unread(disk: &Disk, lang: Lang) -> Check {
         (
             lang.t("Needs smartmontools first", "Perlu smartmontools dulu"),
             lang.t("not checked", "belum dicek"),
-            lang.t(
-                "Reading that needs the package smartmontools. Install it with your package manager, then \
-                 open sehatop again.",
-                "Untuk membacanya perlu paket smartmontools. Pasang lewat package manager, lalu buka \
-                 sehatop lagi.",
-            ),
+            install_by_hand(lang),
         )
     };
     let mut check = Check::new("ssd", Level::NotChecked, "SSD", sentence, value);
@@ -214,6 +209,16 @@ fn ssd_unread(disk: &Disk, lang: Lang) -> Check {
     check.detail.actions.extend(read_smart(label, disk, lang));
     check.detail.actions.push(speed_test(lang));
     check
+}
+
+/// For a system with a package manager that sehatop doesn't know.
+fn install_by_hand(lang: Lang) -> &'static str {
+    lang.t(
+        "Reading the SSD's health needs the package smartmontools. Install it with your package manager, \
+         then open sehatop again.",
+        "Untuk membaca kondisi SSD perlu paket smartmontools. Pasang lewat package manager, lalu buka \
+         sehatop lagi.",
+    )
 }
 
 /// Reads the health with a password, or installs what that needs. `None` when udisks tells it
@@ -272,7 +277,12 @@ fn ssd_result(checks: &[&Entry], last: &Entry, disk: &Disk, input: &Input) -> Ch
     if check.urgent {
         check.detail.actions.push(guides::save_data(lang));
     }
-    check.detail.actions.extend(read_smart(lang.t("Check again", "Cek ulang"), disk, lang));
+    let check_again = read_smart(lang.t("Check again", "Cek ulang"), disk, lang);
+    if check_again.is_none() && disk.smart.is_none() {
+        // Old numbers, and no action here gets new ones.
+        check.detail.text = format!("{} {}", check.detail.text, install_by_hand(lang));
+    }
+    check.detail.actions.extend(check_again);
     // The test writes gigabytes, which a failing SSD should be spared.
     if !check.urgent {
         check.detail.actions.push(speed_test(lang));
@@ -738,11 +748,17 @@ mod tests {
         assert_eq!(labels(&check), ["Install smartmontools", "Test the disk speed"]);
         assert!(note(&check).contains(&format!("{:?}", next(&old))), "{}", note(&check));
 
-        let check = line(&without(None), &[], "ssd");
-        assert_eq!(check.sentence, "Needs smartmontools first");
-        assert_eq!(labels(&check), ["Test the disk speed"]);
-        assert!(check.detail.text.contains("the package smartmontools"), "{}", check.detail.text);
-        assert_eq!(labels(&line(&without(None), &old, "ssd")), ["Test the disk speed"]);
+        // Nobody knows how to install it here, so the text has to say what is needed.
+        assert_eq!(line(&without(None), &[], "ssd").sentence, "Needs smartmontools first");
+        let names_it = |data: &Data, history: &[Entry]| {
+            line(data, history, "ssd").detail.text.contains("needs the package smartmontools")
+        };
+        for history in [&[][..], &old] {
+            assert_eq!(labels(&line(&without(None), history, "ssd")), ["Test the disk speed"]);
+            assert!(names_it(&without(None), history));
+            assert!(!names_it(&apt, history) && !names_it(&sample(), history));
+            assert!(!names_it(&live(|_| ()), history));
+        }
     }
 
     /// Half used after 100 TB, so another 100 TB are left.

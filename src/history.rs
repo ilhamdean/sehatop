@@ -492,21 +492,27 @@ fn trends_on(entries: &[Entry], data: &Data, lang: Lang, today: NaiveDate) -> Ve
     [
         per_day(Topic::Disk, &disk, root.map(|r| r.pct), today, lang),
         per_day(Topic::Battery, &battery, health, today, lang),
-        per_test(Topic::Wear, &wear, live_wear.is_some(), lang),
-        per_test(Topic::Heat, &heat, false, lang),
+        ssd_wear(&wear, live_wear.is_some(), lang),
+        per_test(Topic::Heat, &heat, lang),
     ]
     .into_iter()
     .flatten()
     .collect()
 }
 
-/// `points` are oldest first; `now` is the current reading.
+/// What to compare a value of this day with: the oldest point of the month before, or else the
+/// newest of all that are older. `points` are oldest first, also below.
+fn a_month_before(day: NaiveDate, points: &[Point]) -> Option<Point> {
+    let mut past = points.iter().copied().filter(|(d, _)| *d < day);
+    let recent = past.clone().find(|(d, _)| (day - *d).num_days() <= COMPARE_DAYS);
+    recent.or(past.next_back())
+}
+
+/// `now` is the current reading.
 fn per_day(topic: Topic, points: &[Point], now: Option<f64>, today: NaiveDate, lang: Lang) -> Option<Trend> {
     let last_of = |day: NaiveDate| points.iter().rfind(|(d, _)| *d == day).map(|(_, value)| *value);
     let now = now.or_else(|| last_of(today));
-    let past: Vec<Point> = points.iter().copied().filter(|(day, _)| *day < today).collect();
-    let recent = past.iter().find(|(day, _)| (today - *day).num_days() <= COMPARE_DAYS);
-    let before = recent.or(past.last()).copied();
+    let before = a_month_before(today, points);
     if before.is_none() && now.is_none() {
         return None;
     }
@@ -520,22 +526,34 @@ fn per_day(topic: Topic, points: &[Point], now: Option<f64>, today: NaiveDate, l
     Some(topic.trend(before, now, chart, lang))
 }
 
-/// A single test is the thing to compare the next one with, so it stands under "before". Unless it
-/// is `live`: then the last point is what is known right now.
-fn per_test(topic: Topic, points: &[Point], live: bool, lang: Lang) -> Option<Trend> {
+/// A single test is the thing to compare the next one with, so it stands under "before".
+fn per_test(topic: Topic, points: &[Point], lang: Lang) -> Option<Trend> {
     let (before, now) = match points {
         [] => return None,
-        [only] if live => (None, Some(only.1)),
-        [only] => (Some(*only), None),
-        [.., before, now] => (Some(*before), Some(now.1)),
+        [only] => (*only, None),
+        [.., before, now] => (*before, Some(now.1)),
     };
+    Some(topic.trend(Some(before), now, bar_per_point(points)?, lang))
+}
+
+/// Readings of one week hardly differ, so unlike a test the last one is compared with a month
+/// before. `live`: it is what the SSD says right now, and not the thing to compare the next one with.
+fn ssd_wear(points: &[Point], live: bool, lang: Lang) -> Option<Trend> {
+    let last = *points.last()?;
+    let (before, now) = match a_month_before(last.0, points) {
+        None if !live => (Some(last), None),
+        before => (before, Some(last.1)),
+    };
+    Some(Topic::Wear.trend(before, now, bar_per_point(points)?, lang))
+}
+
+fn bar_per_point(points: &[Point]) -> Option<Chart> {
     let shown = &points[points.len().saturating_sub(BARS)..];
-    let chart = Chart {
+    Some(Chart {
         from: shown.first()?.0,
         to: shown.last()?.0,
         bars: shown.iter().map(|(day, value)| (day.day().to_string(), Some(*value))).collect(),
-    };
-    Some(topic.trend(before, now, chart, lang))
+    })
 }
 
 /// The most important change in one sentence: "Disk use is up since 12 Dec".
@@ -1009,17 +1027,51 @@ mod tests {
         assert_eq!((heat.low.0, heat.high.0), (40.0, 100.0));
     }
 
+    fn wear(entries: &[Entry], data: &Data) -> Trend {
+        let all = trends_on(entries, data, En, today());
+        all.into_iter().find(|t| t.name == "SSD wear").unwrap()
+    }
+
+    fn wear_on(day: &str, used: u32) -> Entry {
+        entry(day, "smart", json!({"percentage_used": used}))
+    }
+
+    #[test]
+    fn wear_is_compared_with_about_a_month_ago() {
+        let summary = |entries: &[Entry], data: &Data| {
+            let trend = wear(entries, data);
+            (trend.before, trend.now, trend.change)
+        };
+        let up = |before, day, now: &str, change: &str| (pair(before, day), Some(now.into()), change.into());
+        let weekly = [
+            wear_on("2026-10-01", 15),
+            wear_on("2026-11-27", 23),
+            wear_on("2026-12-04", 24),
+            wear_on("2026-12-11", 24),
+            wear_on("2026-12-18", 25),
+        ];
+        assert_eq!(summary(&weekly, &live()), up("23%", "27 Nov", "25%", "up 2 points"));
+        assert_eq!(wear(&weekly, &live()).bars.len(), 6);
+        assert_eq!(summary(&weekly[..1], &live()), up("15%", "1 Oct", "25%", "up 10 points"));
+        let mut saved = weekly.to_vec();
+        saved.push(wear_on("2026-12-24", 25));
+        assert_eq!(wear(&saved, &live()), wear(&weekly, &live()));
+        // Without a live value it looks back from the last reading, and not from today.
+        let by_hand = [wear_on("2026-11-08", 21), wear_on("2026-11-15", 22), wear_on("2026-12-10", 24)];
+        assert_eq!(summary(&by_hand, &sample()), up("22%", "15 Nov", "24%", "up 2 points"));
+        // Read twice on the first day: still nothing to compare with.
+        let twice = [wear_on("2026-12-10", 24), wear_on("2026-12-10", 24)];
+        let only = (pair("24%", "10 Dec"), None, "not checked since".into());
+        assert_eq!(summary(&twice, &sample()), only);
+    }
+
     #[test]
     fn the_wear_that_is_known_now_is_the_last_bar() {
-        let wear = |entries: &[Entry]| {
-            let all = trends_on(entries, &live(), En, today());
-            all.into_iter().find(|t| t.name == "SSD wear").unwrap()
-        };
-        let on = |day: &str, used: u32| entry(day, "smart", json!({"percentage_used": used}));
+        let wear = |entries: &[Entry]| wear(entries, &live());
         let first = wear(&[]);
         assert_eq!((first.before, first.now.as_deref()), (None, Some("25%")));
         assert_eq!(first.change, "first reading");
-        let (old, today) = (on("2026-12-08", 23), on("2026-12-24", 25));
+        let (old, today) = (wear_on("2026-12-08", 23), wear_on("2026-12-24", 25));
         let since = wear(std::slice::from_ref(&old));
         assert_eq!((&since.before, since.now.as_deref()), (&pair("23%", "8 Dec"), Some("25%")));
         assert_eq!(since.bars.len(), 2);

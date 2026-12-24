@@ -455,6 +455,9 @@ mod tests {
             let new = json!({"percentage_used": 50, "tb_written": 100, "unsafe_shutdowns": 1234});
             all.push((sample(), vec![entry("2026-12-10", "smart", old), entry("2026-12-20", "smart", new)]));
         }
+        let mut no_smartctl = sample();
+        no_smartctl.disk.as_mut().unwrap().has_smartctl = false;
+        all.push((no_smartctl, vec![entry("2026-12-20", "smart", json!({"percentage_used": 23}))]));
         let mut change = |edit: &dyn Fn(&mut Data)| {
             let mut data = sample();
             edit(&mut data);
