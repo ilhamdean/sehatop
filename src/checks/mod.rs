@@ -16,7 +16,7 @@ mod memory;
 mod power;
 mod updates;
 
-pub(crate) use cooling::too_slow;
+pub(crate) use cooling::{slow_test, too_slow};
 
 /// Column widths of the Health page and the report, in characters.
 pub(crate) const NAME_WIDTH: usize = 14;

@@ -417,6 +417,21 @@ fn slow_on_purpose(test: &Entry, lang: Lang) -> String {
     )
 }
 
+/// A load test in which the CPU was far too slow, and not because of heat.
+pub(crate) struct SlowTest {
+    pub mhz: f64,
+    /// On battery or in a power saving profile.
+    pub on_purpose: bool,
+}
+
+/// For the History page: such a test made too little heat to be compared with others.
+pub(crate) fn slow_test(test: &Entry) -> Option<SlowTest> {
+    let verdict = judge(test, test.num("max_temp_c")?);
+    let (mhz, _) = far_below(test)?;
+    matches!(verdict, Verdict::HeldBack | Verdict::SlowOnPurpose)
+        .then_some(SlowTest { mhz, on_purpose: verdict == Verdict::SlowOnPurpose })
+}
+
 /// For the load test, which tells its result before it is in the history: the explanation of the
 /// Health page when the CPU was far too slow and heat was not the reason, otherwise `None`.
 pub(crate) fn too_slow(result: &StressResult, lang: Lang) -> Option<String> {

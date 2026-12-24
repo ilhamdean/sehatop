@@ -27,6 +27,9 @@ struct Paths {
     freqs: Vec<PathBuf>,
     rapl: PathBuf,
     cpu0: PathBuf,
+    /// The `thermal_throttle` folder of every CPU, and the one that is sure to count.
+    throttles: Vec<PathBuf>,
+    throttle: PathBuf,
 }
 
 fn find_paths(sys: &Path) -> Paths {
@@ -48,12 +51,20 @@ fn find_paths(sys: &Path) -> Paths {
         .min_by_key(|(name, _)| rank(name))
         .map(|(_, dir)| dir.clone());
     let cpus = cpu_dirs(sys);
+    let cpu0 = sys.join("devices/system/cpu/cpu0");
+    let throttles: Vec<PathBuf> = cpus.iter().map(|c| c.join("thermal_throttle")).collect();
+    // The interrupt behind these counters reaches every CPU, or on newer kernels and chips a single
+    // one. The counters of the others stand still then.
+    let owner = throttles.iter().find(|dir| read_num(dir.join("package_interrupt_owner")) == Some(1.0));
+    let throttle = owner.cloned().unwrap_or_else(|| cpu0.join("thermal_throttle"));
     Paths {
         temp,
         fan,
         freqs: cpus.iter().map(|c| c.join("cpufreq/scaling_cur_freq")).collect(),
         rapl: sys.join("class/powercap/intel-rapl:0"),
-        cpu0: sys.join("devices/system/cpu/cpu0"),
+        cpu0,
+        throttles,
+        throttle,
     }
 }
 
@@ -78,7 +89,7 @@ fn read_sensors(paths: &Paths) -> Sensors {
         fan_gpu: fan("fan2_input"),
         energy_uj: read_num(paths.rapl.join("energy_uj")),
         energy_max: read_num(paths.rapl.join("max_energy_range_uj")),
-        pkg_throttle: read_num(paths.cpu0.join("thermal_throttle/package_throttle_count")),
+        pkg_throttle: read_num(paths.throttle.join("package_throttle_count")),
     }
 }
 
@@ -160,22 +171,31 @@ fn cpu_from(paths: &Paths) -> Cpu {
         fan_cpu: s.fan_cpu,
         fan_gpu: s.fan_gpu,
         pkg_throttle: s.pkg_throttle,
-        pkg_throttle_ms: throttled_ms_from(paths),
+        pkg_throttle_ms: throttled_since_start(paths),
         awake_s: Some(awake_s()),
         governor: text(paths.cpu0.join("cpufreq/scaling_governor")),
         epp: text(paths.cpu0.join("cpufreq/energy_performance_preference")),
     }
 }
 
-/// How long heat has slowed the CPU down since the start, in milliseconds. The kernel adds up the
-/// time from each thermal interrupt to the one that ends it, and leaves out those that came more than
-/// 10°C below the limit. `package_throttle_count` counts these too.
+/// The kernel adds up the time from each thermal interrupt to the one that ends it, in milliseconds.
+/// It leaves out those that came more than 10°C below the limit. `package_throttle_count` counts
+/// these too.
+const THROTTLE_TIME: &str = "package_throttle_total_time_ms";
+
+/// How far this time is now, on the same CPU as `Sensors::pkg_throttle`. For the difference between
+/// two moments.
 pub fn throttled_ms() -> Option<f64> {
-    throttled_ms_from(paths())
+    read_num(paths().throttle.join(THROTTLE_TIME))
 }
 
-fn throttled_ms_from(paths: &Paths) -> Option<f64> {
-    read_num(paths.cpu0.join("thermal_throttle/package_throttle_total_time_ms"))
+/// How long heat has slowed the CPU down since the start. Every CPU measures the same, except one
+/// that misses the end of an event, for example because deep sleep switches it off: that one adds all
+/// the time until its next event. So the lowest is right, without the zeros of CPUs that never get
+/// the interrupt.
+fn throttled_since_start(paths: &Paths) -> Option<f64> {
+    let all = paths.throttles.iter().filter_map(|dir| read_num(dir.join(THROTTLE_TIME)));
+    all.reduce(|a, b| if a.min(b) > 0.0 { a.min(b) } else { a.max(b) })
 }
 
 /// Seconds since the start without the time asleep. `/proc/uptime` counts sleep too, and the kernel's
@@ -331,11 +351,45 @@ mod tests {
     }
 
     #[test]
-    fn the_time_slowed_by_heat_comes_with_the_time_awake() {
-        let file = "devices/system/cpu/cpu0/thermal_throttle/package_throttle_total_time_ms";
-        let (_, cpu) = sensors_in(&[(file, "12120000")]);
-        assert_eq!(cpu.pkg_throttle_ms, Some(12_120_000.0));
-        assert!(cpu.awake_s.is_some_and(|s| s > 0.0));
+    fn the_time_slowed_by_heat_is_the_one_no_cpu_exaggerates() {
+        let slowed = |times: [&str; 3]| {
+            let file =
+                |cpu| format!("devices/system/cpu/cpu{cpu}/thermal_throttle/package_throttle_total_time_ms");
+            let files = [0, 1, 2].map(file);
+            let files: Vec<_> = files.iter().map(String::as_str).zip(times).collect();
+            let (_, cpu) = sensors_in(&files);
+            assert!(cpu.awake_s.is_some_and(|s| s > 0.0));
+            cpu.pkg_throttle_ms
+        };
+        assert_eq!(slowed(["12592608", "12593733", "12595212"]), Some(12_592_608.0));
+        // Switched off in the middle of an event, once and twice, and the first CPU too.
+        assert_eq!(slowed(["500", "501", "7200500"]), Some(500.0));
+        assert_eq!(slowed(["500", "7200400", "7200500"]), Some(500.0));
+        assert_eq!(slowed(["7200500", "502", "501"]), Some(501.0));
+        // Only one of them gets the interrupt, whichever it is.
+        for times in [["640", "0", "0"], ["0", "640", "0"], ["0", "0", "640"]] {
+            assert_eq!(slowed(times), Some(640.0));
+        }
+        assert_eq!(slowed(["0", "0", "0"]), Some(0.0), "the counter is there, and nothing happened");
+    }
+
+    #[test]
+    fn events_are_read_from_the_cpu_that_gets_the_interrupt() {
+        let count = |owners: [&str; 2]| {
+            let [first, second] = owners;
+            let (s, _) = sensors_in(&[
+                ("devices/system/cpu/cpu0/thermal_throttle/package_throttle_count", "3"),
+                ("devices/system/cpu/cpu0/thermal_throttle/package_interrupt_owner", first),
+                ("devices/system/cpu/cpu1/thermal_throttle/package_throttle_count", "900"),
+                ("devices/system/cpu/cpu1/thermal_throttle/package_interrupt_owner", second),
+            ]);
+            s.pkg_throttle
+        };
+        assert_eq!((count(["1", "0"]), count(["0", "1"])), (Some(3.0), Some(900.0)));
+        // Nobody owns it: then every CPU gets it.
+        assert_eq!(count(["0", "0"]), Some(3.0));
+        let (s, _) = sensors_in(&[("devices/system/cpu/cpu0/thermal_throttle/package_throttle_count", "3")]);
+        assert_eq!(s.pkg_throttle, Some(3.0), "a kernel without that file");
     }
 
     #[test]
