@@ -65,8 +65,8 @@ A problem you can't or don't want to fix now can be put aside with "I know about
 ## Cleaning and repairs
 
 - sehatop shows the command and asks before it cleans or repairs anything.
-- Only things that come back by themselves are ticked at the start. Old system logs don't, so they start unticked.
-- `node_modules`, `.next` and `.nuxt` are only offered in projects that nobody has touched for 30 days. `node_modules` also needs a lock file, so that an install brings back the same versions.
+- Only things that come back by themselves are ticked at the start. Old system logs don't. When you tick something like that, the question starts on Cancel.
+- `node_modules`, `.next` and `.nuxt` are only offered in projects that nobody has touched for 30 days. `node_modules` also needs a lock file, so that an install brings back the same versions, and it stays when there is a git repository in it or when you changed the code of a package since the last install. `.next` and `.nuxt` stay when the source of the pages is not next to them, as on many servers.
 - When sehatop changes a setting, such as the power profile, `u` changes it back.
 - Docker volumes, Flatpak apps and Steam games are listed with their size. sehatop never deletes them.
 - Commands that need `sudo` ask for your password in the terminal as usual. sehatop doesn't read it.

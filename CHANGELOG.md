@@ -13,12 +13,15 @@ The list stays on the left and the details open next to it, and there are five n
 - The load test finds a CPU that is held back although it is cool, for example by a weak charger. Until now this was called "Stays cool under heavy work".
 - On Intel CPUs, the Cooling line needs no test any more to find heat problems: the CPU counts how long heat has slowed it down since the last start.
 - A line for a Linux version that gets no more security updates, or soon won't, with the steps to move to a newer one.
-- Clean up finds `node_modules` and the build folders of Next.js and Nuxt in projects that nobody has touched for 30 days.
+- Clean up finds `node_modules` and the build folders of Next.js and Nuxt in projects that nobody has touched for 30 days. It leaves them alone when they hold a git repository, packages you changed yourself, or a build without its source.
+- Clean up shows every folder it would delete with its size, and how much space is free afterwards.
+- The History page opens all notes with Enter.
 - "I know about this" puts a problem aside until it gets worse.
 
 ### Changed
 - The right and left arrow keys go into the details and back. Tab and the number keys change the page.
 - Clean up leaves a project alone when a running program or container uses anything in it, and not only its build folder.
+- The question before a cleaning starts on Cancel when something in it doesn't come back by itself. An Enter that is still held down no longer answers a question.
 - `sehatop json` also has the end of support, the base speed of the CPU and how long heat slowed it down.
 
 ## [0.3.0] - 2026-12-24

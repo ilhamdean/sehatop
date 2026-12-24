@@ -67,8 +67,8 @@ Masalah yang belum bisa atau belum mau kamu perbaiki bisa disisihkan dengan "Aku
 ## Pembersihan dan perbaikan
 
 - sehatop menampilkan perintahnya dan bertanya dulu sebelum membersihkan atau memperbaiki apa pun.
-- Yang tercentang dari awal hanya yang nanti muncul lagi dengan sendirinya. Log sistem lama tidak, jadi awalnya tidak tercentang.
-- `node_modules`, `.next`, dan `.nuxt` hanya ditawarkan di proyek yang sudah 30 hari tidak disentuh. Untuk `node_modules` harus ada lock file juga, supaya install ulangnya memasang versi yang sama.
+- Yang tercentang dari awal hanya yang nanti muncul lagi dengan sendirinya. Log sistem lama tidak. Kalau kamu mencentang yang seperti itu, pilihan awal di pertanyaannya adalah Batal.
+- `node_modules`, `.next`, dan `.nuxt` hanya ditawarkan di proyek yang sudah 30 hari tidak disentuh. Untuk `node_modules` harus ada lock file juga, supaya install ulangnya memasang versi yang sama. Folder itu dibiarkan kalau di dalamnya ada repositori git, atau kalau kamu mengubah kode paketnya sejak install terakhir. `.next` dan `.nuxt` dibiarkan kalau kode sumber halamannya tidak ada di sebelahnya, seperti di banyak server.
 - Kalau sehatop mengubah pengaturan, misalnya profil daya, tombol `u` mengembalikannya.
 - Volume Docker, aplikasi Flatpak, dan game Steam ditampilkan ukurannya. sehatop tidak pernah menghapusnya.
 - Perintah yang butuh `sudo` meminta password di terminal seperti biasa. sehatop tidak membacanya.
