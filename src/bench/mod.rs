@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 pub use cpu::{cpu_stress, verdict};
-pub use disk::disk_speed;
+pub use disk::{disk_speed, disk_verdict};
 
 /// One second of the load test.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]

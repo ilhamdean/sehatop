@@ -1,6 +1,7 @@
 //! The disk speed test: six short `fio` runs on one temporary file.
 
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,9 +68,18 @@ pub fn disk_speed(
     enough_room(&folder, lang)?;
     let engine = engine(&util::run(&["fio", "--enghelp"], Duration::from_secs(10)).stdout);
     let mut results = serde_json::Map::new();
+    let disk = disk_of(&folder);
+    let (mut others, mut watched) = (0, Duration::ZERO);
     for (i, test) in TESTS.iter().enumerate() {
-        if i > 0 && !wait_until(Instant::now() + PAUSE, cancel) {
-            break;
+        if i > 0 {
+            let (begin, before) = (Instant::now(), disk.as_deref().and_then(moved));
+            if !wait_until(begin + PAUSE, cancel) {
+                break;
+            }
+            if let Some((before, after)) = before.zip(disk.as_deref().and_then(moved)) {
+                others += after.saturating_sub(before);
+                watched += begin.elapsed();
+            }
         }
         let output = run_fio(test, engine, &folder, cancel);
         // Stopped halfway, so there is no result, which is not the same as a failed test.
@@ -86,7 +96,58 @@ pub fn disk_speed(
         let value = speed.and_then(|s| serde_json::to_value(s).ok());
         results.insert(DISK_TESTS[i].0.to_string(), value.unwrap_or(Value::Null));
     }
-    Ok(serde_json::json!({ "tests": results, "cancelled": cancel.load(Ordering::Relaxed) }))
+    // Nothing of ours runs during the pauses, so what the disk does then is the work of others.
+    let others = (!watched.is_zero()).then(|| round1(others as f64 / 1e6 / watched.as_secs_f64()));
+    Ok(serde_json::json!({
+        "tests": results,
+        "cancelled": cancel.load(Ordering::Relaxed),
+        "others_mb_s": others,
+    }))
+}
+
+/// Less than this is the normal background work of a system.
+const OTHERS_BUSY_MB_S: f64 = 10.0;
+
+/// What to know about the result of `disk_speed`.
+pub fn disk_verdict(data: &Value, lang: Lang) -> String {
+    if data["others_mb_s"].as_f64().is_some_and(|speed| speed >= OTHERS_BUSY_MB_S) {
+        return lang
+            .t(
+                "Other programs were using the disk too, so it may be faster than this. Close them, then \
+                 test again.",
+                "Program lain juga sedang memakai disk, jadi aslinya mungkin lebih cepat dari ini. Tutup \
+                 dulu, lalu tes lagi.",
+            )
+            .to_string();
+    }
+    lang.t("The test is finished.", "Tesnya sudah selesai.").to_string()
+}
+
+/// The counters of the disk that holds this folder. btrfs has none under this number.
+fn disk_of(folder: &Path) -> Option<PathBuf> {
+    let device = std::fs::metadata(folder).ok()?.dev();
+    let (major, minor) = (rustix::fs::major(device), rustix::fs::minor(device));
+    whole_disk(Path::new(&format!("/sys/dev/block/{major}:{minor}")))
+}
+
+/// A partition lies inside the folder of its disk. The whole disk counts, because swap often has a
+/// partition of its own and slows down the others.
+fn whole_disk(device: &Path) -> Option<PathBuf> {
+    let device = device.canonicalize().ok()?;
+    let disk = if device.join("partition").exists() { device.parent()? } else { &device };
+    let counters = disk.join("stat");
+    counters.exists().then_some(counters)
+}
+
+/// Bytes read and written since the start of the system.
+fn moved(counters: &Path) -> Option<u64> {
+    parse_moved(&util::read(counters)?)
+}
+
+/// The third number counts what was read, the seventh what was written, in units of 512 bytes.
+fn parse_moved(counters: &str) -> Option<u64> {
+    let number = |i| counters.split_whitespace().nth(i)?.parse::<u64>().ok();
+    Some((number(2)? + number(6)?) * 512)
 }
 
 /// The first of `ENGINES` in the output of `fio --enghelp`. If it has neither, fio says so itself.
@@ -259,6 +320,34 @@ mod tests {
   ]
 }
 "#;
+
+    #[test]
+    fn a_disk_that_others_use_is_not_judged() {
+        let stat = "  201 5 4000 77 300 9 6000 88 0 120 165 0 0 0 0 0 0";
+        assert_eq!(parse_moved(stat), Some(10_000 * 512));
+        assert_eq!(parse_moved("201 5"), None);
+        let text = |others: Value| disk_verdict(&serde_json::json!({ "others_mb_s": others }), Lang::En);
+        assert!(text(serde_json::json!(265.0)).starts_with("Other programs were using the disk too"));
+        for quiet in [serde_json::json!(2.5), Value::Null] {
+            assert_eq!(text(quiet), "The test is finished.");
+        }
+    }
+
+    #[test]
+    fn a_partition_is_counted_with_its_whole_disk() {
+        let sys = tempfile::tempdir().unwrap();
+        let disk = sys.path().canonicalize().unwrap().join("nvme0n1");
+        let part = disk.join("nvme0n1p3");
+        std::fs::create_dir_all(&part).unwrap();
+        for file in [disk.join("stat"), part.join("stat"), part.join("partition")] {
+            std::fs::write(file, "3").unwrap();
+        }
+        let link = sys.path().join("259:3");
+        std::os::unix::fs::symlink(&part, &link).unwrap();
+        assert_eq!(whole_disk(&link), Some(disk.join("stat")));
+        assert_eq!(whole_disk(&disk), Some(disk.join("stat")));
+        assert_eq!(whole_disk(&sys.path().join("0:45")), None);
+    }
 
     #[test]
     fn fio_results_are_read_from_the_side_that_worked() {

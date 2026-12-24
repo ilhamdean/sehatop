@@ -217,6 +217,18 @@ pub fn verdict(result: &StressResult, lang: Lang) -> String {
             ("This laptop does not report a CPU temperature.", "Laptop ini tidak melaporkan suhu CPU.");
         return lang.t(text.0, text.1).to_string();
     };
+    if let Some(start) = result.start_temp_c.filter(|t| *t >= HOT_C).map(|t| lang.num(t, 0)) {
+        return lang.t(
+            format!(
+                "The CPU was already at {start}°C before the test, so the result may look worse than it is. \
+                 Close heavy programs, let the laptop cool down, then test again."
+            ),
+            format!(
+                "CPU sudah {start}°C sebelum tes, jadi hasilnya bisa terlihat lebih buruk dari yang \
+                 sebenarnya. Tutup program yang berat, tunggu laptop dingin, lalu tes lagi."
+            ),
+        );
+    }
     let speeds = result.start_mhz.zip(result.avg_mhz_late).filter(|(from, _)| *from > 0.0);
     let heat = heat(max, result.seconds_to_90c, lang);
     let Some((from, to)) = speeds else {
@@ -484,6 +496,11 @@ mod tests {
         );
         let blind = StressResult::default();
         assert_eq!(verdict(&blind, Lang::En), "This laptop does not report a CPU temperature.");
+        let started_at = |temp| {
+            verdict(&StressResult { start_temp_c: Some(temp), ..result(95.0, None, Some(900.0)) }, Lang::En)
+        };
+        assert!(started_at(95.0).starts_with("The CPU was already at 95°C before the test,"));
+        assert!(started_at(70.0).ends_with("The CPU had to slow down to protect itself."));
         assert_eq!(verdict(&blind, Lang::Id), "Laptop ini tidak melaporkan suhu CPU.");
     }
 

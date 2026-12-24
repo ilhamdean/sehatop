@@ -18,7 +18,7 @@ use super::sheet::Sheet;
 use super::test_run::{STRESS_SECONDS, TestRun};
 use super::text::{fit, width};
 use super::theme::Theme;
-use crate::bench::{DISK_TEST_WRITES_GB, Sample, Speed, StressResult};
+use crate::bench::{self, DISK_TEST_WRITES_GB, Sample, Speed, StressResult};
 use crate::checks::{Action, ActionKind, Check};
 use crate::clean::{CleanEvent, Item, ScanEvent};
 use crate::history::{Entry, Trend};
@@ -679,9 +679,9 @@ impl App {
                 effects
             }
             Event::DiskDone(Some(data)) => {
-                let text = lang.t("The test is finished.", "Tesnya sudah selesai.");
+                let text = bench::disk_verdict(&data, lang);
                 let mut effects = vec![Effect::Save { kind: "disk", data }];
-                effects.extend(self.finish_test(text.into()));
+                effects.extend(self.finish_test(text));
                 effects
             }
             Event::TestFailed(why) => self.finish_test(why),

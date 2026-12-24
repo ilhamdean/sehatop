@@ -11,6 +11,7 @@ The tool is now called `sehatop` and is rewritten in Rust. It is one file and no
 - English is the default language. Indonesian: `--lang id` or `SEHATOP_LANG=id`.
 - Updates from dnf and pacman, WiFi crashes of Intel, Qualcomm, Realtek (rtw88) and Broadcom adapters, disks behind LUKS or LVM.
 - The question before a cleaning names every folder that is deleted.
+- The load test says when the CPU was already hot before it started, and the disk test when other programs were using the disk.
 
 ### Changed
 - All checks run at the same time, and every line appears as soon as it is known.

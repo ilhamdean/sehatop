@@ -144,6 +144,7 @@ fn disk(lang: Lang) -> std::io::Result<()> {
     if cancel.load(Ordering::Relaxed) {
         return Err(stopped(lang));
     }
+    let verdict = bench::disk_verdict(&data, lang);
     history::append("disk", data)?;
-    Ok(())
+    writeln!(out, "\n{verdict}")
 }
