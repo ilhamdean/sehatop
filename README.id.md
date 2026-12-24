@@ -21,13 +21,10 @@ Masalah ada di bagian atas halaman pertama. Pilih salah satunya untuk melihat ha
 ## Pasang
 
 ```sh
-mkdir -p ~/.local/bin
-curl -Lo ~/.local/bin/sehatop \
-  https://github.com/ilhamdean/sehatop/releases/latest/download/sehatop
-chmod +x ~/.local/bin/sehatop
+curl -fsSL https://raw.githubusercontent.com/ilhamdean/sehatop/main/install.sh | sh
 ```
 
-Unduhannya satu file untuk x86_64. Kalau tidak punya `curl`, tulis `wget -O` sebagai ganti `curl -Lo`. Kalau mau build sendiri:
+[Skripnya](install.sh) mengunduh satu file untuk x86_64, mencocokkan checksum-nya, lalu menaruhnya di `~/.local/bin`. Kalau tidak punya `curl`, tulis `wget -qO-` sebagai ganti `curl -fsSL`. Kalau mau build sendiri:
 
 ```sh
 cargo install --git https://github.com/ilhamdean/sehatop
@@ -43,7 +40,7 @@ Tampilannya berbahasa Inggris. Untuk bahasa Indonesia, jalankan `sehatop --lang 
 sehatop update
 ```
 
-Di dalam aplikasi, versi baru muncul di halaman Kondisi pada baris Pembaruan, dan bisa langsung dipasang dari situ. sehatop mengunduhnya dari GitHub lewat `curl` atau `wget`, mencocokkan checksum-nya, baru kemudian mengganti file yang lama. Versi 0.2.0 ke bawah belum punya fitur ini, jadi ulangi sekali perintah pasang di atas.
+Di dalam aplikasi, versi baru muncul di halaman Kondisi pada baris Pembaruan, dan bisa langsung dipasang dari situ. sehatop mengunduhnya dari GitHub lewat `curl` atau `wget`, mencocokkan checksum-nya, baru kemudian mengganti file yang lama. Versi 0.2.0 ke bawah belum punya fitur ini, jadi jalankan sekali lagi perintah pasang di atas.
 
 Setiap kali dibuka, aplikasi bertanya sekali ke GitHub soal nomor versi terbaru. Permintaan itu tidak berisi apa pun tentang kamu atau laptopmu, tapi seperti saat membuka situs lain, GitHub melihat alamat IP-mu. Untuk mematikannya, atur `SEHATOP_NO_UPDATE_CHECK=1`. Perintah `report`, `json`, dan `snapshot` tidak pernah bertanya.
 
