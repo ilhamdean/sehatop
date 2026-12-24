@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process_group, waitid};
@@ -79,10 +79,6 @@ impl Group {
 
     pub fn stdout(&mut self) -> Option<ChildStdout> {
         self.child.stdout.take()
-    }
-
-    pub fn stderr(&mut self) -> Option<ChildStderr> {
-        self.child.stderr.take()
     }
 
     /// Has the command itself ended? What it started may still run.
